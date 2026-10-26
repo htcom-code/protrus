@@ -48,7 +48,7 @@ impl PostgresDbScopeProvisioner {
         config.user(&self.admin_user).password(&self.admin_password);
         config
             .connect(postgres::NoTls)
-            .map_err(|error| format!("{error:?}"))
+            .map_err(|error| describe_postgres_error(&error))
     }
 }
 
@@ -74,7 +74,7 @@ impl DbScopeProvisioner for PostgresDbScopeProvisioner {
              GRANT ALL ON SCHEMA {schema} TO {role};\
              ALTER ROLE {role} SET search_path TO {schema};"
             ))
-            .map_err(|error| format!("{error:?}"))?;
+            .map_err(|error| describe_postgres_error(&error))?;
         Ok(ProvisionedDbCredentials {
             scope: scope.into(),
             url: self.database_url.clone(),
@@ -90,7 +90,7 @@ impl DbScopeProvisioner for PostgresDbScopeProvisioner {
                 "ALTER ROLE {} WITH NOLOGIN",
                 quote_identifier(scope)
             ))
-            .map_err(|error| format!("{error:?}"))
+            .map_err(|error| describe_postgres_error(&error))
     }
 
     fn destroy(&self, scope: &str) -> Result<(), String> {
@@ -101,7 +101,17 @@ impl DbScopeProvisioner for PostgresDbScopeProvisioner {
             .batch_execute(&format!(
                 "DROP SCHEMA IF EXISTS {role} CASCADE; DROP ROLE IF EXISTS {role}"
             ))
-            .map_err(|error| format!("{error:?}"))
+            .map_err(|error| describe_postgres_error(&error))
+    }
+}
+
+/// Renders a PostgreSQL error without its statement context. The provisioning DDL carries the
+/// scope role's password as a literal, and PostgreSQL echoes a failing PL/pgSQL statement in the
+/// error's `where` field, so `Debug` output would put that password in deployment errors.
+fn describe_postgres_error(error: &postgres::Error) -> String {
+    match error.as_db_error() {
+        Some(db) => format!("{} {}: {}", db.severity(), db.code().code(), db.message()),
+        None => error.to_string(),
     }
 }
 
@@ -585,5 +595,69 @@ mod postgres_integration_tests {
         );
         provisioner.destroy("p4-scope").unwrap();
         assert!(scoped.connect(postgres::NoTls).is_err());
+    }
+
+    #[test]
+    fn failed_provisioning_does_not_echo_the_role_password() {
+        if docker(&["info", "--format", "{{.ServerVersion}}"]).is_none() {
+            return;
+        }
+        let name = format!("protrus-pg-leak-{}", std::process::id());
+        let Some(container_id) = docker(&[
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            &name,
+            "-e",
+            "POSTGRES_PASSWORD=protrus-test-admin",
+            "-p",
+            "127.0.0.1::5432",
+            "postgres:16-alpine",
+        ]) else {
+            return;
+        };
+        let _container = PostgresContainer(container_id);
+        let Some(port) = docker(&[
+            "inspect",
+            "--format",
+            "{{(index (index .NetworkSettings.Ports \"5432/tcp\") 0).HostPort}}",
+            &name,
+        ]) else {
+            return;
+        };
+        let url = format!("postgres://127.0.0.1:{port}/postgres");
+        let mut superuser: postgres::Config = url.parse().unwrap();
+        superuser.user("postgres").password("protrus-test-admin");
+        let mut admin = (0..30)
+            .find_map(|_| {
+                superuser.connect(postgres::NoTls).ok().or_else(|| {
+                    thread::sleep(Duration::from_millis(300));
+                    None
+                })
+            })
+            .expect("PostgreSQL did not accept connections");
+        // An operator-supplied admin that may create schemas but not roles.
+        admin
+            .batch_execute(
+                "CREATE ROLE limited_admin LOGIN PASSWORD 'limited-admin'; \
+                 GRANT CREATE ON DATABASE postgres TO limited_admin",
+            )
+            .unwrap();
+        let provisioner =
+            PostgresDbScopeProvisioner::new(url, "limited_admin".into(), "limited-admin".into())
+                .unwrap();
+
+        let error = provisioner
+            .provision("leak-scope")
+            .expect_err("an admin without CREATEROLE cannot provision a scope role");
+        assert!(
+            !error.to_ascii_uppercase().contains("PASSWORD"),
+            "provisioning error echoed the role statement: {error}"
+        );
+        assert!(
+            error.contains("42501"),
+            "error should keep the SQLSTATE: {error}"
+        );
     }
 }

@@ -84,10 +84,21 @@ const PLAN: [CellPlan; 6] = [
     CellPlan {
         backend: Backend::Worker,
         provisioning: Provisioning::On,
-        steps: &[Step {
-            tests: &["signed_worker_postgres_scope_routes_and_reuses_data_after_host_restart"],
-            ..HOST_COMPOSITION
-        }],
+        steps: &[
+            Step {
+                tests: &["signed_worker_postgres_scope_routes_and_reuses_data_after_host_restart"],
+                ..HOST_COMPOSITION
+            },
+            Step {
+                // The scope provisioner is shared by both auto-provisioning backends; its
+                // error-redaction test runs once, here.
+                package: "protrus-host",
+                test_target: None,
+                tests: &[
+                    "db_scope::postgres_integration_tests::failed_provisioning_does_not_echo_the_role_password",
+                ],
+            },
+        ],
     },
     CellPlan {
         backend: Backend::Oci,

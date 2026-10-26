@@ -239,6 +239,130 @@ async fn get(router: axum::Router, path: &str) -> (StatusCode, Vec<u8>) {
     (status, body)
 }
 
+/// Values that must never reach an observable surface, each with a label for failure messages.
+/// Design 20 scopes the scan to argv, environment, container inspect, config, error and trace
+/// output. Files whose job is to hold a secret (credential documents, the control secret file)
+/// live outside the state and artifact roots this scans.
+struct SecretScan(Vec<(&'static str, String)>);
+
+impl SecretScan {
+    fn check(&self, surface: &str, text: &str) {
+        for (label, secret) in &self.0 {
+            assert!(!secret.is_empty(), "{label} must be a non-empty secret");
+            assert!(!text.contains(secret.as_str()), "{label} appeared in {surface}");
+        }
+    }
+
+    /// Argv and environment of every process this user can see, the host's workers included.
+    fn check_processes(&self) {
+        let output = Command::new("ps").args(["eww", "-A"]).output().unwrap();
+        assert!(output.status.success());
+        self.check("process argv/environment", &String::from_utf8_lossy(&output.stdout));
+    }
+
+    /// Persisted records, audit, and artifacts under `root`.
+    fn check_tree(&self, root: &std::path::Path) {
+        let mut pending = vec![root.to_path_buf()];
+        let mut files = 0;
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                pending.extend(std::fs::read_dir(&path).unwrap().map(|entry| entry.unwrap().path()));
+            } else if path.is_file() {
+                files += 1;
+                let bytes = std::fs::read(&path).unwrap();
+                self.check(&format!("persisted file {}", path.display()), &String::from_utf8_lossy(&bytes));
+            }
+        }
+        assert!(files > 0, "{} holds no files to scan", root.display());
+    }
+
+    /// `docker inspect` and logs of every running container the host launched. The test's own
+    /// PostgreSQL fixture (`protrus-pg-`) is started with the admin password and is excluded.
+    fn check_containers(&self) {
+        let names = Command::new("docker")
+            .args(["ps", "--format", "{{.Names}}", "--filter", "name=^protrus-"])
+            .output()
+            .unwrap();
+        assert!(names.status.success());
+        let names = String::from_utf8_lossy(&names.stdout).into_owned();
+        let launched: Vec<_> = names
+            .lines()
+            .filter(|name| !name.starts_with("protrus-pg-"))
+            .collect();
+        assert!(!launched.is_empty(), "no host-launched container is running to scan");
+        for name in launched {
+            for args in [vec!["inspect", name], vec!["logs", name]] {
+                let output = Command::new("docker").args(&args).output().unwrap();
+                self.check(
+                    &format!("docker {} {name}", args[0]),
+                    &format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    ),
+                );
+            }
+        }
+    }
+
+    /// REST module list and detail, plus the MCP module listing.
+    async fn check_platform(
+        &self,
+        source: std::sync::Arc<dyn protrus_web::ControlPlaneSource>,
+        application: axum::Router,
+    ) {
+        let (status, body) = get(application.clone(), "/platform/modules").await;
+        assert_eq!(status, StatusCode::OK);
+        self.check("GET /platform/modules", &String::from_utf8_lossy(&body));
+        let modules: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        for module in modules.as_array().unwrap() {
+            let path = format!("/platform/modules/{}", module["id"].as_str().unwrap());
+            let (status, body) = get(application.clone(), &path).await;
+            assert_eq!(status, StatusCode::OK);
+            self.check(&format!("GET {path}"), &String::from_utf8_lossy(&body));
+        }
+        let response = protrus_web::router_with_mcp(source, true)
+            .oneshot(Request::post("/platform/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"protrus.list_modules","arguments":{}}}"#))
+                .unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        self.check("MCP protrus.list_modules", &String::from_utf8_lossy(&body));
+    }
+}
+
+#[test]
+#[should_panic(expected = "fixture secret appeared in GET /platform/modules")]
+fn secret_scan_names_the_surface_that_leaked() {
+    SecretScan(vec![("fixture secret", "s3cr3t".into())])
+        .check("GET /platform/modules", r#"[{"id":"hello","note":"s3cr3t"}]"#);
+}
+
+/// The worker launcher clears the inherited environment, so a worker must not see host variables
+/// such as `HOME`, where an operator's credentials could also sit.
+fn assert_worker_environment_is_cleared(module_id: &ModuleId) {
+    let output = Command::new("ps").args(["eww", "-A"]).output().unwrap();
+    assert!(output.status.success());
+    let processes = String::from_utf8_lossy(&output.stdout);
+    let marker = format!("PROTRUS_WORKER_MODULE_ID={module_id}");
+    let home = format!("HOME={}", std::env::var("HOME").expect("test process has HOME"));
+    let workers: Vec<Vec<&str>> = processes
+        .lines()
+        .map(|line| line.split_whitespace().collect())
+        .filter(|tokens: &Vec<&str>| tokens.contains(&marker.as_str()))
+        .collect();
+    assert!(!workers.is_empty(), "no running worker for {module_id}");
+    for tokens in workers {
+        assert!(
+            !tokens.contains(&home.as_str()),
+            "worker for {module_id} inherited the host environment"
+        );
+    }
+}
+
 async fn assert_status_equivalence(
     source: std::sync::Arc<dyn protrus_web::ControlPlaneSource>,
     application: axum::Router,
@@ -618,6 +742,7 @@ async fn signed_worker_deployment_composes_ready_endpoint_into_host_route_and_dr
     let source: std::sync::Arc<dyn protrus_web::ControlPlaneSource> = deployment.service.clone();
     assert!(source.runtime_id(&reported).is_some());
     assert_status_equivalence(source, deployment.application(), &reported).await;
+    assert_worker_environment_is_cleared(&reported.module_id);
 
     deployment
         .service
@@ -1322,24 +1447,20 @@ fn signed_worker_postgres_scope_routes_and_reuses_data_after_host_restart() {
         &reported,
     ));
 
-    // Status and trace surfaces are part of the credential disclosure scan,
-    // alongside the process argv/environment check above.
-    let (status, body) = runtime.block_on(async {
-        let response = restarted
-            .application()
-            .oneshot(Request::get("/platform/modules/hello").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        let status = response.status();
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        (status, body)
-    });
-    assert_eq!(status, StatusCode::OK);
-    let status_body = String::from_utf8_lossy(&body);
-    assert!(
-        !status_body.contains(&first_password),
-        "database password appeared in module status"
-    );
+    let scan = SecretScan(vec![
+        ("rotated scope database password", first_password.clone()),
+        (
+            "scope database password",
+            credentials["password"].as_str().unwrap().to_owned(),
+        ),
+        ("database admin password", "protrus-test-admin".into()),
+    ]);
+    scan.check_processes();
+    scan.check_tree(&directory.0.join("state"));
+    scan.check_tree(&directory.0.join("artifacts"));
+    let source: std::sync::Arc<dyn protrus_web::ControlPlaneSource> = restarted.service.clone();
+    runtime.block_on(scan.check_platform(source, restarted.application()));
+    assert_worker_environment_is_cleared(&ModuleId::parse("hello").unwrap());
 
     let stored_artifact = directory
         .0
@@ -1870,6 +1991,20 @@ fn signed_oci_postgres_scope_routes_and_reuses_data_after_host_restart() {
         route(&restarted),
         &reported,
     ));
+    let scan = SecretScan(vec![
+        ("OCI control secret", "fixture-control-secret".into()),
+        ("rotated scope database password", first_password.clone()),
+        (
+            "scope database password",
+            rotated["password"].as_str().unwrap().to_owned(),
+        ),
+        ("database admin password", "protrus-test-admin".into()),
+    ]);
+    scan.check_processes();
+    scan.check_containers();
+    scan.check_tree(&directory.0.join("state"));
+    scan.check_tree(&directory.0.join("artifacts"));
+    runtime.block_on(scan.check_platform(restarted.service.clone(), route(&restarted)));
 
     let stored_artifact = directory
         .0
@@ -2140,6 +2275,12 @@ fn signed_oci_provisioning_off_keeps_sticky_route_and_reports_status() {
         &off_reported,
     ));
     std::fs::write(off_artifact_path, off_artifact_bytes).unwrap();
+    let scan = SecretScan(vec![("OCI control secret", "fixture-control-secret".into())]);
+    scan.check_processes();
+    scan.check_containers();
+    scan.check_tree(&off_config.state_root);
+    scan.check_tree(&off_config.artifact_root);
+    runtime.block_on(scan.check_platform(off_source.clone(), off_router()));
 }
 
 #[tokio::test]

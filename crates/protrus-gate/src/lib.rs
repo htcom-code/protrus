@@ -1,0 +1,2496 @@
+use protrus_artifact::{
+    ArtifactDigest, ArtifactRepository, MemoryArtifactRepository, SignedArtifact,
+};
+use protrus_core::{
+    AuditEvent, AuditSink, DependencyRegistry, DesiredState, GenerationLease, MemoryAuditSink,
+    ModuleId, ModuleRecord, ModuleStore, ObservedBinding, ObservedState, PendingCleanup, Revision,
+    RouteSpec, RuntimeBackend,
+};
+use protrus_router::{RouteKey, RouteRegistry, RouterError};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+};
+
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
+#[error("gate {gate} rejected deployment: {reason}")]
+pub struct GateRejection {
+    pub gate: &'static str,
+    pub reason: String,
+}
+
+pub trait Gate: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn check(&self, request: &DeployRequest) -> Result<(), GateRejection>;
+}
+
+/// Optional data-plane companion for a deployment. It is activated after the runtime candidate
+/// and before routes become visible; it is removed only after the generation has drained.
+/// Implementations must key their targets by module ID and revision.
+pub trait DataPlaneActivation: Send + Sync {
+    fn activate(&self, record: &ModuleRecord, artifact: &SignedArtifact) -> Result<(), String>;
+    fn deactivate(&self, record: &ModuleRecord);
+}
+
+#[derive(Default)]
+pub struct GatePipeline {
+    gates: Vec<Arc<dyn Gate>>,
+}
+
+impl GatePipeline {
+    pub fn new(gates: Vec<Arc<dyn Gate>>) -> Self {
+        Self { gates }
+    }
+    pub fn check(&self, request: &DeployRequest) -> Result<(), GateRejection> {
+        for gate in &self.gates {
+            gate.check(request)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeployRequest {
+    pub idempotency_key: String,
+    pub expected_revision: Option<protrus_core::Revision>,
+    pub record: ModuleRecord,
+    pub routes: Vec<RouteKey>,
+    pub signed_artifact: Option<SignedArtifact>,
+}
+
+pub struct SignatureGate {
+    trusted_keys: BTreeMap<String, ed25519_dalek::VerifyingKey>,
+}
+
+impl SignatureGate {
+    pub fn new(trusted_keys: BTreeMap<String, ed25519_dalek::VerifyingKey>) -> Self {
+        Self { trusted_keys }
+    }
+}
+
+impl Gate for SignatureGate {
+    fn name(&self) -> &'static str {
+        "signature"
+    }
+    fn check(&self, request: &DeployRequest) -> Result<(), GateRejection> {
+        let signed = request
+            .signed_artifact
+            .as_ref()
+            .ok_or_else(|| GateRejection {
+                gate: self.name(),
+                reason: "signed artifact is required".into(),
+            })?;
+        let key = self
+            .trusted_keys
+            .get(&signed.signer_key_id)
+            .ok_or_else(|| GateRejection {
+                gate: self.name(),
+                reason: format!("untrusted signer {}", signed.signer_key_id),
+            })?;
+        signed.verify(key).map_err(|error| GateRejection {
+            gate: self.name(),
+            reason: error.to_string(),
+        })?;
+        let digest = signed.bundle.digest().map_err(|error| GateRejection {
+            gate: self.name(),
+            reason: error.to_string(),
+        })?;
+        if signed.bundle.manifest.id != request.record.module_id
+            || digest.0 != request.record.artifact_digest
+            || signed.bundle.manifest.scope != request.record.scope
+        {
+            return Err(GateRejection {
+                gate: self.name(),
+                reason: "signed artifact does not match deployment record (id, digest, or scope)"
+                    .into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+pub struct CapabilityPolicyGate {
+    allowed_capabilities: BTreeSet<String>,
+    max_capabilities: usize,
+}
+
+impl CapabilityPolicyGate {
+    pub fn new(allowed_capabilities: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            allowed_capabilities: allowed_capabilities.into_iter().collect(),
+            max_capabilities: usize::MAX,
+        }
+    }
+
+    /// Bounds the signed manifest's capability set before any runtime preparation occurs.
+    pub fn with_max_capabilities(
+        allowed_capabilities: impl IntoIterator<Item = String>,
+        max_capabilities: usize,
+    ) -> Self {
+        Self {
+            allowed_capabilities: allowed_capabilities.into_iter().collect(),
+            max_capabilities,
+        }
+    }
+}
+
+impl Gate for CapabilityPolicyGate {
+    fn name(&self) -> &'static str {
+        "policy"
+    }
+    fn check(&self, request: &DeployRequest) -> Result<(), GateRejection> {
+        let signed = request
+            .signed_artifact
+            .as_ref()
+            .ok_or_else(|| GateRejection {
+                gate: self.name(),
+                reason: "signed artifact is required for capability policy".into(),
+            })?;
+        let capabilities = &signed.bundle.manifest.capabilities;
+        if capabilities.len() > self.max_capabilities {
+            return Err(GateRejection {
+                gate: self.name(),
+                reason: format!(
+                    "capability count {} exceeds policy limit {}",
+                    capabilities.len(),
+                    self.max_capabilities
+                ),
+            });
+        }
+        let mut declared = BTreeSet::new();
+        if let Some(capability) = capabilities
+            .iter()
+            .find(|capability| !declared.insert(capability.as_str()))
+        {
+            return Err(GateRejection {
+                gate: self.name(),
+                reason: format!("capability {capability} is declared more than once"),
+            });
+        }
+        if let Some(capability) = capabilities
+            .iter()
+            .find(|capability| !self.allowed_capabilities.contains(*capability))
+        {
+            return Err(GateRejection {
+                gate: self.name(),
+                reason: format!("capability {capability} is not allowed"),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeploymentDisposition {
+    Activated,
+    PendingApproval,
+    Duplicate,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeploymentOutcome {
+    pub record: ModuleRecord,
+    pub disposition: DeploymentDisposition,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditRecord {
+    pub operation: &'static str,
+    pub module_id: ModuleId,
+    pub revision: u64,
+    pub artifact_digest: String,
+    pub desired_state: DesiredState,
+    pub observed_state: ObservedState,
+    pub observed_binding: Option<ObservedBinding>,
+    pub sticky_reason: Option<String>,
+    pub outcome: String,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum DeploymentError {
+    #[error("store failure: {0}")]
+    Store(String),
+    #[error(transparent)]
+    Gate(#[from] GateRejection),
+    #[error(transparent)]
+    Router(#[from] RouterError),
+    #[error("runtime failure: {0}")]
+    Runtime(String),
+    #[error("dependency resolution failure: {0}")]
+    Dependency(String),
+    #[error("artifact repository failure: {0}")]
+    ArtifactRepository(String),
+    #[error("idempotency key {0} was reused for another deployment")]
+    IdempotencyConflict(String),
+    #[error("revision conflict: expected {expected:?}, actual {actual:?}")]
+    RevisionConflict {
+        expected: Option<protrus_core::Revision>,
+        actual: Option<protrus_core::Revision>,
+    },
+    #[error("deployment was superseded by a newer module record")]
+    Superseded,
+    #[error("invalid lifecycle operation: {0}")]
+    InvalidState(String),
+}
+
+pub struct DeploymentService<S: ModuleStore, B: RuntimeBackend> {
+    store: S,
+    backend: B,
+    router: Arc<RouteRegistry>,
+    gates: GatePipeline,
+    dependencies: Arc<DependencyRegistry>,
+    artifacts: Arc<dyn ArtifactRepository>,
+    data_plane: Option<Arc<dyn DataPlaneActivation>>,
+    active_leases: Mutex<BTreeMap<ModuleId, Vec<GenerationLease>>>,
+    draining_leases: Mutex<BTreeMap<(ModuleId, protrus_core::Revision), Vec<GenerationLease>>>,
+    draining_targets: Mutex<BTreeMap<(ModuleId, protrus_core::Revision), ModuleRecord>>,
+    idempotency: Mutex<BTreeMap<String, DeployRequest>>,
+    audit: Mutex<Vec<AuditRecord>>,
+    audit_sink: Arc<dyn AuditSink>,
+}
+
+impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
+    pub fn new(store: S, backend: B, router: Arc<RouteRegistry>, gates: GatePipeline) -> Self {
+        Self::new_with_dependencies(
+            store,
+            backend,
+            router,
+            gates,
+            Arc::new(DependencyRegistry::default()),
+        )
+    }
+    pub fn new_with_dependencies(
+        store: S,
+        backend: B,
+        router: Arc<RouteRegistry>,
+        gates: GatePipeline,
+        dependencies: Arc<DependencyRegistry>,
+    ) -> Self {
+        Self::new_with_dependencies_artifacts_and_audit(
+            store,
+            backend,
+            router,
+            gates,
+            dependencies,
+            Arc::new(MemoryArtifactRepository::default()),
+            Arc::new(MemoryAuditSink::default()),
+        )
+    }
+    pub fn new_with_dependencies_and_artifacts(
+        store: S,
+        backend: B,
+        router: Arc<RouteRegistry>,
+        gates: GatePipeline,
+        dependencies: Arc<DependencyRegistry>,
+        artifacts: Arc<dyn ArtifactRepository>,
+    ) -> Self {
+        Self::new_with_dependencies_artifacts_and_audit(
+            store,
+            backend,
+            router,
+            gates,
+            dependencies,
+            artifacts,
+            Arc::new(MemoryAuditSink::default()),
+        )
+    }
+    pub fn new_with_dependencies_artifacts_and_audit(
+        store: S,
+        backend: B,
+        router: Arc<RouteRegistry>,
+        gates: GatePipeline,
+        dependencies: Arc<DependencyRegistry>,
+        artifacts: Arc<dyn ArtifactRepository>,
+        audit_sink: Arc<dyn AuditSink>,
+    ) -> Self {
+        Self {
+            store,
+            backend,
+            router,
+            gates,
+            dependencies,
+            artifacts,
+            data_plane: None,
+            active_leases: Mutex::new(BTreeMap::new()),
+            draining_leases: Mutex::new(BTreeMap::new()),
+            draining_targets: Mutex::new(BTreeMap::new()),
+            idempotency: Mutex::new(BTreeMap::new()),
+            audit: Mutex::new(vec![]),
+            audit_sink,
+        }
+    }
+    pub fn router(&self) -> &Arc<RouteRegistry> {
+        &self.router
+    }
+    pub fn dependencies(&self) -> &Arc<DependencyRegistry> {
+        &self.dependencies
+    }
+    pub fn artifacts(&self) -> &Arc<dyn ArtifactRepository> {
+        &self.artifacts
+    }
+    /// Adds an opt-in module-serving data-plane companion. Existing hosts that use lifecycle
+    /// only retain their previous behavior.
+    pub fn with_data_plane_activation(mut self, data_plane: Arc<dyn DataPlaneActivation>) -> Self {
+        self.data_plane = Some(data_plane);
+        self
+    }
+    fn activate_data_plane(
+        &self,
+        record: &ModuleRecord,
+        artifact: Option<&SignedArtifact>,
+    ) -> Result<(), DeploymentError> {
+        let Some(data_plane) = &self.data_plane else {
+            return Ok(());
+        };
+        let artifact = artifact.ok_or_else(|| {
+            DeploymentError::InvalidState("data-plane activation requires a signed artifact".into())
+        })?;
+        data_plane
+            .activate(record, artifact)
+            .map_err(DeploymentError::Runtime)
+    }
+    fn deactivate_data_plane(&self, record: &ModuleRecord) {
+        if let Some(data_plane) = &self.data_plane {
+            data_plane.deactivate(record);
+        }
+    }
+    pub fn audit(&self) -> Vec<AuditRecord> {
+        self.audit
+            .lock()
+            .expect("audit lock is not poisoned")
+            .clone()
+    }
+    pub fn module_record(
+        &self,
+        module_id: &ModuleId,
+    ) -> Result<Option<ModuleRecord>, DeploymentError> {
+        self.store.load(module_id).map_err(Self::store_error)
+    }
+    pub fn runtime_id(&self, record: &ModuleRecord) -> Option<String> {
+        if record.observed_state != protrus_core::ObservedState::Active {
+            return None;
+        }
+        self.backend.runtime_id(record)
+    }
+    pub fn active_module_records(&self) -> Result<Vec<ModuleRecord>, DeploymentError> {
+        self.store.list_active().map_err(Self::store_error)
+    }
+    pub fn module_history(
+        &self,
+        module_id: &ModuleId,
+    ) -> Result<Vec<ModuleRecord>, DeploymentError> {
+        self.store.history(module_id).map_err(Self::store_error)
+    }
+    fn store_error(error: S::Error) -> DeploymentError {
+        DeploymentError::Store(error.to_string())
+    }
+    fn resolve_dependency_leases(
+        &self,
+        record: &ModuleRecord,
+    ) -> Result<Vec<GenerationLease>, DeploymentError> {
+        record
+            .dependency_generations
+            .iter()
+            .map(|generation| {
+                self.dependencies
+                    .resolve(generation)
+                    .map_err(|error| DeploymentError::Dependency(error.to_string()))
+            })
+            .collect()
+    }
+    fn route_specs(routes: &[RouteKey]) -> Vec<RouteSpec> {
+        routes
+            .iter()
+            .map(|route| RouteSpec {
+                method: route.method.clone(),
+                path: route.path.clone(),
+            })
+            .collect()
+    }
+    fn propagate_generation(
+        &self,
+        provider: &ModuleRecord,
+        previous: &protrus_core::GenerationId,
+        current: &protrus_core::GenerationId,
+    ) {
+        for module_id in self.dependencies.dependents(previous) {
+            let result = (|| -> Result<(), DeploymentError> {
+                let Some(mut consumer) = self.store.load(&module_id).map_err(Self::store_error)?
+                else {
+                    return Ok(());
+                };
+                if consumer.observed_state != ObservedState::Active
+                    || !consumer.dependency_generations.contains(previous)
+                {
+                    return Ok(());
+                }
+                let expected = consumer.revision.clone();
+                consumer.revision = Revision(expected.0.checked_add(1).ok_or_else(|| {
+                    DeploymentError::InvalidState("consumer revision overflow".into())
+                })?);
+                for generation in &mut consumer.dependency_generations {
+                    if generation == previous {
+                        *generation = current.clone();
+                    }
+                }
+                let routes = consumer
+                    .routes
+                    .iter()
+                    .map(|route| RouteKey::parse(&route.method, &route.path))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let signed_artifact = self
+                    .artifacts
+                    .load(&ArtifactDigest(consumer.artifact_digest.clone()))
+                    .map_err(|error| DeploymentError::ArtifactRepository(error.to_string()))?;
+                self.deploy(DeployRequest {
+                    idempotency_key: format!(
+                        "propagate:{}:{}:{}:{}",
+                        provider.module_id, provider.revision.0, module_id, expected.0
+                    ),
+                    expected_revision: Some(expected),
+                    record: consumer,
+                    routes,
+                    signed_artifact,
+                })?;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                // A failed candidate may already have restored the active record. A preflight
+                // failure has not, so record the same sticky state here as well.
+                if let Ok(Some(mut active)) = self.store.load(&module_id)
+                    && active.observed_state == ObservedState::Active
+                    && active.dependency_generations.contains(previous)
+                {
+                    active.sticky_reason = Some(error.to_string());
+                    let _ = self.store.save(&active);
+                    self.audit_event("propagate", &active, format!("sticky: {error}"));
+                }
+            }
+        }
+    }
+    fn partition_reconcile_records(
+        records: Vec<ModuleRecord>,
+    ) -> (Vec<ModuleRecord>, Vec<ModuleRecord>) {
+        let providers: BTreeMap<_, _> = records
+            .iter()
+            .filter_map(|record| {
+                record
+                    .provided_generation
+                    .as_ref()
+                    .map(|generation| (generation.clone(), record.module_id.clone()))
+            })
+            .collect();
+        let mut remaining: BTreeMap<_, _> = records
+            .into_iter()
+            .map(|record| (record.module_id.clone(), record))
+            .collect();
+        let mut ordered = Vec::with_capacity(remaining.len());
+        while !remaining.is_empty() {
+            let ready: Vec<_> = remaining
+                .iter()
+                .filter(|(_, record)| {
+                    record.dependency_generations.iter().all(|generation| {
+                        providers
+                            .get(generation)
+                            .is_none_or(|provider| !remaining.contains_key(provider))
+                    })
+                })
+                .map(|(module_id, _)| module_id.clone())
+                .collect();
+            if ready.is_empty() {
+                return (ordered, remaining.into_values().collect());
+            }
+            for module_id in ready {
+                ordered.push(
+                    remaining
+                        .remove(&module_id)
+                        .expect("ready module must remain present"),
+                );
+            }
+        }
+        (ordered, vec![])
+    }
+    fn duplicate_outcome(
+        &self,
+        request: &DeployRequest,
+    ) -> Result<DeploymentOutcome, DeploymentError> {
+        let record = self
+            .store
+            .load(&request.record.module_id)
+            .map_err(Self::store_error)?
+            .unwrap_or_else(|| request.record.clone());
+        Ok(DeploymentOutcome {
+            record,
+            disposition: DeploymentDisposition::Duplicate,
+        })
+    }
+    fn retry_draining_target(
+        &self,
+        key: &(ModuleId, protrus_core::Revision),
+    ) -> Result<(), DeploymentError> {
+        let target = self
+            .draining_targets
+            .lock()
+            .expect("draining target lock is not poisoned")
+            .get(key)
+            .cloned()
+            .ok_or_else(|| {
+                DeploymentError::InvalidState("draining target does not exist".into())
+            })?;
+        self.backend
+            .drain_and_stop(&target)
+            .map_err(|error| DeploymentError::Runtime(error.to_string()))?;
+        self.deactivate_data_plane(&target);
+        if let Some(mut current) = self.store.load(&key.0).map_err(Self::store_error)? {
+            current
+                .pending_cleanup
+                .retain(|cleanup| cleanup.revision != key.1);
+            self.store.save(&current).map_err(Self::store_error)?;
+        }
+        self.draining_targets
+            .lock()
+            .expect("draining target lock is not poisoned")
+            .remove(key);
+        self.draining_leases
+            .lock()
+            .expect("draining lease lock is not poisoned")
+            .remove(key);
+        self.audit_event("drain_cleanup", &target, "stopped");
+        Ok(())
+    }
+    fn restore_persisted_cleanup(&self, record: &ModuleRecord) -> Result<(), DeploymentError> {
+        for cleanup in &record.pending_cleanup {
+            let key = (record.module_id.clone(), cleanup.revision.clone());
+            if self
+                .draining_targets
+                .lock()
+                .expect("draining target lock is not poisoned")
+                .contains_key(&key)
+            {
+                continue;
+            }
+            let leases = cleanup
+                .dependency_generations
+                .iter()
+                .map(|generation| {
+                    self.dependencies
+                        .resolve(generation)
+                        .map_err(|error| DeploymentError::Dependency(error.to_string()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut target = record.clone();
+            target.revision = cleanup.revision.clone();
+            target.artifact_digest = cleanup.artifact_digest.clone();
+            target.dependency_generations = cleanup.dependency_generations.clone();
+            target.observed_state = ObservedState::Draining;
+            target.pending_cleanup = vec![];
+            self.draining_targets
+                .lock()
+                .expect("draining target lock is not poisoned")
+                .insert(key.clone(), target);
+            self.draining_leases
+                .lock()
+                .expect("draining lease lock is not poisoned")
+                .insert(key, leases);
+        }
+        Ok(())
+    }
+    fn audit_event(
+        &self,
+        operation: &'static str,
+        record: &ModuleRecord,
+        outcome: impl Into<String>,
+    ) {
+        let outcome = outcome.into();
+        let event = AuditRecord {
+            operation,
+            module_id: record.module_id.clone(),
+            revision: record.revision.0,
+            artifact_digest: record.artifact_digest.clone(),
+            desired_state: record.desired_state,
+            observed_state: record.observed_state,
+            observed_binding: record.observed_binding.clone(),
+            sticky_reason: record.sticky_reason.clone(),
+            outcome: outcome.clone(),
+        };
+        let _ = self.audit_sink.append(&AuditEvent {
+            actor: None,
+            action: operation.into(),
+            module_id: event.module_id.clone(),
+            revision: protrus_core::Revision(event.revision),
+            artifact_digest: event.artifact_digest.clone(),
+            desired_state: event.desired_state,
+            observed_state: event.observed_state,
+            outcome,
+        });
+        self.audit
+            .lock()
+            .expect("audit lock is not poisoned")
+            .push(event);
+    }
+
+    pub fn deploy(&self, mut request: DeployRequest) -> Result<DeploymentOutcome, DeploymentError> {
+        request.record.routes = Self::route_specs(&request.routes);
+        request.record.sticky_reason = None;
+        let mut keys = self
+            .idempotency
+            .lock()
+            .expect("idempotency lock is not poisoned");
+        if let Some(previous) = keys.get(&request.idempotency_key) {
+            if previous.record == request.record && previous.routes == request.routes {
+                return self.duplicate_outcome(previous);
+            }
+            return Err(DeploymentError::IdempotencyConflict(
+                request.idempotency_key,
+            ));
+        }
+        if let Err(error) = self.gates.check(&request) {
+            self.audit_event(
+                "deploy",
+                &request.record,
+                format!("gate_rejected:{}:{}", error.gate, error.reason),
+            );
+            return Err(error.into());
+        }
+        if let Some(signed) = &request.signed_artifact {
+            let digest = self
+                .artifacts
+                .publish(signed)
+                .map_err(|error| DeploymentError::ArtifactRepository(error.to_string()))?;
+            if digest.0 != request.record.artifact_digest {
+                return Err(DeploymentError::InvalidState(
+                    "published artifact digest does not match deployment record".into(),
+                ));
+            }
+        }
+        if request.record.desired_state == DesiredState::PendingApproval {
+            let mut pending = request.record.clone();
+            pending.observed_state = ObservedState::Absent;
+            self.store.save(&pending).map_err(Self::store_error)?;
+            keys.insert(request.idempotency_key.clone(), request);
+            self.audit_event("deploy", &pending, "pending_approval");
+            return Ok(DeploymentOutcome {
+                record: pending,
+                disposition: DeploymentDisposition::PendingApproval,
+            });
+        }
+        if request.record.desired_state != DesiredState::Active {
+            return Err(DeploymentError::InvalidState(
+                "deploy requires active or pending_approval desired state".into(),
+            ));
+        }
+        let leases = self.resolve_dependency_leases(&request.record)?;
+        let old = self
+            .store
+            .load(&request.record.module_id)
+            .map_err(Self::store_error)?;
+        if old.as_ref().is_some_and(|old| {
+            old.revision == request.record.revision
+                && old.artifact_digest != request.record.artifact_digest
+        }) {
+            return Err(DeploymentError::InvalidState(
+                "a module revision cannot be rebound to another artifact".into(),
+            ));
+        }
+        if let Some(expected) = &request.expected_revision
+            && old.as_ref().map(|record| &record.revision) != Some(expected)
+        {
+            return Err(DeploymentError::RevisionConflict {
+                expected: Some(expected.clone()),
+                actual: old.as_ref().map(|record| record.revision.clone()),
+            });
+        }
+        let previous_generation = old
+            .as_ref()
+            .and_then(|record| record.provided_generation.clone());
+        let mut preparing = request.record.clone();
+        preparing.observed_state = ObservedState::Preparing;
+        self.store.save(&preparing).map_err(Self::store_error)?;
+        let lifecycle = (|| -> Result<(), DeploymentError> {
+            self.backend
+                .prepare(&preparing)
+                .map_err(|e| DeploymentError::Runtime(e.to_string()))?;
+            self.backend
+                .verify(&preparing)
+                .map_err(|e| DeploymentError::Runtime(e.to_string()))?;
+            let current = self
+                .store
+                .load(&preparing.module_id)
+                .map_err(Self::store_error)?;
+            if current.as_ref() != Some(&preparing) {
+                return Err(DeploymentError::Superseded);
+            }
+            self.backend
+                .activate(&preparing)
+                .map_err(|e| DeploymentError::Runtime(e.to_string()))?;
+            self.activate_data_plane(&preparing, request.signed_artifact.as_ref())?;
+            self.router.install_or_replace(
+                preparing.module_id.clone(),
+                preparing.revision.clone(),
+                request.routes.clone(),
+            )?;
+            Ok(())
+        })();
+        if let Err(error) = lifecycle {
+            let _ = self.backend.drain_and_stop(&preparing);
+            self.deactivate_data_plane(&preparing);
+            if error == DeploymentError::Superseded {
+                self.audit_event("deploy", &preparing, "superseded");
+                return Err(error);
+            }
+            let restored = old.map_or_else(
+                || {
+                    let mut absent = preparing.clone();
+                    absent.observed_state = ObservedState::Absent;
+                    absent.observed_binding = None;
+                    absent
+                },
+                |mut old| {
+                    if old.observed_state == ObservedState::Active {
+                        old.sticky_reason = Some(error.to_string());
+                    }
+                    old
+                },
+            );
+            self.store.save(&restored).map_err(Self::store_error)?;
+            self.audit_event("deploy", &restored, format!("failed: {error}"));
+            return Err(error);
+        }
+        let mut active = preparing;
+        active.observed_state = ObservedState::Active;
+        active.sticky_reason = None;
+        active.observed_binding = Some(ObservedBinding {
+            artifact_digest: active.artifact_digest.clone(),
+            dependency_generations: active.dependency_generations.clone(),
+        });
+        self.store.save(&active).map_err(Self::store_error)?;
+        self.dependencies
+            .bind(
+                active.module_id.clone(),
+                active.dependency_generations.clone(),
+            )
+            .map_err(|error| DeploymentError::Dependency(error.to_string()))?;
+        if let Some(generation) = &active.provided_generation {
+            self.dependencies.publish(generation.clone());
+        }
+        let old_leases = self
+            .active_leases
+            .lock()
+            .expect("active lease lock is not poisoned")
+            .insert(active.module_id.clone(), leases);
+        keys.insert(request.idempotency_key.clone(), request);
+        self.audit_event("deploy", &active, "active");
+        if let Some(old) = old.filter(|old| {
+            old.observed_state != ObservedState::Absent && old.revision != active.revision
+        }) {
+            let old_key = (old.module_id.clone(), old.revision.clone());
+            self.draining_targets
+                .lock()
+                .expect("draining target lock is not poisoned")
+                .insert(old_key.clone(), old.clone());
+            if let Some(leases) = old_leases {
+                self.draining_leases
+                    .lock()
+                    .expect("draining lease lock is not poisoned")
+                    .insert(old_key.clone(), leases);
+            }
+            if let Err(error) = self.retry_draining_target(&old_key) {
+                active.pending_cleanup.push(PendingCleanup {
+                    revision: old.revision.clone(),
+                    artifact_digest: old.artifact_digest.clone(),
+                    dependency_generations: old.dependency_generations.clone(),
+                });
+                self.store.save(&active).map_err(Self::store_error)?;
+                self.audit_event("deploy", &old, format!("previous_stop_failed: {error}"));
+            }
+        }
+        drop(keys);
+        if let (Some(previous), Some(current)) =
+            (previous_generation, active.provided_generation.clone())
+            && previous != current
+        {
+            self.propagate_generation(&active, &previous, &current);
+        }
+        Ok(DeploymentOutcome {
+            record: active,
+            disposition: DeploymentDisposition::Activated,
+        })
+    }
+
+    pub fn approve(&self, request: DeployRequest) -> Result<DeploymentOutcome, DeploymentError> {
+        let mut active_request = request.clone();
+        active_request.record.desired_state = DesiredState::Active;
+        active_request.record.routes = Self::route_specs(&active_request.routes);
+        if let Some(previous) = self
+            .idempotency
+            .lock()
+            .expect("idempotency lock is not poisoned")
+            .get(&request.idempotency_key)
+        {
+            if previous.record == active_request.record && previous.routes == active_request.routes
+            {
+                return self.duplicate_outcome(previous);
+            }
+            return Err(DeploymentError::IdempotencyConflict(
+                request.idempotency_key,
+            ));
+        }
+        let pending = self
+            .store
+            .load(&request.record.module_id)
+            .map_err(Self::store_error)?
+            .ok_or_else(|| {
+                DeploymentError::InvalidState("approval target does not exist".into())
+            })?;
+        if pending.desired_state != DesiredState::PendingApproval
+            || pending.revision != request.record.revision
+            || pending.artifact_digest != request.record.artifact_digest
+            || pending.dependency_generations != request.record.dependency_generations
+            || pending.routes != Self::route_specs(&request.routes)
+        {
+            return Err(DeploymentError::InvalidState(
+                "approval target does not match the pending artifact binding".into(),
+            ));
+        }
+        active_request.record = pending;
+        active_request.record.desired_state = DesiredState::Active;
+        self.deploy(active_request)
+    }
+    pub fn approve_pending(
+        &self,
+        module_id: &ModuleId,
+        approver: &str,
+    ) -> Result<DeploymentOutcome, DeploymentError> {
+        let pending = self
+            .store
+            .load(module_id)
+            .map_err(Self::store_error)?
+            .ok_or_else(|| {
+                DeploymentError::InvalidState("approval target does not exist".into())
+            })?;
+        if pending.desired_state != DesiredState::PendingApproval {
+            return Err(DeploymentError::InvalidState(
+                "approval target is not pending approval".into(),
+            ));
+        }
+        let signed_artifact = self
+            .artifacts
+            .load(&ArtifactDigest(pending.artifact_digest.clone()))
+            .map_err(|error| DeploymentError::ArtifactRepository(error.to_string()))?;
+        let routes = pending
+            .routes
+            .iter()
+            .map(|route| RouteKey::parse(&route.method, &route.path))
+            .collect::<Result<Vec<_>, _>>()?;
+        let outcome = self.approve(DeployRequest {
+            idempotency_key: format!("approve:{}:{}:{approver}", module_id, pending.revision.0),
+            expected_revision: Some(pending.revision.clone()),
+            record: pending,
+            routes,
+            signed_artifact,
+        })?;
+        let _ = self.audit_sink.append(&AuditEvent {
+            actor: Some(approver.into()),
+            action: "approve".into(),
+            module_id: outcome.record.module_id.clone(),
+            revision: outcome.record.revision.clone(),
+            artifact_digest: outcome.record.artifact_digest.clone(),
+            desired_state: outcome.record.desired_state,
+            observed_state: outcome.record.observed_state,
+            outcome: "active".into(),
+        });
+        Ok(outcome)
+    }
+
+    pub fn reject(&self, module_id: &ModuleId) -> Result<(), DeploymentError> {
+        self.stop("reject", module_id, DesiredState::Inactive)
+    }
+    pub fn reject_pending(
+        &self,
+        module_id: &ModuleId,
+        approver: &str,
+    ) -> Result<(), DeploymentError> {
+        let pending = self
+            .store
+            .load(module_id)
+            .map_err(Self::store_error)?
+            .ok_or_else(|| {
+                DeploymentError::InvalidState("rejection target does not exist".into())
+            })?;
+        if pending.desired_state != DesiredState::PendingApproval {
+            return Err(DeploymentError::InvalidState(
+                "rejection target is not pending approval".into(),
+            ));
+        }
+        self.reject(module_id)?;
+        let record = self
+            .store
+            .load(module_id)
+            .map_err(Self::store_error)?
+            .expect("rejection persists module record");
+        let _ = self.audit_sink.append(&AuditEvent {
+            actor: Some(approver.into()),
+            action: "reject".into(),
+            module_id: record.module_id.clone(),
+            revision: record.revision.clone(),
+            artifact_digest: record.artifact_digest.clone(),
+            desired_state: record.desired_state,
+            observed_state: record.observed_state,
+            outcome: "absent".into(),
+        });
+        Ok(())
+    }
+    pub fn uninstall(&self, module_id: &ModuleId) -> Result<(), DeploymentError> {
+        self.stop("uninstall", module_id, DesiredState::Inactive)
+    }
+    fn stop(
+        &self,
+        operation: &'static str,
+        module_id: &ModuleId,
+        desired_state: DesiredState,
+    ) -> Result<(), DeploymentError> {
+        let mut record = self
+            .store
+            .load(module_id)
+            .map_err(Self::store_error)?
+            .ok_or_else(|| {
+                DeploymentError::InvalidState(format!("{} target does not exist", operation))
+            })?;
+        if record.observed_state != ObservedState::Absent {
+            record.observed_state = ObservedState::Draining;
+            self.store.save(&record).map_err(Self::store_error)?;
+            self.router.remove(module_id);
+            if let Err(error) = self.backend.drain_and_stop(&record) {
+                let error = DeploymentError::Runtime(error.to_string());
+                self.audit_event(operation, &record, format!("failed: {error}"));
+                return Err(error);
+            }
+            self.deactivate_data_plane(&record);
+        }
+        record.desired_state = desired_state;
+        record.observed_state = ObservedState::Absent;
+        record.observed_binding = None;
+        record.sticky_reason = None;
+        self.store.save(&record).map_err(Self::store_error)?;
+        self.active_leases
+            .lock()
+            .expect("active lease lock is not poisoned")
+            .remove(module_id);
+        self.dependencies.unbind(module_id);
+        self.audit_event(operation, &record, "absent");
+        Ok(())
+    }
+
+    /// The caller resolves the historical artifact and routes, then submits it as
+    /// a normal active candidate. This keeps storage independent of artifact IO.
+    pub fn rollback(&self, request: DeployRequest) -> Result<DeploymentOutcome, DeploymentError> {
+        self.deploy(request)
+    }
+    pub fn rollback_stored(
+        &self,
+        module_id: &ModuleId,
+        target_revision: Revision,
+    ) -> Result<DeploymentOutcome, DeploymentError> {
+        let current = self
+            .store
+            .load(module_id)
+            .map_err(Self::store_error)?
+            .ok_or_else(|| {
+                DeploymentError::InvalidState("rollback target is not installed".into())
+            })?;
+        let mut target = self
+            .store
+            .history(module_id)
+            .map_err(Self::store_error)?
+            .into_iter()
+            .find(|record| record.revision == target_revision)
+            .ok_or_else(|| {
+                DeploymentError::InvalidState("rollback version does not exist".into())
+            })?;
+        target.revision = Revision(current.revision.0 + 1);
+        target.desired_state = DesiredState::Active;
+        let routes = target
+            .routes
+            .iter()
+            .map(|route| RouteKey::parse(&route.method, &route.path))
+            .collect::<Result<Vec<_>, _>>()?;
+        let signed_artifact = self
+            .artifacts
+            .load(&ArtifactDigest(target.artifact_digest.clone()))
+            .map_err(|error| DeploymentError::ArtifactRepository(error.to_string()))?;
+        self.rollback(DeployRequest {
+            idempotency_key: format!("rollback:{module_id}:{}", target_revision.0),
+            expected_revision: Some(current.revision),
+            record: target,
+            routes,
+            signed_artifact,
+        })
+    }
+    pub fn reconcile(
+        &self,
+        requests: impl IntoIterator<Item = DeployRequest>,
+    ) -> Vec<Result<DeploymentOutcome, DeploymentError>> {
+        requests
+            .into_iter()
+            .filter(|request| request.record.desired_state == DesiredState::Active)
+            .map(|request| self.deploy(request))
+            .collect()
+    }
+    pub fn reconcile_stored(
+        &self,
+    ) -> Result<Vec<Result<DeploymentOutcome, DeploymentError>>, DeploymentError> {
+        let (records, cyclic) =
+            Self::partition_reconcile_records(self.store.list_active().map_err(Self::store_error)?);
+        let mut outcomes = Vec::new();
+        for mut record in cyclic {
+            record.observed_state = ObservedState::Degraded;
+            record.observed_binding = None;
+            record.sticky_reason = Some("dependency cycle".into());
+            self.store.save(&record).map_err(Self::store_error)?;
+            self.audit_event("reconcile", &record, "dependency_cycle");
+            outcomes.push(Err(DeploymentError::InvalidState(
+                "dependency cycle".into(),
+            )));
+        }
+        outcomes.extend(
+            records
+                .into_iter()
+                .filter(|record| record.desired_state == DesiredState::Active)
+                .map(|record| {
+                    self.restore_persisted_cleanup(&record)?;
+                    let routes = record
+                        .routes
+                        .iter()
+                        .map(|route| RouteKey::parse(&route.method, &route.path))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let result = self.deploy(DeployRequest {
+                        idempotency_key: format!(
+                            "reconcile:{}:{}",
+                            record.module_id.as_str(),
+                            record.revision.0
+                        ),
+                        expected_revision: Some(record.revision.clone()),
+                        record: record.clone(),
+                        routes,
+                        signed_artifact: self
+                            .artifacts
+                            .load(&ArtifactDigest(record.artifact_digest.clone()))
+                            .map_err(|error| {
+                                DeploymentError::ArtifactRepository(error.to_string())
+                            })?,
+                    });
+                    if let Err(error) = &result {
+                        let mut degraded = self
+                            .store
+                            .load(&record.module_id)
+                            .map_err(Self::store_error)?
+                            .unwrap_or(record);
+                        degraded.observed_state = ObservedState::Degraded;
+                        degraded.observed_binding = None;
+                        degraded.sticky_reason = Some(error.to_string());
+                        self.store.save(&degraded).map_err(Self::store_error)?;
+                    } else {
+                        self.retry_draining(&record.module_id)?;
+                    }
+                    result
+                }),
+        );
+        Ok(outcomes)
+    }
+    pub fn retry_draining(&self, module_id: &ModuleId) -> Result<usize, DeploymentError> {
+        let targets: Vec<_> = self
+            .draining_targets
+            .lock()
+            .expect("draining target lock is not poisoned")
+            .keys()
+            .filter(|(draining_module, _)| draining_module == module_id)
+            .cloned()
+            .collect();
+        for target in &targets {
+            self.retry_draining_target(target)?;
+        }
+        Ok(targets.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+    use protrus_artifact::{
+        ArtifactBundle, FsArtifactRepository, ManifestV1, MemoryArtifactRepository, Route,
+    };
+    use protrus_core::{GenerationId, Revision, RuntimeError};
+    use protrus_runtime_wasm::{SharedWasmBackend, WasmArtifact, WasmBackend};
+    use protrus_store_fs::{FsAuditSink, FsModuleStore};
+    use std::{
+        path::PathBuf,
+        sync::{
+            Mutex,
+            atomic::{AtomicU64, Ordering},
+        },
+    };
+
+    static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn persistent_test_root() -> PathBuf {
+        let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "protrus-gate-persistence-test-{}-{sequence}",
+            std::process::id()
+        ))
+    }
+    #[derive(Clone, Default)]
+    struct MemoryStore(Arc<Mutex<BTreeMap<ModuleId, ModuleRecord>>>);
+    impl ModuleStore for MemoryStore {
+        type Error = std::convert::Infallible;
+        fn save(&self, r: &ModuleRecord) -> Result<(), Self::Error> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(r.module_id.clone(), r.clone());
+            Ok(())
+        }
+        fn load(&self, id: &ModuleId) -> Result<Option<ModuleRecord>, Self::Error> {
+            Ok(self.0.lock().unwrap().get(id).cloned())
+        }
+        fn list_active(&self) -> Result<Vec<ModuleRecord>, Self::Error> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|record| record.desired_state == DesiredState::Active)
+                .cloned()
+                .collect())
+        }
+        fn history(&self, id: &ModuleId) -> Result<Vec<ModuleRecord>, Self::Error> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .into_iter()
+                .collect())
+        }
+    }
+    impl MemoryStore {
+        fn record(&self, id: &ModuleId) -> Option<ModuleRecord> {
+            self.0.lock().unwrap().get(id).cloned()
+        }
+    }
+    #[derive(Default)]
+    struct Backend {
+        fail_verify: bool,
+    }
+    impl RuntimeBackend for Backend {
+        fn prepare(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn verify(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            if self.fail_verify {
+                Err(RuntimeError {
+                    phase: "verify",
+                    message: "fixture".into(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+        fn activate(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn drain_and_stop(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+    }
+    struct CountingBackend {
+        stops: Arc<Mutex<u32>>,
+    }
+    struct FailingStopBackend;
+    impl RuntimeBackend for FailingStopBackend {
+        fn prepare(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn verify(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn activate(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn drain_and_stop(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Err(RuntimeError {
+                phase: "stop",
+                message: "fixture".into(),
+            })
+        }
+    }
+    impl RuntimeBackend for CountingBackend {
+        fn prepare(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn verify(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn activate(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn drain_and_stop(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            *self.stops.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+    struct SelectiveBackend {
+        failing_module: ModuleId,
+    }
+    struct FailsOnceStopBackend(Mutex<bool>);
+    impl RuntimeBackend for FailsOnceStopBackend {
+        fn prepare(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn verify(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn activate(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn drain_and_stop(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            let mut failed = self.0.lock().unwrap();
+            if !*failed {
+                *failed = true;
+                Err(RuntimeError {
+                    phase: "stop",
+                    message: "fixture".into(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+    }
+    struct ArtifactSelectiveBackend;
+    struct GenerationSelectiveBackend {
+        rejected: Arc<Mutex<Option<GenerationId>>>,
+    }
+    impl RuntimeBackend for GenerationSelectiveBackend {
+        fn prepare(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn verify(&self, record: &ModuleRecord) -> Result<(), RuntimeError> {
+            if self
+                .rejected
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|generation| record.dependency_generations.contains(generation))
+            {
+                return Err(RuntimeError {
+                    phase: "verify",
+                    message: "dependent gate rejected generation".into(),
+                });
+            }
+            Ok(())
+        }
+        fn activate(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn drain_and_stop(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+    }
+    impl RuntimeBackend for ArtifactSelectiveBackend {
+        fn prepare(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn verify(&self, record: &ModuleRecord) -> Result<(), RuntimeError> {
+            if record.artifact_digest == "sha256:2" {
+                Err(RuntimeError {
+                    phase: "verify",
+                    message: "fixture".into(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+        fn activate(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn drain_and_stop(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+    }
+    struct MutatingBackend {
+        store: MemoryStore,
+        mutate_on_verify: Mutex<bool>,
+    }
+    impl MutatingBackend {
+        fn supersede_next_candidate(&self) {
+            *self.mutate_on_verify.lock().unwrap() = true;
+        }
+    }
+    impl RuntimeBackend for MutatingBackend {
+        fn prepare(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn verify(&self, record: &ModuleRecord) -> Result<(), RuntimeError> {
+            let mut mutate = self.mutate_on_verify.lock().unwrap();
+            if *mutate {
+                *mutate = false;
+                let mut external = record.clone();
+                external.revision = Revision(99);
+                external.artifact_digest = "sha256:external".into();
+                external.observed_state = ObservedState::Active;
+                self.store.save(&external).unwrap();
+            }
+            Ok(())
+        }
+        fn activate(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn drain_and_stop(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+    }
+    struct OrderingBackend {
+        prepared: Arc<Mutex<Vec<ModuleId>>>,
+    }
+    impl RuntimeBackend for OrderingBackend {
+        fn prepare(&self, record: &ModuleRecord) -> Result<(), RuntimeError> {
+            self.prepared.lock().unwrap().push(record.module_id.clone());
+            Ok(())
+        }
+        fn verify(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn activate(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn drain_and_stop(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+    }
+    struct EventBackend {
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+    impl RuntimeBackend for EventBackend {
+        fn prepare(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            self.events.lock().unwrap().push("prepare");
+            Ok(())
+        }
+        fn verify(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            self.events.lock().unwrap().push("verify");
+            Ok(())
+        }
+        fn activate(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            self.events.lock().unwrap().push("activate");
+            Ok(())
+        }
+        fn drain_and_stop(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            self.events.lock().unwrap().push("stop");
+            Ok(())
+        }
+    }
+    struct RecordingDataPlane {
+        events: Arc<Mutex<Vec<String>>>,
+    }
+    impl DataPlaneActivation for RecordingDataPlane {
+        fn activate(&self, record: &ModuleRecord, _: &SignedArtifact) -> Result<(), String> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("activate:{}", record.revision.0));
+            Ok(())
+        }
+        fn deactivate(&self, record: &ModuleRecord) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("deactivate:{}", record.revision.0));
+        }
+    }
+    struct RejectingGate;
+    impl Gate for RejectingGate {
+        fn name(&self) -> &'static str {
+            "reject"
+        }
+        fn check(&self, _: &DeployRequest) -> Result<(), GateRejection> {
+            Err(GateRejection {
+                gate: self.name(),
+                reason: "fixture".into(),
+            })
+        }
+    }
+    impl RuntimeBackend for SelectiveBackend {
+        fn prepare(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn verify(&self, record: &ModuleRecord) -> Result<(), RuntimeError> {
+            if record.module_id == self.failing_module {
+                Err(RuntimeError {
+                    phase: "verify",
+                    message: "fixture".into(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+        fn activate(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn drain_and_stop(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+    }
+    fn request(key: &str, revision: u64, path: &str) -> DeployRequest {
+        let id = ModuleId::parse("hello").unwrap();
+        DeployRequest {
+            idempotency_key: key.into(),
+            expected_revision: None,
+            record: ModuleRecord {
+                module_id: id,
+                revision: Revision(revision),
+                scope: None,
+                artifact_digest: format!("sha256:{revision}"),
+                dependency_generations: vec![],
+                provided_generation: None,
+                observed_binding: None,
+                sticky_reason: None,
+                routes: vec![],
+                pending_cleanup: vec![],
+                desired_state: DesiredState::Active,
+                observed_state: ObservedState::Absent,
+            },
+            routes: vec![RouteKey::parse("GET", path).unwrap()],
+            signed_artifact: None,
+        }
+    }
+    fn signed_request(
+        key: &str,
+        revision: u64,
+        path: &str,
+        capabilities: Vec<&str>,
+        signing_key: &SigningKey,
+    ) -> DeployRequest {
+        let mut request = request(key, revision, path);
+        let bundle = ArtifactBundle {
+            manifest: ManifestV1 {
+                api_version: "protrus.io/v1alpha1".into(),
+                kind: "Module".into(),
+                id: request.record.module_id.clone(),
+                version: format!("{revision}.0.0"),
+                component_abi_version: 1,
+                scope: None,
+                routes: vec![Route {
+                    method: "GET".into(),
+                    path: path.into(),
+                }],
+                capabilities: capabilities.into_iter().map(str::to_owned).collect(),
+            },
+            files: BTreeMap::from([("component.wasm".into(), b"wasm".to_vec())]),
+        };
+        let signed = SignedArtifact::sign(bundle, "release", signing_key).unwrap();
+        request.record.artifact_digest = signed.bundle.digest().unwrap().0;
+        request.signed_artifact = Some(signed);
+        request
+    }
+    #[test]
+    fn failed_candidate_keeps_old_route() {
+        let router = Arc::new(RouteRegistry::default());
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            Backend::default(),
+            router.clone(),
+            GatePipeline::default(),
+        );
+        service.deploy(request("one", 1, "/old")).unwrap();
+        let failing = DeploymentService::new(
+            MemoryStore::default(),
+            Backend { fail_verify: true },
+            router.clone(),
+            GatePipeline::default(),
+        );
+        assert!(failing.deploy(request("two", 2, "/new")).is_err());
+        assert_eq!(
+            router
+                .resolve(&RouteKey::parse("GET", "/old").unwrap())
+                .unwrap()
+                .revision
+                .0,
+            1
+        );
+        assert!(
+            router
+                .resolve(&RouteKey::parse("GET", "/new").unwrap())
+                .is_none()
+        );
+    }
+    #[test]
+    fn signature_and_capability_gates_allow_a_trusted_candidate() {
+        let signing_key = SigningKey::from_bytes(&[8; 32]);
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            Backend::default(),
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::new(vec![
+                Arc::new(SignatureGate::new(BTreeMap::from([(
+                    "release".into(),
+                    signing_key.verifying_key(),
+                )]))),
+                Arc::new(CapabilityPolicyGate::new(["net.read".into()])),
+            ]),
+        );
+        let deploy = signed_request("signed", 1, "/signed", vec!["net.read"], &signing_key);
+        assert_eq!(
+            service.deploy(deploy).unwrap().disposition,
+            DeploymentDisposition::Activated
+        );
+    }
+    #[test]
+    fn candidate_is_superseded_without_overwriting_a_newer_record() {
+        let store = MemoryStore::default();
+        let backend = MutatingBackend {
+            store: store.clone(),
+            mutate_on_verify: Mutex::new(false),
+        };
+        let router = Arc::new(RouteRegistry::default());
+        let service = DeploymentService::new(
+            store.clone(),
+            backend,
+            router.clone(),
+            GatePipeline::default(),
+        );
+        service.deploy(request("first", 1, "/fenced")).unwrap();
+        service.backend.supersede_next_candidate();
+        let mut candidate = request("candidate", 2, "/fenced");
+        candidate.expected_revision = Some(Revision(1));
+
+        assert_eq!(service.deploy(candidate), Err(DeploymentError::Superseded));
+        let stored = store.record(&ModuleId::parse("hello").unwrap()).unwrap();
+        assert_eq!(stored.revision, Revision(99));
+        assert_eq!(stored.artifact_digest, "sha256:external");
+        assert_eq!(
+            router
+                .resolve(&RouteKey::parse("GET", "/fenced").unwrap())
+                .unwrap()
+                .revision,
+            Revision(1)
+        );
+    }
+    #[test]
+    fn capability_policy_rejects_before_routing() {
+        let signing_key = SigningKey::from_bytes(&[6; 32]);
+        let router = Arc::new(RouteRegistry::default());
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            Backend::default(),
+            router.clone(),
+            GatePipeline::new(vec![
+                Arc::new(SignatureGate::new(BTreeMap::from([(
+                    "release".into(),
+                    signing_key.verifying_key(),
+                )]))),
+                Arc::new(CapabilityPolicyGate::new(Vec::new())),
+            ]),
+        );
+        let deploy = signed_request("forbidden", 1, "/forbidden", vec!["db.query"], &signing_key);
+        assert!(matches!(
+            service.deploy(deploy),
+            Err(DeploymentError::Gate(_))
+        ));
+        assert!(
+            router
+                .resolve(&RouteKey::parse("GET", "/forbidden").unwrap())
+                .is_none()
+        );
+        assert!(service.audit().iter().any(|event| {
+            event
+                .outcome
+                .starts_with("gate_rejected:policy:capability db.query is not allowed")
+        }));
+    }
+    #[test]
+    fn capability_policy_enforces_manifest_quota_and_unique_declarations() {
+        let signing_key = SigningKey::from_bytes(&[4; 32]);
+        let gate = CapabilityPolicyGate::with_max_capabilities(
+            ["config.read".into(), "observe.write".into()],
+            1,
+        );
+        let over_limit = signed_request(
+            "quota",
+            1,
+            "/quota",
+            vec!["config.read", "observe.write"],
+            &signing_key,
+        );
+        assert!(
+            gate.check(&over_limit)
+                .unwrap_err()
+                .reason
+                .contains("count 2")
+        );
+        let duplicate = signed_request(
+            "duplicate",
+            1,
+            "/duplicate",
+            vec!["config.read", "config.read"],
+            &signing_key,
+        );
+        let gate = CapabilityPolicyGate::with_max_capabilities(["config.read".into()], 2);
+        assert!(
+            gate.check(&duplicate)
+                .unwrap_err()
+                .reason
+                .contains("more than once")
+        );
+    }
+    #[test]
+    fn failed_replacement_keeps_the_observed_binding_with_a_sticky_reason() {
+        let router = Arc::new(RouteRegistry::default());
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            ArtifactSelectiveBackend,
+            router.clone(),
+            GatePipeline::default(),
+        );
+        service.deploy(request("first", 1, "/sticky")).unwrap();
+        assert!(matches!(
+            service.deploy(request("replacement", 2, "/sticky")),
+            Err(DeploymentError::Runtime(_))
+        ));
+
+        let stored = service
+            .store
+            .record(&ModuleId::parse("hello").unwrap())
+            .unwrap();
+        assert_eq!(stored.observed_state, ObservedState::Active);
+        assert_eq!(stored.observed_binding.unwrap().artifact_digest, "sha256:1");
+        assert!(stored.sticky_reason.unwrap().contains("verify"));
+        assert_eq!(
+            router
+                .resolve(&RouteKey::parse("GET", "/sticky").unwrap())
+                .unwrap()
+                .revision,
+            Revision(1)
+        );
+        let audit = service.audit().pop().unwrap();
+        assert_eq!(audit.artifact_digest, "sha256:1");
+        assert_eq!(audit.observed_state, ObservedState::Active);
+        assert_eq!(audit.observed_binding.unwrap().artifact_digest, "sha256:1");
+        assert!(audit.sticky_reason.unwrap().contains("verify"));
+    }
+    #[test]
+    fn pending_is_never_routed_and_key_is_idempotent() {
+        let router = Arc::new(RouteRegistry::default());
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            Backend::default(),
+            router.clone(),
+            GatePipeline::default(),
+        );
+        let mut req = request("once", 1, "/x");
+        req.record.desired_state = DesiredState::PendingApproval;
+        assert_eq!(
+            service.deploy(req.clone()).unwrap().disposition,
+            DeploymentDisposition::PendingApproval
+        );
+        assert!(router.resolve(&req.routes[0]).is_none());
+        assert_eq!(
+            service.deploy(req).unwrap().disposition,
+            DeploymentDisposition::Duplicate
+        );
+    }
+    #[test]
+    fn approval_cannot_replace_the_pending_artifact_or_dependencies() {
+        let registry = Arc::new(DependencyRegistry::default());
+        let expected_generation = GenerationId("sha256:approved-library".into());
+        registry.publish(expected_generation.clone());
+        let service = DeploymentService::new_with_dependencies(
+            MemoryStore::default(),
+            Backend::default(),
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+            registry,
+        );
+        let mut pending = request("pending-artifact", 1, "/approved");
+        pending.record.desired_state = DesiredState::PendingApproval;
+        pending.record.dependency_generations = vec![expected_generation];
+        let module_id = pending.record.module_id.clone();
+        service.deploy(pending.clone()).unwrap();
+
+        let mut altered = pending;
+        altered.idempotency_key = "approve-altered".into();
+        altered.record.artifact_digest = "sha256:unapproved".into();
+        altered.record.dependency_generations = vec![];
+        altered.routes = vec![RouteKey::parse("GET", "/unapproved").unwrap()];
+        assert!(matches!(
+            service.approve(altered),
+            Err(DeploymentError::InvalidState(_))
+        ));
+        let stored = service.store.record(&module_id).unwrap();
+        assert_eq!(stored.desired_state, DesiredState::PendingApproval);
+        assert_eq!(
+            stored.routes,
+            vec![RouteSpec {
+                method: "GET".into(),
+                path: "/approved".into(),
+            }]
+        );
+        assert!(service.router().snapshot().is_empty());
+    }
+    #[test]
+    fn approval_activates_the_pending_record_and_is_idempotent() {
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            Backend::default(),
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        );
+        let mut pending = request("deploy-pending", 1, "/approved");
+        pending.record.desired_state = DesiredState::PendingApproval;
+        service.deploy(pending.clone()).unwrap();
+
+        let mut approval = pending;
+        approval.idempotency_key = "approve-pending".into();
+        assert_eq!(
+            service.approve(approval.clone()).unwrap().disposition,
+            DeploymentDisposition::Activated
+        );
+        assert_eq!(
+            service.approve(approval).unwrap().disposition,
+            DeploymentDisposition::Duplicate
+        );
+        assert_eq!(
+            service
+                .router()
+                .resolve(&RouteKey::parse("GET", "/approved").unwrap())
+                .unwrap()
+                .revision,
+            Revision(1)
+        );
+    }
+    #[test]
+    fn duplicate_active_deploy_returns_the_observed_active_record() {
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            Backend::default(),
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        );
+        let deploy = request("active-duplicate", 1, "/active-duplicate");
+        service.deploy(deploy.clone()).unwrap();
+
+        let duplicate = service.deploy(deploy).unwrap();
+        assert_eq!(duplicate.disposition, DeploymentDisposition::Duplicate);
+        assert_eq!(duplicate.record.observed_state, ObservedState::Active);
+        assert!(duplicate.record.observed_binding.is_some());
+    }
+    #[test]
+    fn stored_reconcile_restores_only_desired_active_routes() {
+        let store = MemoryStore::default();
+        let first = DeploymentService::new(
+            store.clone(),
+            Backend::default(),
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        );
+        first.deploy(request("active", 1, "/restore")).unwrap();
+        let mut pending = request("pending", 2, "/not-restored");
+        pending.record.module_id = ModuleId::parse("pending").unwrap();
+        pending.record.desired_state = DesiredState::PendingApproval;
+        first.deploy(pending).unwrap();
+        drop(first);
+
+        let restarted = DeploymentService::new(
+            store,
+            Backend::default(),
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        );
+        let outcomes = restarted.reconcile_stored().unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes[0].is_ok());
+        assert!(
+            restarted
+                .router()
+                .resolve(&RouteKey::parse("GET", "/restore").unwrap())
+                .is_some()
+        );
+        assert!(
+            restarted
+                .router()
+                .resolve(&RouteKey::parse("GET", "/not-restored").unwrap())
+                .is_none()
+        );
+    }
+    #[test]
+    fn stored_reconcile_reloads_and_verifies_the_signed_artifact() {
+        let signing_key = SigningKey::from_bytes(&[3; 32]);
+        let store = MemoryStore::default();
+        let dependencies = Arc::new(DependencyRegistry::default());
+        let artifacts = Arc::new(MemoryArtifactRepository::default());
+        let gates = || {
+            GatePipeline::new(vec![Arc::new(SignatureGate::new(BTreeMap::from([(
+                "release".into(),
+                signing_key.verifying_key(),
+            )])))])
+        };
+        let first = DeploymentService::new_with_dependencies_and_artifacts(
+            store.clone(),
+            Backend::default(),
+            Arc::new(RouteRegistry::default()),
+            gates(),
+            dependencies.clone(),
+            artifacts.clone(),
+        );
+        first
+            .deploy(signed_request(
+                "signed-first",
+                1,
+                "/signed-reconcile",
+                vec![],
+                &signing_key,
+            ))
+            .unwrap();
+        drop(first);
+
+        let restarted = DeploymentService::new_with_dependencies_and_artifacts(
+            store,
+            Backend::default(),
+            Arc::new(RouteRegistry::default()),
+            gates(),
+            dependencies,
+            artifacts,
+        );
+        let outcomes = restarted.reconcile_stored().unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes[0].is_ok());
+        assert!(
+            restarted
+                .router()
+                .resolve(&RouteKey::parse("GET", "/signed-reconcile").unwrap())
+                .is_some()
+        );
+    }
+    #[test]
+    fn restart_reconciles_signed_deployment_from_filesystem_repositories() {
+        let root = persistent_test_root();
+        let _ = std::fs::remove_dir_all(&root);
+        let signing_key = SigningKey::from_bytes(&[4; 32]);
+        let gates = || {
+            GatePipeline::new(vec![Arc::new(SignatureGate::new(BTreeMap::from([(
+                "release".into(),
+                signing_key.verifying_key(),
+            )])))])
+        };
+        let first = DeploymentService::new_with_dependencies_and_artifacts(
+            FsModuleStore::new(root.join("state")),
+            Backend::default(),
+            Arc::new(RouteRegistry::default()),
+            gates(),
+            Arc::new(DependencyRegistry::default()),
+            Arc::new(FsArtifactRepository::new(root.join("artifacts"))),
+        );
+        first
+            .deploy(signed_request(
+                "filesystem-first",
+                1,
+                "/filesystem-reconcile",
+                vec![],
+                &signing_key,
+            ))
+            .unwrap();
+        drop(first);
+
+        let restarted = DeploymentService::new_with_dependencies_and_artifacts(
+            FsModuleStore::new(root.join("state")),
+            Backend::default(),
+            Arc::new(RouteRegistry::default()),
+            gates(),
+            Arc::new(DependencyRegistry::default()),
+            Arc::new(FsArtifactRepository::new(root.join("artifacts"))),
+        );
+        let outcomes = restarted.reconcile_stored().unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes[0].is_ok());
+        assert!(
+            restarted
+                .router()
+                .resolve(&RouteKey::parse("GET", "/filesystem-reconcile").unwrap())
+                .is_some()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn deployment_emits_a_durable_audit_event() {
+        let root = persistent_test_root();
+        let _ = std::fs::remove_dir_all(&root);
+        let service = DeploymentService::new_with_dependencies_artifacts_and_audit(
+            MemoryStore::default(),
+            Backend::default(),
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+            Arc::new(DependencyRegistry::default()),
+            Arc::new(MemoryArtifactRepository::default()),
+            Arc::new(FsAuditSink::new(&root)),
+        );
+        service.deploy(request("audited", 1, "/audited")).unwrap();
+        assert_eq!(std::fs::read_dir(root.join("audit")).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn stored_reconcile_prepares_generation_providers_before_consumers() {
+        let store = MemoryStore::default();
+        let generation = GenerationId("sha256:library".into());
+        let mut provider = request("provider", 1, "/library").record;
+        provider.module_id = ModuleId::parse("z-library").unwrap();
+        provider.provided_generation = Some(generation.clone());
+        provider.routes = vec![];
+        let mut consumer = request("consumer", 1, "/consumer").record;
+        consumer.module_id = ModuleId::parse("consumer").unwrap();
+        consumer.dependency_generations = vec![generation.clone()];
+        consumer.routes = vec![RouteSpec {
+            method: "GET".into(),
+            path: "/consumer".into(),
+        }];
+        store.save(&provider).unwrap();
+        store.save(&consumer).unwrap();
+        let dependencies = Arc::new(DependencyRegistry::default());
+        dependencies.publish(generation);
+        let prepared = Arc::new(Mutex::new(vec![]));
+        let service = DeploymentService::new_with_dependencies(
+            store,
+            OrderingBackend {
+                prepared: prepared.clone(),
+            },
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+            dependencies,
+        );
+
+        assert!(
+            service
+                .reconcile_stored()
+                .unwrap()
+                .into_iter()
+                .all(|outcome| outcome.is_ok())
+        );
+        assert_eq!(
+            *prepared.lock().unwrap(),
+            vec![
+                ModuleId::parse("z-library").unwrap(),
+                ModuleId::parse("consumer").unwrap(),
+            ]
+        );
+    }
+    #[test]
+    fn provider_update_rebinds_only_its_dependents_and_keeps_rejected_consumer_sticky() {
+        let old_generation = GenerationId("sha256:library-one".into());
+        let rejected_generation = GenerationId("sha256:library-two".into());
+        let final_generation = GenerationId("sha256:library-three".into());
+        let rejected = Arc::new(Mutex::new(Some(rejected_generation.clone())));
+        let service = DeploymentService::new_with_dependencies(
+            MemoryStore::default(),
+            GenerationSelectiveBackend {
+                rejected: rejected.clone(),
+            },
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+            Arc::new(DependencyRegistry::default()),
+        );
+        let mut library = request("library-one", 1, "/library");
+        library.record.module_id = ModuleId::parse("library").unwrap();
+        library.record.provided_generation = Some(old_generation.clone());
+        service.deploy(library.clone()).unwrap();
+        let mut consumer = request("consumer", 1, "/consumer");
+        consumer.record.module_id = ModuleId::parse("consumer").unwrap();
+        consumer.record.dependency_generations = vec![old_generation.clone()];
+        service.deploy(consumer).unwrap();
+        let unrelated = request("unrelated", 1, "/unrelated");
+        service.deploy(unrelated).unwrap();
+
+        library.idempotency_key = "library-two".into();
+        library.expected_revision = Some(Revision(1));
+        library.record.revision = Revision(2);
+        library.record.provided_generation = Some(rejected_generation.clone());
+        service.deploy(library.clone()).unwrap();
+        let sticky = service
+            .module_record(&ModuleId::parse("consumer").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(sticky.revision, Revision(1));
+        assert_eq!(
+            sticky.observed_binding.unwrap().dependency_generations,
+            vec![old_generation.clone()]
+        );
+        assert!(
+            sticky
+                .sticky_reason
+                .unwrap()
+                .contains("dependent gate rejected generation")
+        );
+        assert!(
+            service
+                .router()
+                .resolve(&RouteKey::parse("GET", "/consumer").unwrap())
+                .is_some()
+        );
+
+        *rejected.lock().unwrap() = None;
+        library.idempotency_key = "library-three".into();
+        library.expected_revision = Some(Revision(2));
+        library.record.revision = Revision(3);
+        library.record.provided_generation = Some(final_generation.clone());
+        service.deploy(library).unwrap();
+        let sticky = service
+            .module_record(&ModuleId::parse("consumer").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(sticky.revision, Revision(1));
+        assert_eq!(sticky.dependency_generations, vec![old_generation]);
+        let mut repair = request("consumer-repair", 2, "/consumer");
+        repair.record.module_id = ModuleId::parse("consumer").unwrap();
+        repair.record.dependency_generations = vec![final_generation];
+        repair.expected_revision = Some(Revision(1));
+        service.deploy(repair).unwrap();
+        assert_eq!(
+            service
+                .module_record(&ModuleId::parse("consumer").unwrap())
+                .unwrap()
+                .unwrap()
+                .revision,
+            Revision(2)
+        );
+        assert_eq!(
+            service
+                .module_record(&ModuleId::parse("hello").unwrap())
+                .unwrap()
+                .unwrap()
+                .revision,
+            Revision(1)
+        );
+    }
+    #[test]
+    fn stored_reconcile_degrades_dependency_cycles_without_preparing_them() {
+        let store = MemoryStore::default();
+        let first_generation = GenerationId("sha256:first".into());
+        let second_generation = GenerationId("sha256:second".into());
+        let mut first = request("first", 1, "/first").record;
+        first.module_id = ModuleId::parse("first").unwrap();
+        first.provided_generation = Some(first_generation.clone());
+        first.dependency_generations = vec![second_generation.clone()];
+        let mut second = request("second", 1, "/second").record;
+        second.module_id = ModuleId::parse("second").unwrap();
+        second.provided_generation = Some(second_generation.clone());
+        second.dependency_generations = vec![first_generation.clone()];
+        store.save(&first).unwrap();
+        store.save(&second).unwrap();
+        let dependencies = Arc::new(DependencyRegistry::default());
+        dependencies.publish(first_generation);
+        dependencies.publish(second_generation);
+        let prepared = Arc::new(Mutex::new(vec![]));
+        let service = DeploymentService::new_with_dependencies(
+            store.clone(),
+            OrderingBackend {
+                prepared: prepared.clone(),
+            },
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+            dependencies,
+        );
+
+        let outcomes = service.reconcile_stored().unwrap();
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes.into_iter().all(|outcome| outcome.is_err()));
+        assert!(prepared.lock().unwrap().is_empty());
+        for module in ["first", "second"] {
+            let record = store.record(&ModuleId::parse(module).unwrap()).unwrap();
+            assert_eq!(record.observed_state, ObservedState::Degraded);
+            assert_eq!(record.sticky_reason.as_deref(), Some("dependency cycle"));
+        }
+    }
+    #[test]
+    fn stored_reconcile_degrades_a_failed_module_without_stopping_others() {
+        let store = MemoryStore::default();
+        let first = DeploymentService::new(
+            store.clone(),
+            Backend::default(),
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        );
+        first.deploy(request("good", 1, "/good")).unwrap();
+        let mut bad = request("bad", 1, "/bad");
+        bad.record.module_id = ModuleId::parse("bad").unwrap();
+        first.deploy(bad).unwrap();
+        drop(first);
+
+        let restarted = DeploymentService::new(
+            store.clone(),
+            SelectiveBackend {
+                failing_module: ModuleId::parse("bad").unwrap(),
+            },
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        );
+        let outcomes = restarted.reconcile_stored().unwrap();
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(outcomes.iter().filter(|result| result.is_err()).count(), 1);
+        assert!(
+            restarted
+                .router()
+                .resolve(&RouteKey::parse("GET", "/good").unwrap())
+                .is_some()
+        );
+        assert!(
+            restarted
+                .router()
+                .resolve(&RouteKey::parse("GET", "/bad").unwrap())
+                .is_none()
+        );
+        let bad = store.record(&ModuleId::parse("bad").unwrap()).unwrap();
+        assert_eq!(bad.desired_state, DesiredState::Active);
+        assert_eq!(bad.observed_state, ObservedState::Degraded);
+        assert!(bad.observed_binding.is_none());
+    }
+    #[test]
+    fn active_deployment_holds_dependency_lease_until_uninstall() {
+        let registry = Arc::new(DependencyRegistry::default());
+        let dependency = GenerationId("sha256:shared-library".into());
+        registry.publish(dependency.clone());
+        let service = DeploymentService::new_with_dependencies(
+            MemoryStore::default(),
+            Backend::default(),
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+            registry.clone(),
+        );
+        let mut deploy = request("lease", 1, "/lease");
+        deploy.record.dependency_generations = vec![dependency.clone()];
+        let module_id = deploy.record.module_id.clone();
+
+        let outcome = service.deploy(deploy).unwrap();
+        assert_eq!(
+            outcome.record.observed_binding,
+            Some(ObservedBinding {
+                artifact_digest: "sha256:1".into(),
+                dependency_generations: vec![dependency.clone()],
+            })
+        );
+        assert_eq!(registry.dependents(&dependency), vec![module_id.clone()]);
+        assert!(matches!(
+            registry.retire(&dependency),
+            Err(protrus_core::DomainError::Conflict(_))
+        ));
+
+        service.uninstall(&module_id).unwrap();
+        assert!(registry.dependents(&dependency).is_empty());
+        registry.retire(&dependency).unwrap();
+    }
+    #[test]
+    fn successful_replacement_releases_only_the_previous_generation() {
+        let registry = Arc::new(DependencyRegistry::default());
+        let old_generation = GenerationId("sha256:library-v1".into());
+        let new_generation = GenerationId("sha256:library-v2".into());
+        registry.publish(old_generation.clone());
+        registry.publish(new_generation.clone());
+        let service = DeploymentService::new_with_dependencies(
+            MemoryStore::default(),
+            Backend::default(),
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+            registry.clone(),
+        );
+        let mut first = request("first", 1, "/consumer");
+        first.record.dependency_generations = vec![old_generation.clone()];
+        service.deploy(first).unwrap();
+
+        let mut replacement = request("replacement", 2, "/consumer");
+        replacement.record.dependency_generations = vec![new_generation.clone()];
+        let module_id = replacement.record.module_id.clone();
+        service.deploy(replacement).unwrap();
+
+        registry.retire(&old_generation).unwrap();
+        assert_eq!(registry.dependents(&new_generation), vec![module_id]);
+        assert!(matches!(
+            registry.retire(&new_generation),
+            Err(protrus_core::DomainError::Conflict(_))
+        ));
+    }
+    #[test]
+    fn successful_replacement_stops_the_previous_active_target() {
+        let stops = Arc::new(Mutex::new(0));
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            CountingBackend {
+                stops: stops.clone(),
+            },
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        );
+        service.deploy(request("first", 1, "/replace")).unwrap();
+        service
+            .deploy(request("replacement", 2, "/replace"))
+            .unwrap();
+        assert_eq!(*stops.lock().unwrap(), 1);
+    }
+    #[test]
+    fn failed_previous_stop_keeps_lease_until_cleanup_retry() {
+        let registry = Arc::new(DependencyRegistry::default());
+        let old_generation = GenerationId("sha256:draining-v1".into());
+        let new_generation = GenerationId("sha256:draining-v2".into());
+        registry.publish(old_generation.clone());
+        registry.publish(new_generation.clone());
+        let service = DeploymentService::new_with_dependencies(
+            MemoryStore::default(),
+            FailsOnceStopBackend(Mutex::new(false)),
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+            registry.clone(),
+        );
+        let mut first = request("first", 1, "/draining-replace");
+        first.record.dependency_generations = vec![old_generation.clone()];
+        service.deploy(first).unwrap();
+        let mut replacement = request("replacement", 2, "/draining-replace");
+        replacement.record.dependency_generations = vec![new_generation];
+        let module_id = replacement.record.module_id.clone();
+        service.deploy(replacement).unwrap();
+
+        assert!(matches!(
+            registry.retire(&old_generation),
+            Err(protrus_core::DomainError::Conflict(_))
+        ));
+        assert_eq!(
+            service
+                .store
+                .record(&module_id)
+                .unwrap()
+                .pending_cleanup
+                .len(),
+            1
+        );
+        assert_eq!(service.retry_draining(&module_id).unwrap(), 1);
+        assert!(
+            service
+                .store
+                .record(&module_id)
+                .unwrap()
+                .pending_cleanup
+                .is_empty()
+        );
+        registry.retire(&old_generation).unwrap();
+    }
+    #[test]
+    fn failed_first_deployment_is_absent_and_releases_candidate_lease() {
+        let registry = Arc::new(DependencyRegistry::default());
+        let dependency = GenerationId("sha256:unverified-library".into());
+        registry.publish(dependency.clone());
+        let store = MemoryStore::default();
+        let service = DeploymentService::new_with_dependencies(
+            store,
+            Backend { fail_verify: true },
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+            registry.clone(),
+        );
+        let mut deploy = request("failed-first", 1, "/never-visible");
+        deploy.record.dependency_generations = vec![dependency.clone()];
+        let module_id = deploy.record.module_id.clone();
+
+        assert!(matches!(
+            service.deploy(deploy),
+            Err(DeploymentError::Runtime(_))
+        ));
+        let stored = service.store.record(&module_id).unwrap();
+        assert_eq!(stored.desired_state, DesiredState::Active);
+        assert_eq!(stored.observed_state, ObservedState::Absent);
+        assert!(stored.observed_binding.is_none());
+        assert!(
+            service
+                .router()
+                .resolve(&RouteKey::parse("GET", "/never-visible").unwrap())
+                .is_none()
+        );
+        registry.retire(&dependency).unwrap();
+    }
+    #[test]
+    fn pending_rejection_and_repeated_uninstall_do_not_stop_absent_targets() {
+        let stops = Arc::new(Mutex::new(0));
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            CountingBackend {
+                stops: stops.clone(),
+            },
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        );
+        let mut pending = request("pending", 1, "/pending");
+        pending.record.desired_state = DesiredState::PendingApproval;
+        let module_id = pending.record.module_id.clone();
+        service.deploy(pending).unwrap();
+
+        service.reject(&module_id).unwrap();
+        service.uninstall(&module_id).unwrap();
+        assert_eq!(*stops.lock().unwrap(), 0);
+    }
+    #[test]
+    fn failed_stop_is_recorded_as_draining_and_keeps_dependency_lease() {
+        let registry = Arc::new(DependencyRegistry::default());
+        let dependency = GenerationId("sha256:still-draining".into());
+        registry.publish(dependency.clone());
+        let service = DeploymentService::new_with_dependencies(
+            MemoryStore::default(),
+            FailingStopBackend,
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+            registry.clone(),
+        );
+        let mut deploy = request("draining", 1, "/draining");
+        deploy.record.dependency_generations = vec![dependency.clone()];
+        let module_id = deploy.record.module_id.clone();
+        service.deploy(deploy).unwrap();
+
+        assert!(matches!(
+            service.uninstall(&module_id),
+            Err(DeploymentError::Runtime(_))
+        ));
+        assert_eq!(
+            service.store.record(&module_id).unwrap().observed_state,
+            ObservedState::Draining
+        );
+        assert!(matches!(
+            registry.retire(&dependency),
+            Err(protrus_core::DomainError::Conflict(_))
+        ));
+    }
+    struct RecordingGate {
+        name: &'static str,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+    impl Gate for RecordingGate {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn check(&self, _: &DeployRequest) -> Result<(), GateRejection> {
+            self.events.lock().unwrap().push(self.name);
+            Ok(())
+        }
+    }
+    #[test]
+    fn pipeline_preserves_declared_gate_order() {
+        let events = Arc::new(Mutex::new(vec![]));
+        let pipeline = GatePipeline::new(vec![
+            Arc::new(RecordingGate {
+                name: "signature",
+                events: events.clone(),
+            }),
+            Arc::new(RecordingGate {
+                name: "policy",
+                events: events.clone(),
+            }),
+        ]);
+        pipeline.check(&request("gate", 1, "/gate")).unwrap();
+        assert_eq!(*events.lock().unwrap(), ["signature", "policy"]);
+    }
+    #[test]
+    fn gate_pipeline_runs_before_live_runtime_verification() {
+        let events = Arc::new(Mutex::new(vec![]));
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            EventBackend {
+                events: events.clone(),
+            },
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::new(vec![
+                Arc::new(RecordingGate {
+                    name: "test",
+                    events: events.clone(),
+                }),
+                Arc::new(RecordingGate {
+                    name: "policy",
+                    events: events.clone(),
+                }),
+            ]),
+        );
+        service.deploy(request("ordered", 1, "/ordered")).unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["test", "policy", "prepare", "verify", "activate"]
+        );
+    }
+    #[test]
+    fn data_plane_activation_tracks_active_and_drained_revisions() {
+        let signing_key = SigningKey::from_bytes(&[42; 32]);
+        let events = Arc::new(Mutex::new(vec![]));
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            Backend::default(),
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        )
+        .with_data_plane_activation(Arc::new(RecordingDataPlane {
+            events: events.clone(),
+        }));
+        let first = signed_request("data-plane-one", 1, "/data-plane", vec![], &signing_key);
+        let module_id = first.record.module_id.clone();
+        service.deploy(first).unwrap();
+        service
+            .deploy(signed_request(
+                "data-plane-two",
+                2,
+                "/data-plane",
+                vec![],
+                &signing_key,
+            ))
+            .unwrap();
+        service.uninstall(&module_id).unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["activate:1", "activate:2", "deactivate:1", "deactivate:2"]
+        );
+    }
+    #[test]
+    fn rejected_gate_never_starts_the_runtime() {
+        let events = Arc::new(Mutex::new(vec![]));
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            EventBackend {
+                events: events.clone(),
+            },
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::new(vec![Arc::new(RejectingGate)]),
+        );
+        assert!(matches!(
+            service.deploy(request("rejected", 1, "/rejected")),
+            Err(DeploymentError::Gate(_))
+        ));
+        assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn deployment_service_activates_an_invocable_wasm_generation() {
+        let backend = SharedWasmBackend::new(WasmBackend::new(20_000).unwrap());
+        backend.register_artifact(
+            "wasm:hello",
+            WasmArtifact {
+                bytes: wat::parse_str(
+                    "(module (func (export \"abi_version\") (result i32) i32.const 1) (func (export \"version\") (result i32) i32.const 7))",
+                )
+                .unwrap(),
+                declared_capabilities: BTreeSet::new(),
+            },
+        );
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            backend.clone(),
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        );
+        let mut deploy = request("wasm", 1, "/wasm");
+        deploy.record.artifact_digest = "wasm:hello".into();
+        let module_id = deploy.record.module_id.clone();
+
+        assert_eq!(
+            service.deploy(deploy).unwrap().disposition,
+            DeploymentDisposition::Activated
+        );
+        assert_eq!(backend.invoke_version(&module_id, 20_000).unwrap(), 7);
+    }
+}

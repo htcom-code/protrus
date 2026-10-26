@@ -1,0 +1,350 @@
+{
+  "schema_version": 1,
+  "source_revision": "f824167",
+  "recorded_at_utc": "2026-10-13T03:56:03Z",
+  "environment": "Docker Engine 24.0.5, linux/aarch64",
+  "fixture_digest": "sha256:650bc88fc32277f2d1372397550bfab31a6eec509af90ca06a9e053b1703de3",
+  "commands": [
+    {
+      "command": "cargo test -p protrus-runtime-worker -p protrus-runtime-oci",
+      "result": "pass",
+      "summary": "40 passed, 3 ignored"
+    },
+    {
+      "command": "cargo test -p protrus-runtime-oci docker_internal_worker_blocks_egress_through_a_loopback_gateway -- --ignored",
+      "result": "pass",
+      "summary": "Docker egress-deny gateway fixture passed"
+    },
+    {
+      "command": "cargo test -p protrus-runtime-oci docker_fixture_completes_control_handshake_and_lifecycle -- --ignored",
+      "result": "pass",
+      "summary": "Docker worker handshake, lifecycle, and crash reconciliation fixture passed"
+    },
+    {
+      "command": "cargo test -p protrus-host --test async_host_composition",
+      "result": "pass",
+      "summary": "3 passed"
+    },
+    {
+      "command": "cargo test -p protrus-runtime-worker",
+      "result": "pass",
+      "summary": "25 passed; revision-pinned supervisor coexistence and proxy protocol tests"
+    },
+    {
+      "command": "cargo test -p protrus-web",
+      "result": "pass",
+      "summary": "39 passed; shared REST/MCP uninstall authorizer path included"
+    },
+    {
+      "command": "cargo test -p protrus-artifact -p protrus-gate -p protrus-host",
+      "result": "pass",
+      "summary": "6 artifact, 29 gate, 17 host, 3 composition, 1 host binary tests passed"
+    },
+    {
+      "command": "cargo test -p protrus-runtime-wasm",
+      "result": "pass",
+      "summary": "44 passed; v0.2 stream WIT binding, host adapter, and reader lifecycle"
+    },
+    {
+      "command": "cargo test -p protrus-host",
+      "result": "pass",
+      "summary": "18 library, 3 composition, 1 host binary tests; includes real PostgreSQL 16 scope lifecycle"
+    },
+    {
+      "command": "cargo test -p protrus-host -p protrus-runtime-worker",
+      "result": "pass",
+      "summary": "18 host unit, 4 host composition, 1 host binary, and 27 worker tests passed; includes signed worker route composition and PostgreSQL lifecycle"
+    },
+    {
+      "command": "cargo check -p protrus-host -p protrus-web",
+      "result": "pass",
+      "summary": "host identity-provider composition and shared authorizer router compile"
+    },
+    {
+      "command": "cargo check --workspace --all-targets",
+      "result": "pass",
+      "summary": "All workspace targets compile with ABI 2 async HTTP selection; no tests executed in this run."
+    },
+    {
+      "command": "cargo check -p protrus-host --all-targets",
+      "result": "pass",
+      "summary": "Worker PostgreSQL executor and scoped capability injection compile; no tests executed in this run."
+    },
+    {
+      "command": "cargo check -p protrus-host --all-targets",
+      "result": "pass",
+      "summary": "Host and worker compile after fail-fast db grant/scope provisioning checks; no tests executed."
+    },
+    {
+      "command": "cargo check --workspace --all-targets",
+      "result": "pass",
+      "summary": "OCI worker binary, HMAC admin control, signed component identity injection, and PostgreSQL executor compile; no tests executed."
+    }
+  ],
+  "cells": [
+    {
+      "backend": "wasm",
+      "provisioning": "off",
+      "verdict": "skipped",
+      "criteria": [
+        {
+          "name": "route",
+          "verdict": "pass",
+          "evidence": [
+            "async host route returns the active component response"
+          ]
+        },
+        {
+          "name": "propagation",
+          "verdict": "skipped",
+          "reason": "no generation-propagation scenario was executed in this cell"
+        },
+        {
+          "name": "reporting",
+          "verdict": "skipped",
+          "reason": "no cross-surface status assertion was executed in this cell"
+        },
+        {
+          "name": "secrets",
+          "verdict": "not_applicable",
+          "reason": "WASM guest does not receive a spawned process environment"
+        },
+        {
+          "name": "reconcile",
+          "verdict": "pass",
+          "evidence": [
+            "host restart restores the signed active deployment"
+          ]
+        },
+        {
+          "name": "legacy_scenario",
+          "verdict": "skipped",
+          "reason": "Java MCP consumer scenario runner is not present"
+        }
+      ],
+      "evidence": [
+        "protrus-host::signed_activation_failure_rolls_back_and_successful_revision_drains_old_target"
+      ]
+    },
+    {
+      "backend": "wasm",
+      "provisioning": "on",
+      "verdict": "blocked",
+      "criteria": [
+        {
+          "name": "route",
+          "verdict": "pass",
+          "evidence": [
+            "explicitly granted SQLite scope query succeeds"
+          ]
+        },
+        {
+          "name": "propagation",
+          "verdict": "skipped",
+          "reason": "no generation-propagation scenario was executed in this cell"
+        },
+        {
+          "name": "reporting",
+          "verdict": "skipped",
+          "reason": "no cross-surface status assertion was executed in this cell"
+        },
+        {
+          "name": "secrets",
+          "verdict": "not_applicable",
+          "reason": "WASM guest does not receive a spawned process environment"
+        },
+        {
+          "name": "reconcile",
+          "verdict": "pass",
+          "evidence": [
+            "host restart restores the signed active deployment"
+          ]
+        },
+        {
+          "name": "legacy_scenario",
+          "verdict": "blocked",
+          "reason": "this proves preconfigured grant access, not the Java in-process AP-on contract (no bound scope)"
+        }
+      ],
+      "reason": "Java in-process AP-on has no bound scope; Rust preconfigured SQLite grants do not implement tenant auto-provisioning.",
+      "evidence": [
+        "protean::InProcessApOnPocTest",
+        "protrus-host::database_grants_reject_unassigned_modules_and_unknown_scopes_and_shutdown_rolls_back"
+      ]
+    },
+    {
+      "backend": "worker",
+      "provisioning": "off",
+      "verdict": "partial",
+      "criteria": [
+        {
+          "name": "route",
+          "verdict": "pass",
+          "reason": "no deployed worker agent is composed with a public module route",
+          "evidence": [
+            "protrus-host::signed_worker_deployment_composes_ready_endpoint_into_host_route_and_drains"
+          ]
+        },
+        {
+          "name": "propagation",
+          "verdict": "skipped",
+          "reason": "no worker generation-propagation scenario was executed"
+        },
+        {
+          "name": "reporting",
+          "verdict": "partial",
+          "evidence": [
+            "revision-pinned supervisor keeps prior worker alive until exact candidate revision is stopped"
+          ],
+          "reason": "worker readiness is verified; full status/reporting matrix is not run"
+        },
+        {
+          "name": "secrets",
+          "verdict": "partial",
+          "reason": "process launch clears inherited environment; signed provisioning-off route scenario does not inspect all secret channels"
+        },
+        {
+          "name": "reconcile",
+          "verdict": "partial",
+          "reason": "deployment and uninstall lifecycle are exercised; process restart reconciliation is not composed"
+        },
+        {
+          "name": "legacy_scenario",
+          "verdict": "skipped",
+          "reason": "worker consumer scenario runner is not present"
+        }
+      ],
+      "reason": "Production signed deployment, worker executable, Ready endpoint route composition, and drain are verified. Propagation, full status/reporting, process-secret matrix, restart reconciliation, and consumer scenario remain unverified.",
+      "evidence": [
+        "protrus-host::signed_worker_deployment_composes_ready_endpoint_into_host_route_and_drains",
+        "cargo test -p protrus-runtime-worker"
+      ]
+    },
+    {
+      "backend": "worker",
+      "provisioning": "on",
+      "verdict": "blocked",
+      "criteria": [
+        {
+          "name": "route",
+          "verdict": "blocked",
+          "reason": "No PostgreSQL-backed signed worker deployment route fixture"
+        },
+        {
+          "name": "propagation",
+          "verdict": "blocked"
+        },
+        {
+          "name": "reporting",
+          "verdict": "blocked"
+        },
+        {
+          "name": "secrets",
+          "verdict": "partial",
+          "evidence": [
+            "host provisions before launch and passes only an owner-only credential-file path; worker validates signed scope and maps it to a single-scope PostgreSQL executor when db is granted",
+            "cargo check -p protrus-host --all-targets passed; runtime DB route not exercised"
+          ]
+        },
+        {
+          "name": "reconcile",
+          "verdict": "blocked",
+          "reason": "scope lifecycle is wired at host level, but worker restart/reuse and credential rotation have not been integration exercised"
+        },
+        {
+          "name": "legacy_scenario",
+          "verdict": "blocked"
+        }
+      ],
+      "reason": "Worker-process bootstrap can provision a signed scope and deliver a private credential file path. The cell remains blocked: DB executor, integrated PostgreSQL worker route, restart/reuse and detach/reclaim, OCI delivery, and Java consumer scenario are incomplete.",
+      "evidence": [
+        "protrus-host::db_scope::postgres_integration_tests::postgres_provision_detach_reprovision_and_destroy",
+        "worker database provisioning bootstrap and credential-file validation"
+      ]
+    },
+    {
+      "backend": "oci",
+      "provisioning": "off",
+      "verdict": "skipped",
+      "criteria": [
+        {
+          "name": "route",
+          "verdict": "pass",
+          "evidence": [
+            "Docker fixture worker HTTP endpoint responds through host loopback target"
+          ]
+        },
+        {
+          "name": "propagation",
+          "verdict": "skipped",
+          "reason": "the Docker fixture does not deploy dependent module generations"
+        },
+        {
+          "name": "reporting",
+          "verdict": "pass",
+          "evidence": [
+            "worker handshake validates revision and artifact binding; crash watcher reconciles stored deployment once"
+          ]
+        },
+        {
+          "name": "secrets",
+          "verdict": "skipped",
+          "reason": "fixture proves secret is not in container args/env but does not exercise AP-off secret criterion with signed deployment"
+        },
+        {
+          "name": "reconcile",
+          "verdict": "pass",
+          "evidence": [
+            "OCI fixture exercises worker-pair crash and one stored reconciliation trigger"
+          ]
+        },
+        {
+          "name": "legacy_scenario",
+          "verdict": "skipped",
+          "reason": "Java consumer scenario runner is not present"
+        }
+      ],
+      "reason": "Docker control/lifecycle, crash reconciliation, and internal-network egress fixture pass; full signed deployment and generation-propagation matrix remains absent.",
+      "evidence": [
+        "protrus-runtime-oci::docker_fixture_completes_control_handshake_and_lifecycle",
+        "protrus-runtime-oci::docker_internal_worker_blocks_egress_through_a_loopback_gateway"
+      ]
+    },
+    {
+      "backend": "oci",
+      "provisioning": "on",
+      "verdict": "blocked",
+      "criteria": [
+        {
+          "name": "route",
+          "verdict": "blocked"
+        },
+        {
+          "name": "propagation",
+          "verdict": "blocked"
+        },
+        {
+          "name": "reporting",
+          "verdict": "blocked"
+        },
+        {
+          "name": "secrets",
+          "verdict": "blocked",
+          "reason": "OCI now launches the signed worker with read-only DB credentials, signed artifact identity, and HMAC admin control; Docker runtime and secret inspection were not executed in this run"
+        },
+        {
+          "name": "reconcile",
+          "verdict": "blocked"
+        },
+        {
+          "name": "legacy_scenario",
+          "verdict": "blocked"
+        }
+      ],
+      "reason": "Per-scope DB provisioner, lifecycle integration, and secret mount/redaction verification are not implemented.",
+      "evidence": [
+        "docs/design/09-data-observability-and-operations.md"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+[package]
+name = "protrus-runtime-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+arc-swap.workspace = true
+protrus-artifact = { path = "../protrus-artifact" }
+protrus-core = { path = "../protrus-core" }
+protrus-observe = { path = "../protrus-observe" }
+wasmtime.workspace = true
+
+[dev-dependencies]
+wat.workspace = true
+tokio = { version = "1", features = ["macros", "rt"] }

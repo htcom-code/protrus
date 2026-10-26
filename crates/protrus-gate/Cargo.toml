@@ -1,0 +1,18 @@
+[package]
+name = "protrus-gate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ed25519-dalek.workspace = true
+protrus-artifact = { path = "../protrus-artifact" }
+protrus-core = { path = "../protrus-core" }
+protrus-router = { path = "../protrus-router" }
+thiserror.workspace = true
+
+[dev-dependencies]
+protrus-runtime-wasm = { path = "../protrus-runtime-wasm" }
+protrus-store-fs = { path = "../protrus-store-fs" }
+wat.workspace = true

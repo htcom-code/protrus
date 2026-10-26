@@ -1,0 +1,11 @@
+[package]
+name = "protrus-router"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+protrus-core = { path = "../protrus-core" }
+thiserror.workspace = true

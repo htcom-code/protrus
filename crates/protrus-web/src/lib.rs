@@ -1,0 +1,3871 @@
+//! Axum control-plane adapters. Runtime and store access stay behind services.
+use axum::{
+    Json, Router,
+    body::{Body, to_bytes},
+    extract::{Path, Query, Request, State},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header::LOCATION},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+    routing::{any, get, post},
+};
+use protrus_core::{ModuleId, ModuleRecord};
+use protrus_gate::DeploymentService;
+use protrus_observe::{
+    ModuleMetricsSnapshot, RequestTrace, TraceMetrics, TraceQuery, TraceStore, TraceSummary,
+};
+use protrus_runtime_wasm::async_component_host::AsyncComponentInvocationRegistry;
+use protrus_runtime_wasm::component_host::{
+    CancellationToken, ComponentInvocationRegistry, HttpLimits, HttpRequest,
+};
+use protrus_runtime_worker::{
+    MAX_PROXY_BODY_BYTES, WorkerHttpError, WorkerHttpProxy, WorkerHttpRequest,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, VecDeque};
+use std::convert::Infallible;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::Duration;
+use tokio::sync::{Mutex, broadcast};
+
+#[derive(Serialize, Deserialize)]
+pub struct RouteInput {
+    pub method: String,
+    pub path: String,
+}
+#[derive(Serialize, Deserialize)]
+pub struct DeployInput {
+    pub idempotency_key: String,
+    pub expected_revision: Option<protrus_core::Revision>,
+    pub record: ModuleRecord,
+    pub routes: Vec<RouteInput>,
+    pub signed_artifact: Option<protrus_artifact::SignedArtifact>,
+}
+
+impl TryFrom<DeployInput> for protrus_gate::DeployRequest {
+    type Error = String;
+    fn try_from(input: DeployInput) -> Result<Self, Self::Error> {
+        Ok(Self {
+            idempotency_key: input.idempotency_key,
+            expected_revision: input.expected_revision,
+            record: input.record,
+            routes: input
+                .routes
+                .into_iter()
+                .map(|route| {
+                    protrus_router::RouteKey::parse(route.method, route.path)
+                        .map_err(|e| e.to_string())
+                })
+                .collect::<Result<_, _>>()?,
+            signed_artifact: input.signed_artifact,
+        })
+    }
+}
+
+pub trait ModuleStatusSource: Send + Sync {
+    fn module(&self, id: &ModuleId) -> Result<Option<ModuleRecord>, String>;
+    fn runtime_id(&self, _record: &ModuleRecord) -> Option<String> { None }
+}
+pub trait ModuleListSource: Send + Sync {
+    fn active_modules(&self) -> Result<Vec<ModuleRecord>, String>;
+}
+pub trait ModuleRouteSource: Send + Sync {
+    fn routes(&self, id: &ModuleId) -> Result<Vec<RouteInfo>, String>;
+}
+pub trait ModuleHistorySource: Send + Sync {
+    fn history(&self, id: &ModuleId) -> Result<Vec<ModuleRecord>, String>;
+}
+pub trait ApprovalSource: Send + Sync {
+    fn approve_pending(&self, id: &ModuleId, approver: &str) -> Result<ModuleRecord, String>;
+    fn reject_pending(&self, id: &ModuleId, approver: &str) -> Result<(), String>;
+}
+pub trait RollbackSource: Send + Sync {
+    fn rollback_stored(
+        &self,
+        id: &ModuleId,
+        revision: protrus_core::Revision,
+    ) -> Result<ModuleRecord, String>;
+}
+
+pub trait DeploySource: Send + Sync {
+    fn deploy(&self, request: protrus_gate::DeployRequest) -> Result<ModuleRecord, String>;
+}
+pub trait ArtifactSource: Send + Sync {
+    fn artifact(
+        &self,
+        digest: &protrus_artifact::ArtifactDigest,
+    ) -> Result<Option<protrus_artifact::SignedArtifact>, String>;
+}
+pub trait UninstallSource: Send + Sync {
+    fn uninstall(&self, id: &ModuleId) -> Result<(), String>;
+}
+pub trait ControlPlaneSource:
+    ModuleStatusSource
+    + ModuleListSource
+    + ModuleRouteSource
+    + ModuleHistorySource
+    + ApprovalSource
+    + RollbackSource
+    + DeploySource
+    + ArtifactSource
+    + UninstallSource
+{
+}
+impl<
+    T: ModuleStatusSource
+        + ModuleListSource
+        + ModuleRouteSource
+        + ModuleHistorySource
+        + ApprovalSource
+        + RollbackSource
+        + DeploySource
+        + ArtifactSource
+        + UninstallSource,
+> ControlPlaneSource for T
+{
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthenticatedPrincipal(pub String);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlAction {
+    Deploy,
+    Uninstall,
+    Approve,
+    Reject,
+    Rollback,
+}
+
+pub trait ControlAuthorizer: Send + Sync {
+    fn authorize(
+        &self,
+        principal: Option<&AuthenticatedPrincipal>,
+        action: ControlAction,
+    ) -> Result<(), String>;
+}
+
+struct PermissiveControlAuthorizer;
+impl ControlAuthorizer for PermissiveControlAuthorizer {
+    fn authorize(
+        &self,
+        _principal: Option<&AuthenticatedPrincipal>,
+        _action: ControlAction,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+enum ControlCommand {
+    Deploy(protrus_gate::DeployRequest),
+    Uninstall(ModuleId),
+    Approve { id: ModuleId, approver: String },
+    Reject { id: ModuleId, approver: String },
+    Rollback { id: ModuleId, revision: protrus_core::Revision },
+}
+
+enum ControlCommandResult {
+    Module(ModuleRecord),
+    Uninstalled,
+    Rejected,
+}
+
+fn dispatch_control_command(
+    source: &dyn ControlPlaneSource,
+    authorizer: &dyn ControlAuthorizer,
+    principal: Option<&AuthenticatedPrincipal>,
+    command: ControlCommand,
+) -> Result<ControlCommandResult, String> {
+    match command {
+        ControlCommand::Deploy(request) => {
+            authorizer.authorize(principal, ControlAction::Deploy)?;
+            source.deploy(request).map(ControlCommandResult::Module)
+        }
+        ControlCommand::Uninstall(id) => {
+            authorizer.authorize(principal, ControlAction::Uninstall)?;
+            source.uninstall(&id)?;
+            Ok(ControlCommandResult::Uninstalled)
+        }
+        ControlCommand::Approve { id, approver } => {
+            authorizer.authorize(principal, ControlAction::Approve)?;
+            source.approve_pending(&id, &approver).map(ControlCommandResult::Module)
+        }
+        ControlCommand::Reject { id, approver } => {
+            authorizer.authorize(principal, ControlAction::Reject)?;
+            source.reject_pending(&id, &approver)?;
+            Ok(ControlCommandResult::Rejected)
+        }
+        ControlCommand::Rollback { id, revision } => {
+            authorizer.authorize(principal, ControlAction::Rollback)?;
+            source.rollback_stored(&id, revision).map(ControlCommandResult::Module)
+        }
+    }
+}
+
+pub struct ControlPlane<S: ModuleStatusSource> {
+    pub status: S,
+}
+impl<S: ModuleStatusSource> ModuleStatusSource for ControlPlane<S> {
+    fn module(&self, id: &ModuleId) -> Result<Option<ModuleRecord>, String> {
+        self.status.module(id)
+    }
+    fn runtime_id(&self, record: &ModuleRecord) -> Option<String> {
+        self.status.runtime_id(record)
+    }
+}
+
+impl<S, B> ModuleStatusSource for DeploymentService<S, B>
+where
+    S: protrus_core::ModuleStore,
+    B: protrus_core::RuntimeBackend,
+{
+    fn module(&self, id: &ModuleId) -> Result<Option<ModuleRecord>, String> {
+        self.module_record(id).map_err(|error| error.to_string())
+    }
+    fn runtime_id(&self, record: &ModuleRecord) -> Option<String> {
+        DeploymentService::runtime_id(self, record)
+    }
+}
+impl<S, B> ModuleListSource for DeploymentService<S, B>
+where
+    S: protrus_core::ModuleStore,
+    B: protrus_core::RuntimeBackend,
+{
+    fn active_modules(&self) -> Result<Vec<ModuleRecord>, String> {
+        self.active_module_records()
+            .map_err(|error| error.to_string())
+    }
+}
+impl<S, B> ModuleRouteSource for DeploymentService<S, B>
+where
+    S: protrus_core::ModuleStore,
+    B: protrus_core::RuntimeBackend,
+{
+    fn routes(&self, id: &ModuleId) -> Result<Vec<RouteInfo>, String> {
+        Ok(self
+            .router()
+            .snapshot()
+            .iter()
+            .filter(|(_, target)| &target.module_id == id)
+            .map(|(key, _)| RouteInfo {
+                methods: vec![key.method.clone()],
+                patterns: vec![key.path.clone()],
+            })
+            .collect())
+    }
+}
+impl<S, B> ModuleHistorySource for DeploymentService<S, B>
+where
+    S: protrus_core::ModuleStore,
+    B: protrus_core::RuntimeBackend,
+{
+    fn history(&self, id: &ModuleId) -> Result<Vec<ModuleRecord>, String> {
+        self.module_history(id).map_err(|error| error.to_string())
+    }
+}
+impl<S, B> ApprovalSource for DeploymentService<S, B>
+where
+    S: protrus_core::ModuleStore,
+    B: protrus_core::RuntimeBackend,
+{
+    fn approve_pending(&self, id: &ModuleId, approver: &str) -> Result<ModuleRecord, String> {
+        self.approve_pending(id, approver)
+            .map(|outcome| outcome.record)
+            .map_err(|error| error.to_string())
+    }
+    fn reject_pending(&self, id: &ModuleId, approver: &str) -> Result<(), String> {
+        self.reject_pending(id, approver)
+            .map_err(|error| error.to_string())
+    }
+}
+impl<S, B> RollbackSource for DeploymentService<S, B>
+where
+    S: protrus_core::ModuleStore,
+    B: protrus_core::RuntimeBackend,
+{
+    fn rollback_stored(
+        &self,
+        id: &ModuleId,
+        revision: protrus_core::Revision,
+    ) -> Result<ModuleRecord, String> {
+        self.rollback_stored(id, revision)
+            .map(|outcome| outcome.record)
+            .map_err(|error| error.to_string())
+    }
+}
+impl<S, B> DeploySource for DeploymentService<S, B>
+where
+    S: protrus_core::ModuleStore,
+    B: protrus_core::RuntimeBackend,
+{
+    fn deploy(&self, request: protrus_gate::DeployRequest) -> Result<ModuleRecord, String> {
+        self.deploy(request)
+            .map(|outcome| outcome.record)
+            .map_err(|e| e.to_string())
+    }
+}
+impl<S, B> ArtifactSource for DeploymentService<S, B>
+where
+    S: protrus_core::ModuleStore,
+    B: protrus_core::RuntimeBackend,
+{
+    fn artifact(
+        &self,
+        digest: &protrus_artifact::ArtifactDigest,
+    ) -> Result<Option<protrus_artifact::SignedArtifact>, String> {
+        self.artifacts()
+            .load(digest)
+            .map_err(|error| error.to_string())
+    }
+}
+impl<S, B> UninstallSource for DeploymentService<S, B>
+where
+    S: protrus_core::ModuleStore,
+    B: protrus_core::RuntimeBackend,
+{
+    fn uninstall(&self, id: &ModuleId) -> Result<(), String> {
+        self.uninstall(id).map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Clone)]
+pub struct WebState {
+    pub source: Arc<dyn ControlPlaneSource>,
+    pub mcp: Arc<McpSessionStore>,
+    pub authorizer: Arc<dyn ControlAuthorizer>,
+}
+
+impl WebState {
+    fn new(source: Arc<dyn ControlPlaneSource>) -> Self {
+        Self {
+            source,
+            mcp: Arc::new(McpSessionStore::default()),
+            authorizer: Arc::new(PermissiveControlAuthorizer),
+        }
+    }
+
+    fn with_authorizer(mut self, authorizer: Arc<dyn ControlAuthorizer>) -> Self {
+        self.authorizer = authorizer;
+        self
+    }
+}
+
+struct McpSession {
+    events: VecDeque<(u64, Value)>,
+    next_event_id: u64,
+    sender: broadcast::Sender<(u64, Value)>,
+}
+
+#[derive(Default)]
+pub struct McpSessionStore {
+    next_session_id: AtomicU64,
+    sessions: Mutex<BTreeMap<String, McpSession>>,
+}
+
+impl McpSessionStore {
+    async fn create(&self) -> String {
+        let id = format!(
+            "mcp-{}",
+            self.next_session_id.fetch_add(1, Ordering::Relaxed) + 1
+        );
+        let (sender, _) = broadcast::channel(64);
+        self.sessions.lock().await.insert(
+            id.clone(),
+            McpSession {
+                events: VecDeque::new(),
+                next_event_id: 0,
+                sender,
+            },
+        );
+        id
+    }
+
+    async fn contains(&self, id: &str) -> bool {
+        self.sessions.lock().await.contains_key(id)
+    }
+
+    async fn remove(&self, id: &str) {
+        self.sessions.lock().await.remove(id);
+    }
+
+    async fn open(
+        &self,
+        id: &str,
+        after: u64,
+    ) -> Option<(Vec<(u64, Value)>, broadcast::Receiver<(u64, Value)>)> {
+        let sessions = self.sessions.lock().await;
+        let session = sessions.get(id)?;
+        let replay = session
+            .events
+            .iter()
+            .filter(|(event_id, _)| *event_id > after)
+            .cloned()
+            .collect();
+        Some((replay, session.sender.subscribe()))
+    }
+
+    pub async fn publish(&self, id: &str, payload: Value) -> bool {
+        let mut sessions = self.sessions.lock().await;
+        let Some(session) = sessions.get_mut(id) else {
+            return false;
+        };
+        session.next_event_id += 1;
+        let event = (session.next_event_id, payload);
+        session.events.push_back(event.clone());
+        while session.events.len() > 100 {
+            session.events.pop_front();
+        }
+        let _ = session.sender.send(event);
+        true
+    }
+}
+
+/// Deployment companion for the component-serving data plane. It deliberately creates targets
+/// before `DeploymentService` publishes the route revision, and retains an old target until that
+/// service reports a successful generation drain.
+#[derive(Clone)]
+pub struct ComponentDataPlaneActivation {
+    invocations: Arc<ComponentInvocationRegistry>,
+    traces: Arc<TraceStore>,
+    limits: HttpLimits,
+    fuel: u64,
+    deadline: Duration,
+}
+
+/// Async counterpart of `ComponentDataPlaneActivation`. It preserves the same deployment order:
+/// verify and install the revision target before route publication; remove it only when the gate
+/// service finishes draining that revision.
+#[derive(Clone)]
+pub struct AsyncComponentDataPlaneActivation {
+    invocations: Arc<AsyncComponentInvocationRegistry>,
+    traces: Arc<TraceStore>,
+    limits: HttpLimits,
+    fuel: u64,
+    deadline: Duration,
+}
+
+impl AsyncComponentDataPlaneActivation {
+    pub fn new(
+        invocations: Arc<AsyncComponentInvocationRegistry>,
+        traces: Arc<TraceStore>,
+        limits: HttpLimits,
+        fuel: u64,
+        deadline: Duration,
+    ) -> Self {
+        Self {
+            invocations,
+            traces,
+            limits,
+            fuel,
+            deadline,
+        }
+    }
+
+    pub fn invocations(&self) -> &Arc<AsyncComponentInvocationRegistry> {
+        &self.invocations
+    }
+}
+
+impl protrus_gate::DataPlaneActivation for AsyncComponentDataPlaneActivation {
+    fn activate(
+        &self,
+        record: &ModuleRecord,
+        artifact: &protrus_artifact::SignedArtifact,
+    ) -> Result<(), String> {
+        self.invocations
+            .install_verified_artifact(
+                record.clone(),
+                artifact,
+                self.limits,
+                self.fuel,
+                self.deadline,
+                self.traces.clone(),
+            )
+            .map(|_| ())
+    }
+
+    fn deactivate(&self, record: &ModuleRecord) {
+        self.invocations.remove(&record.module_id, &record.revision);
+    }
+}
+
+impl ComponentDataPlaneActivation {
+    pub fn new(
+        invocations: Arc<ComponentInvocationRegistry>,
+        traces: Arc<TraceStore>,
+        limits: HttpLimits,
+        fuel: u64,
+        deadline: Duration,
+    ) -> Self {
+        Self {
+            invocations,
+            traces,
+            limits,
+            fuel,
+            deadline,
+        }
+    }
+    pub fn invocations(&self) -> &Arc<ComponentInvocationRegistry> {
+        &self.invocations
+    }
+}
+
+impl protrus_gate::DataPlaneActivation for ComponentDataPlaneActivation {
+    fn activate(
+        &self,
+        record: &ModuleRecord,
+        artifact: &protrus_artifact::SignedArtifact,
+    ) -> Result<(), String> {
+        self.invocations
+            .install_verified_artifact(
+                record.clone(),
+                artifact,
+                self.limits,
+                self.fuel,
+                self.deadline,
+                self.traces.clone(),
+            )
+            .map(|_| ())
+    }
+    fn deactivate(&self, record: &ModuleRecord) {
+        self.invocations.remove(&record.module_id, &record.revision);
+    }
+}
+
+/// Owns the one invocation registry shared by deployment activation and the module HTTP router.
+/// Hosts attach `activation()` while constructing `DeploymentService`, then obtain the serving
+/// router through `router_for_service()` so those two boundaries cannot receive different
+/// component registries by accident.
+#[derive(Clone)]
+pub struct ComponentDispatch {
+    activation: Arc<ComponentDataPlaneActivation>,
+}
+
+impl ComponentDispatch {
+    pub fn new(traces: Arc<TraceStore>, limits: HttpLimits, fuel: u64, deadline: Duration) -> Self {
+        Self {
+            activation: Arc::new(ComponentDataPlaneActivation::new(
+                Arc::new(ComponentInvocationRegistry::default()),
+                traces,
+                limits,
+                fuel,
+                deadline,
+            )),
+        }
+    }
+    pub fn activation(&self) -> Arc<ComponentDataPlaneActivation> {
+        self.activation.clone()
+    }
+    pub fn router_for_service<S, B>(&self, service: Arc<DeploymentService<S, B>>) -> Router
+    where
+        S: protrus_core::ModuleStore + 'static,
+        B: protrus_core::RuntimeBackend + 'static,
+    {
+        let routes = service.router().clone();
+        let source: Arc<dyn ControlPlaneSource> = service;
+        router_with_component_dispatch(source, routes, self.activation.invocations().clone())
+    }
+
+    pub fn router_for_service_with_mcp<S, B>(
+        &self,
+        service: Arc<DeploymentService<S, B>>,
+        mcp_enabled: bool,
+    ) -> Router
+    where
+        S: protrus_core::ModuleStore + 'static,
+        B: protrus_core::RuntimeBackend + 'static,
+    {
+        let routes = service.router().clone();
+        let source: Arc<dyn ControlPlaneSource> = service;
+        router_with_component_dispatch_and_mcp(
+            source,
+            routes,
+            self.activation.invocations().clone(),
+            mcp_enabled,
+        )
+    }
+}
+
+pub fn router(source: Arc<dyn ControlPlaneSource>) -> Router {
+    router_with_mcp(source, false)
+}
+
+/// Adds the evidence-backed first MCP slice only when explicitly enabled. The default `router`
+/// keeps the `/platform/mcp` surface absent, matching Protean's fail-safe configuration.
+pub fn router_with_mcp(source: Arc<dyn ControlPlaneSource>, mcp_enabled: bool) -> Router {
+    router_with_mcp_and_authorizer(source, mcp_enabled, Arc::new(PermissiveControlAuthorizer))
+}
+
+pub fn router_with_mcp_and_authorizer(
+    source: Arc<dyn ControlPlaneSource>,
+    mcp_enabled: bool,
+    authorizer: Arc<dyn ControlAuthorizer>,
+) -> Router {
+    let router = Router::new()
+        .route("/platform/modules", get(modules).post(deploy))
+        .route(
+            "/platform/modules/from-manifest",
+            post(deploy_from_manifest),
+        )
+        .route(
+            "/platform/modules/{module_id}",
+            get(module)
+                .put(replace_module)
+                .patch(patch_module)
+                .delete(uninstall),
+        )
+        .route("/platform/modules/{module_id}/routes", get(module_routes))
+        .route(
+            "/platform/modules/{module_id}/versions",
+            get(module_versions),
+        )
+        .route(
+            "/platform/modules/{module_id}/approve",
+            post(approve_module),
+        )
+        .route("/platform/modules/{module_id}/reject", post(reject_module))
+        .route(
+            "/platform/modules/{module_id}/reload-resources",
+            post(reload_resources),
+        )
+        .route(
+            "/platform/modules/{module_id}/rollback",
+            post(rollback_module),
+        );
+    let router = if mcp_enabled {
+        router.route(
+            "/platform/mcp",
+            post(mcp_post).get(mcp_get).delete(mcp_delete),
+        )
+    } else {
+        router
+    };
+    router.with_state(WebState::new(source).with_authorizer(authorizer))
+}
+
+const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
+
+async fn mcp_post(
+    State(WebState {
+        source,
+        mcp,
+        authorizer,
+    }): State<WebState>,
+    principal: Option<axum::Extension<AuthenticatedPrincipal>>,
+    headers: HeaderMap,
+    Json(message): Json<Value>,
+) -> Response {
+    let session_id = headers
+        .get("Mcp-Session-Id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    if let Some(version) = headers
+        .get("MCP-Protocol-Version")
+        .and_then(|value| value.to_str().ok())
+        && version != MCP_PROTOCOL_VERSION
+    {
+        return mcp_problem(version);
+    }
+    if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Json(jsonrpc_error(
+            message.get("id").cloned().unwrap_or(Value::Null),
+            -32600,
+            "invalid request",
+        ))
+        .into_response();
+    }
+    let id = message.get("id").cloned().unwrap_or(Value::Null);
+    let notification = message.get("id").is_none() || message["id"].is_null();
+    let method = message.get("method").and_then(Value::as_str);
+    let Some(method) = method else {
+        return Json(jsonrpc_error(id, -32600, "invalid request")).into_response();
+    };
+    if let Some(session_id) = session_id.as_deref()
+        && method != "initialize"
+        && !mcp.contains(session_id).await
+    {
+        return mcp_session_problem(session_id, StatusCode::NOT_FOUND).into_response();
+    }
+    let result = match method {
+        "initialize" => json!({
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {
+                "tools": {"listChanged": false},
+                "resources": {"listChanged": false},
+                "prompts": {"listChanged": false}
+            },
+            "serverInfo": {"name": "protean", "version": env!("CARGO_PKG_VERSION")}
+        }),
+        "ping" => json!({}),
+        "resources/list" => json!({"resources": [
+            {
+                "uri": "protean://modules",
+                "name": "modules",
+                "description": "List of deployed module states",
+                "mimeType": "application/json"
+            }
+        ]}),
+        "resources/templates/list" => json!({"resourceTemplates": [
+            {
+                "uriTemplate": "protean://modules/{id}/versions",
+                "name": "module-versions",
+                "description": "Durable module revision history",
+                "mimeType": "application/json"
+            },
+            {
+                "uriTemplate": "protean://modules/{id}/routes",
+                "name": "module-routes",
+                "description": "Routes registered for the module",
+                "mimeType": "application/json"
+            }
+        ]}),
+        "resources/read" => match mcp_read_resource(&*source, message.get("params")) {
+            Ok(resource) => resource,
+            Err(detail) => {
+                return if notification {
+                    StatusCode::ACCEPTED.into_response()
+                } else {
+                    Json(jsonrpc_error(id, -32602, &detail)).into_response()
+                };
+            }
+        },
+        "prompts/list" => json!({"prompts": [{
+            "name": "create-module",
+            "description": "Guides authoring a signed Protrus module artifact",
+            "arguments": [{
+                "name": "purpose",
+                "description": "Description of the functionality the module should provide",
+                "required": true
+            }]
+        }]}),
+        "prompts/get" => match mcp_create_module_prompt(message.get("params")) {
+            Ok(prompt) => prompt,
+            Err(detail) => {
+                return if notification {
+                    StatusCode::ACCEPTED.into_response()
+                } else {
+                    Json(jsonrpc_error(id, -32602, &detail)).into_response()
+                };
+            }
+        },
+        "tools/list" => json!({"tools": [
+            {
+                "name": "protrus.list_modules",
+                "title": "List Modules",
+                "description": "Retrieves the status list of deployed modules.",
+                "inputSchema": {"type": "object", "properties": {}},
+                "outputSchema": {"type": "object", "properties": {"modules": {"type": "array"}}, "required": ["modules"]},
+                "annotations": {"readOnlyHint": true}
+            },
+            {
+                "name": "protrus.deploy_module",
+                "title": "Deploy Module",
+                "description": "Deploys a signed artifact using the same request accepted by POST /platform/modules.",
+                "inputSchema": {"type": "object", "properties": {"idempotency_key": {"type": "string"}, "record": {"type": "object"}, "routes": {"type": "array"}, "signed_artifact": {"type": ["object", "null"]}}, "required": ["idempotency_key", "record", "routes"]},
+                "annotations": {"readOnlyHint": false, "destructiveHint": false}
+            },
+            {
+                "name": "protrus.uninstall_module",
+                "title": "Uninstall Module",
+                "description": "Uninstalls a module by its id using the same command as DELETE /platform/modules/{module_id}.",
+                "inputSchema": {"type": "object", "properties": {"module_id": {"type": "string"}}, "required": ["module_id"]},
+                "annotations": {"readOnlyHint": false, "destructiveHint": true}
+            }
+        ]}),
+        "tools/call" => {
+            let name = message
+                .get("params")
+                .and_then(|params| params.get("name"))
+                .and_then(Value::as_str);
+            if !matches!(
+                name,
+                Some("protrus.list_modules" | "protrus.deploy_module" | "protrus.uninstall_module")
+            ) {
+                return if notification {
+                    StatusCode::ACCEPTED.into_response()
+                } else {
+                    Json(jsonrpc_error(id, -32602, "unknown tool")).into_response()
+                };
+            }
+            if let Some(arguments) = message
+                .get("params")
+                .and_then(|params| params.get("arguments"))
+                && !arguments.is_null()
+                && !arguments.is_object()
+            {
+                return if notification {
+                    StatusCode::ACCEPTED.into_response()
+                } else {
+                    Json(jsonrpc_error(id, -32602, "invalid tool arguments")).into_response()
+                };
+            }
+            let arguments = message
+                .get("params")
+                .and_then(|params| params.get("arguments"));
+            let command_result = match name {
+                Some("protrus.list_modules") => {
+                    mcp_list_modules(&*source).map(|modules| json!({"modules": modules}))
+                }
+                Some("protrus.deploy_module") => {
+                    let input = arguments
+                        .cloned()
+                        .ok_or_else(|| "missing tool arguments".to_owned())
+                        .and_then(|value| {
+                            serde_json::from_value::<DeployInput>(value)
+                                .map_err(|error| error.to_string())
+                        });
+                    input.and_then(|input| {
+                        let request = protrus_gate::DeployRequest::try_from(input)?;
+                        dispatch_control_command(
+                            &*source,
+                            &*authorizer,
+                            principal.as_ref().map(|principal| &principal.0),
+                            ControlCommand::Deploy(request),
+                        )
+                        .and_then(|result| match result {
+                            ControlCommandResult::Module(record) => {
+                                serde_json::to_value(module_status(source.as_ref(), record))
+                                    .map_err(|error| error.to_string())
+                            }
+                            ControlCommandResult::Uninstalled => {
+                                Err("unexpected uninstall result".into())
+                            }
+                            ControlCommandResult::Rejected => Err("unexpected rejection result".into()),
+                        })
+                    })
+                }
+                Some("protrus.uninstall_module") => arguments
+                    .and_then(|arguments| arguments.get("module_id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "module_id is required".to_owned())
+                    .and_then(|id| ModuleId::parse(id).map_err(|error| error.to_string()))
+                    .and_then(|id| {
+                        dispatch_control_command(
+                            &*source,
+                            &*authorizer,
+                            principal.as_ref().map(|principal| &principal.0),
+                            ControlCommand::Uninstall(id),
+                        )
+                        .map(|_| json!({"uninstalled": true}))
+                    }),
+                _ => unreachable!(),
+            };
+            match command_result {
+                Ok(value) => json!({
+                    "content": [{"type": "text", "text": serde_json::to_string(&value).unwrap_or_default()}],
+                    "structuredContent": value,
+                    "isError": false
+                }),
+                Err(message) => json!({
+                    "content": [{"type": "text", "text": message}],
+                    "isError": true
+                }),
+            }
+        }
+        method if method.starts_with("notifications/") => {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        _ => {
+            return if notification {
+                StatusCode::ACCEPTED.into_response()
+            } else {
+                Json(jsonrpc_error(id, -32601, "method not found")).into_response()
+            };
+        }
+    };
+    if notification {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let mut response = Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response();
+    if method == "initialize" {
+        let session_id = mcp.create().await;
+        response.headers_mut().insert(
+            "Mcp-Session-Id",
+            HeaderValue::from_str(&session_id).expect("generated session id is valid"),
+        );
+    }
+    response
+}
+
+async fn mcp_get(State(WebState { mcp, .. }): State<WebState>, headers: HeaderMap) -> Response {
+    let Some(session_id) = headers
+        .get("Mcp-Session-Id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let after = headers
+        .get("Last-Event-ID")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let Some((replay, mut receiver)) = mcp.open(&session_id, after).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let stream = async_stream::stream! {
+        for (id, payload) in replay {
+            if let Ok(event) = Event::default().id(id.to_string()).json_data(payload) {
+                yield Ok::<Event, Infallible>(event);
+            }
+        }
+        loop {
+            match receiver.recv().await {
+                Ok((id, payload)) => {
+                    if let Ok(event) = Event::default().id(id.to_string()).json_data(payload) {
+                        yield Ok::<Event, Infallible>(event);
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    };
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+async fn mcp_delete(State(WebState { mcp, .. }): State<WebState>, headers: HeaderMap) -> Response {
+    if let Some(session_id) = headers
+        .get("Mcp-Session-Id")
+        .and_then(|value| value.to_str().ok())
+    {
+        mcp.remove(session_id).await;
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+fn mcp_session_problem(session_id: &str, status: StatusCode) -> Response {
+    let body = json!({
+        "type": "urn:protean:error:unknown-session",
+        "title": "Unknown MCP session",
+        "status": status.as_u16(),
+        "code": "UNKNOWN_SESSION",
+        "detail": format!("unknown MCP session: {session_id}")
+    });
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/problem+json")
+        .body(Body::from(body.to_string()))
+        .expect("static MCP session problem response is valid")
+}
+
+fn mcp_problem(version: &str) -> Response {
+    let body = json!({
+        "type": "urn:protean:error:unsupported-protocol-version",
+        "title": "Unsupported MCP protocol version",
+        "status": 400,
+        "code": "UNSUPPORTED_PROTOCOL_VERSION",
+        "detail": format!("unsupported MCP-Protocol-Version: {version}")
+    });
+    Response::builder()
+        .status(StatusCode::BAD_REQUEST)
+        .header("content-type", "application/problem+json")
+        .body(Body::from(body.to_string()))
+        .expect("static MCP problem response is valid")
+}
+
+fn mcp_list_modules(source: &dyn ControlPlaneSource) -> Result<Vec<ModuleStatus>, String> {
+    source
+        .active_modules()
+        .map(|records| records.into_iter().map(|record| module_status(source, record)).collect())
+}
+
+fn mcp_read_resource(
+    source: &dyn ControlPlaneSource,
+    params: Option<&Value>,
+) -> Result<Value, String> {
+    let uri = params
+        .and_then(|params| params.get("uri"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "resources/read: uri required".to_owned())?;
+    let payload = if uri == "protean://modules" {
+        serde_json::to_value(mcp_list_modules(source)?).map_err(|error| error.to_string())?
+    } else if let Some(id) = uri
+        .strip_prefix("protean://modules/")
+        .and_then(|path| path.strip_suffix("/versions"))
+    {
+        let id = ModuleId::parse(id).map_err(|_| "invalid module resource uri".to_owned())?;
+        serde_json::to_value(source.history(&id)?).map_err(|error| error.to_string())?
+    } else if let Some(id) = uri
+        .strip_prefix("protean://modules/")
+        .and_then(|path| path.strip_suffix("/routes"))
+    {
+        let id = ModuleId::parse(id).map_err(|_| "invalid module resource uri".to_owned())?;
+        serde_json::to_value(source.routes(&id)?).map_err(|error| error.to_string())?
+    } else {
+        return Err("unknown resource uri".to_owned());
+    };
+    Ok(json!({"contents": [{
+        "uri": uri,
+        "mimeType": "application/json",
+        "text": serde_json::to_string(&payload).map_err(|error| error.to_string())?
+    }]}))
+}
+
+fn mcp_create_module_prompt(params: Option<&Value>) -> Result<Value, String> {
+    let params = params.ok_or_else(|| "prompts/get: name required".to_owned())?;
+    if params.get("name").and_then(Value::as_str) != Some("create-module") {
+        return Err("unknown prompt".to_owned());
+    }
+    let purpose = params
+        .get("arguments")
+        .and_then(|arguments| arguments.get("purpose"))
+        .and_then(Value::as_str)
+        .unwrap_or("(purpose unspecified)");
+    Ok(json!({
+        "description": "Guidance for authoring a signed Protrus module artifact",
+        "messages": [{
+            "role": "user",
+            "content": {
+                "type": "text",
+                "text": format!(
+                    "Write a Protrus module for the following purpose: {purpose}\\n\\nPrepare a complete signed artifact deployment envelope. Include the module id, routes, manifest capabilities, component payload, and tests. The host does not compile or sign source for you."
+                )
+            }
+        }]
+    }))
+}
+
+fn jsonrpc_error(id: Value, code: i32, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+#[derive(Clone)]
+struct ComponentDispatchState {
+    routes: Arc<protrus_router::RouteRegistry>,
+    invocations: Arc<ComponentInvocationRegistry>,
+    async_invocations: Option<Arc<AsyncComponentInvocationRegistry>>,
+    worker_proxy: Option<Arc<WorkerHttpProxy>>,
+}
+
+struct CancelAsyncInvocationOnDrop(CancellationToken);
+
+impl Drop for CancelAsyncInvocationOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Exact-path module fallback. The host must give this router the invocation registry attached to
+/// its deployment service through `ComponentDataPlaneActivation`.
+pub fn component_dispatch_router(
+    routes: Arc<protrus_router::RouteRegistry>,
+    invocations: Arc<ComponentInvocationRegistry>,
+) -> Router {
+    Router::new()
+        .fallback(any(dispatch_component))
+        .with_state(ComponentDispatchState {
+            routes,
+            invocations,
+            async_invocations: None,
+            worker_proxy: None,
+        })
+}
+
+/// Adds explicitly host-selected async component targets to the existing exact-route dispatcher.
+/// A target is keyed by the same immutable `(module, revision)` snapshot as sync dispatch; no
+/// request input or artifact manifest can select the execution profile.
+pub fn component_dispatch_router_with_async(
+    routes: Arc<protrus_router::RouteRegistry>,
+    invocations: Arc<ComponentInvocationRegistry>,
+    async_invocations: Arc<AsyncComponentInvocationRegistry>,
+) -> Router {
+    Router::new()
+        .fallback(any(dispatch_component))
+        .with_state(ComponentDispatchState {
+            routes,
+            invocations,
+            async_invocations: Some(async_invocations),
+            worker_proxy: None,
+        })
+}
+
+/// Adds a host-owned worker/container data-plane target registry to the exact-route dispatcher.
+/// Worker targets are keyed by the route snapshot's `(module, revision)`; request input cannot
+/// select a target or reach the private lifecycle control socket.
+pub fn component_dispatch_router_with_worker(
+    routes: Arc<protrus_router::RouteRegistry>,
+    invocations: Arc<ComponentInvocationRegistry>,
+    worker_proxy: Arc<WorkerHttpProxy>,
+) -> Router {
+    Router::new()
+        .fallback(any(dispatch_component))
+        .with_state(ComponentDispatchState {
+            routes,
+            invocations,
+            async_invocations: None,
+            worker_proxy: Some(worker_proxy),
+        })
+}
+
+pub fn router_with_component_dispatch(
+    source: Arc<dyn ControlPlaneSource>,
+    routes: Arc<protrus_router::RouteRegistry>,
+    invocations: Arc<ComponentInvocationRegistry>,
+) -> Router {
+    router_with_component_dispatch_and_mcp(source, routes, invocations, false)
+}
+
+/// Composes the existing control plane with the host-owned OCI worker proxy.
+/// This adds no control-plane route or alternate namespace: `/platform`
+/// remains served by `router`, while only signed route-registry snapshots can
+/// reach a worker target through the fallback.
+pub fn router_with_worker_dispatch(
+    source: Arc<dyn ControlPlaneSource>,
+    routes: Arc<protrus_router::RouteRegistry>,
+    worker_proxy: Arc<WorkerHttpProxy>,
+) -> Router {
+    router_with_worker_dispatch_and_authorizer(
+        source,
+        routes,
+        worker_proxy,
+        Arc::new(PermissiveControlAuthorizer),
+    )
+}
+
+pub fn router_with_worker_dispatch_and_authorizer(
+    source: Arc<dyn ControlPlaneSource>,
+    routes: Arc<protrus_router::RouteRegistry>,
+    worker_proxy: Arc<WorkerHttpProxy>,
+    authorizer: Arc<dyn ControlAuthorizer>,
+) -> Router {
+    router_with_worker_dispatch_and_mcp(
+        source,
+        routes,
+        worker_proxy,
+        false,
+        authorizer,
+    )
+}
+
+pub fn router_with_worker_dispatch_and_mcp(
+    source: Arc<dyn ControlPlaneSource>,
+    routes: Arc<protrus_router::RouteRegistry>,
+    worker_proxy: Arc<WorkerHttpProxy>,
+    mcp_enabled: bool,
+    authorizer: Arc<dyn ControlAuthorizer>,
+) -> Router {
+    router_with_mcp_and_authorizer(source, mcp_enabled, authorizer).merge(component_dispatch_router_with_worker(
+        routes,
+        Arc::new(ComponentInvocationRegistry::default()),
+        worker_proxy,
+    ))
+}
+
+/// Composes the component data plane with the explicitly enabled first MCP slice. The default
+/// composition above remains MCP-disabled to preserve the fail-safe control-plane surface.
+pub fn router_with_component_dispatch_and_mcp(
+    source: Arc<dyn ControlPlaneSource>,
+    routes: Arc<protrus_router::RouteRegistry>,
+    invocations: Arc<ComponentInvocationRegistry>,
+    mcp_enabled: bool,
+) -> Router {
+    router_with_component_dispatch_and_mcp_and_authorizer(
+        source,
+        routes,
+        invocations,
+        mcp_enabled,
+        Arc::new(PermissiveControlAuthorizer),
+    )
+}
+
+pub fn router_with_component_dispatch_and_mcp_and_authorizer(
+    source: Arc<dyn ControlPlaneSource>,
+    routes: Arc<protrus_router::RouteRegistry>,
+    invocations: Arc<ComponentInvocationRegistry>,
+    mcp_enabled: bool,
+    authorizer: Arc<dyn ControlAuthorizer>,
+) -> Router {
+    router_with_mcp_and_authorizer(source, mcp_enabled, authorizer)
+        .merge(component_dispatch_router(routes, invocations))
+}
+
+async fn dispatch_component(
+    State(state): State<ComponentDispatchState>,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let key = match protrus_router::RouteKey::parse(parts.method.as_str(), parts.uri.path()) {
+        Ok(key) => key,
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let Some(target) = state.routes.resolve(&key) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if let Some(worker_proxy) = state.worker_proxy.as_ref() {
+        let body = match to_bytes(body, MAX_PROXY_BODY_BYTES).await {
+            Ok(body) => body.to_vec(),
+            Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        };
+        let headers = parts
+            .headers
+            .iter()
+            .fold(BTreeMap::new(), |mut headers, (name, value)| {
+                headers
+                    .entry(name.to_string())
+                    .or_insert_with(Vec::new)
+                    .push(value.to_str().unwrap_or("\r\n").to_owned());
+                headers
+            });
+        let request = WorkerHttpRequest {
+            method: parts.method.to_string(),
+            path: parts.uri.path().to_owned(),
+            query: parts.uri.query().map(str::to_owned),
+            headers,
+            body,
+        };
+        // The private worker target may be a blocking loopback HTTP/1.1
+        // connection. Keep it off Axum's async executor so a slow or failed
+        // isolated module cannot stall unrelated control-plane requests.
+        let worker_proxy = worker_proxy.clone();
+        let module_id = target.module_id.clone();
+        let revision = target.revision.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            worker_proxy.forward(&module_id, &revision, request)
+        })
+        .await;
+        return match result {
+            Ok(Ok(worker)) => worker_http_response(worker.status, worker.headers, worker.body),
+            Ok(Err(WorkerHttpError::Unavailable | WorkerHttpError::Target(_))) | Err(_) => {
+                StatusCode::BAD_GATEWAY.into_response()
+            }
+            Ok(Err(WorkerHttpError::BodyTooLarge)) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+            Ok(Err(WorkerHttpError::InvalidRequest)) => StatusCode::BAD_REQUEST.into_response(),
+        };
+    }
+    let headers = parts
+        .headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.to_string(),
+                value.to_str().unwrap_or("\r\n").to_owned(),
+            )
+        })
+        .collect();
+    let max_request_body = state
+        .async_invocations
+        .as_ref()
+        .and_then(|registry| registry.resolve(&target.module_id, &target.revision))
+        .map(|invocation| invocation.limits.max_request_body)
+        .or_else(|| {
+            state
+                .invocations
+                .resolve(&target.module_id, &target.revision)
+                .map(|invocation| invocation.limits.max_request_body)
+        });
+    let Some(max_request_body) = max_request_body else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let body = match to_bytes(body, max_request_body).await {
+        Ok(body) => body.to_vec(),
+        Err(_) => vec![0; max_request_body.saturating_add(1)],
+    };
+    let trace_id = parts
+        .headers
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let epoch_millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let request = HttpRequest {
+        method: parts.method.to_string(),
+        path: parts.uri.path().to_owned(),
+        headers,
+        body,
+    };
+    let result = if let Some(invocation) = state
+        .async_invocations
+        .as_ref()
+        .and_then(|registry| registry.resolve(&target.module_id, &target.revision))
+    {
+        let cancellation = CancellationToken::default();
+        let cancellation_on_drop = CancelAsyncInvocationOnDrop(cancellation.clone());
+        let task = tokio::spawn(async move {
+            invocation
+                .invoke_with_cancellation(request, epoch_millis, trace_id, cancellation)
+                .await
+        });
+        let result = match task.await {
+            Ok(result) => result,
+            Err(error) => Err(format!("async component task failed: {error}")),
+        };
+        drop(cancellation_on_drop);
+        result
+    } else if let Some(invocation) = state
+        .invocations
+        .resolve(&target.module_id, &target.revision)
+    {
+        invocation.invoke(request, epoch_millis, trace_id)
+    } else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match result {
+        Ok(component) => {
+            let status = StatusCode::from_u16(component.status).unwrap_or(StatusCode::BAD_GATEWAY);
+            let mut response = (status, Body::from(component.body)).into_response();
+            for (name, value) in component.headers {
+                if let (Ok(name), Ok(value)) = (
+                    HeaderName::from_bytes(name.as_bytes()),
+                    HeaderValue::from_str(&value),
+                ) {
+                    response.headers_mut().append(name, value);
+                }
+            }
+            response
+        }
+        Err(error) if error == "deadline exceeded" => StatusCode::GATEWAY_TIMEOUT.into_response(),
+        Err(error)
+            if matches!(
+                error.as_str(),
+                "invocation cancelled" | "fuel exhausted" | "generation is draining"
+            ) =>
+        {
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        Err(error)
+            if matches!(
+                error.as_str(),
+                "request body exceeds host limit" | "invalid request header"
+            ) =>
+        {
+            StatusCode::BAD_REQUEST.into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+fn worker_http_response(
+    status: u16,
+    headers: BTreeMap<String, Vec<String>>,
+    body: Vec<u8>,
+) -> Response {
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut response = (status, Body::from(body)).into_response();
+    for (name, values) in headers {
+        for value in values {
+            if let (Ok(name), Ok(value)) = (
+                HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_str(&value),
+            ) {
+                response.headers_mut().append(name, value);
+            }
+        }
+    }
+    response
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModuleStatus {
+    pub id: String,
+    pub version: String,
+    pub trust_tier: &'static str,
+    pub desired_state: &'static str,
+    pub controller_fqcn: Option<String>,
+    pub mode: &'static str,
+    pub needs_shared_beans: bool,
+    pub bridged_interfaces: Vec<String>,
+    pub runtime_id: Option<String>,
+    pub observed_state: protrus_core::ObservedState,
+    pub artifact_digest: String,
+    pub dependency_generations: Vec<protrus_core::GenerationId>,
+    pub sticky_reason: Option<String>,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct RouteInfo {
+    pub methods: Vec<String>,
+    pub patterns: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConsoleEvent {
+    pub name: &'static str,
+    pub data: Value,
+}
+
+#[derive(Clone)]
+pub struct ConsoleStreamHub {
+    initial: Vec<ConsoleEvent>,
+    events: broadcast::Sender<ConsoleEvent>,
+}
+
+impl ConsoleStreamHub {
+    /// Starts one host-wide ticker. Its broadcast channel is deliberately bounded so a stalled
+    /// browser never blocks trace collection or healthy Console clients.
+    pub fn start(
+        traces: Arc<TraceStore>,
+        metrics: Arc<TraceMetrics>,
+        source: Arc<dyn ControlPlaneSource>,
+        now_millis: impl Fn() -> u64 + Send + Sync + 'static,
+        tick: Duration,
+    ) -> Self {
+        let modules = source
+            .active_modules()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|record| module_status(source.as_ref(), record))
+            .collect();
+        let initial = console_initial_events(&traces, &metrics, modules, now_millis(), 60_000);
+        let (events, _) = broadcast::channel(16);
+        let sender = events.clone();
+        let now_millis = Arc::new(now_millis);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(tick.max(Duration::from_millis(250)));
+            interval.tick().await;
+            let mut last_seq = traces.after(0).last().map(|trace| trace.seq).unwrap_or(0);
+            loop {
+                interval.tick().await;
+                let modules: Vec<_> = match source.active_modules() {
+                    Ok(records) => records.into_iter().map(|record| module_status(source.as_ref(), record)).collect(),
+                    Err(_) => continue,
+                };
+                let delta = traces.after(last_seq);
+                if let Some(last) = delta.last() {
+                    last_seq = last.seq;
+                }
+                if !delta.is_empty() {
+                    let _ = sender.send(ConsoleEvent {
+                        name: "trace",
+                        data: serde_json::to_value(delta).expect("trace delta serializes"),
+                    });
+                }
+                let _ = sender.send(ConsoleEvent {
+                    name: "metrics",
+                    data: serde_json::to_value(metrics.snapshots()).expect("metrics serialize"),
+                });
+                let _ = sender.send(ConsoleEvent {
+                    name: "modules",
+                    data: serde_json::to_value(&modules).expect("module statuses serialize"),
+                });
+                let summary = TraceSummary::from_traces(
+                    traces.after(0),
+                    now_millis(),
+                    60_000,
+                    modules
+                        .iter()
+                        .filter(|module| module.desired_state == "ACTIVE")
+                        .count() as u64,
+                    modules
+                        .iter()
+                        .filter(|module| module.desired_state == "ACTIVE")
+                        .fold(BTreeMap::new(), |mut modes, module| {
+                            *modes.entry(module.mode.to_owned()).or_insert(0) += 1;
+                            modes
+                        }),
+                );
+                let _ = sender.send(ConsoleEvent {
+                    name: "summary",
+                    data: serde_json::to_value(summary).expect("summary serializes"),
+                });
+            }
+        });
+        Self { initial, events }
+    }
+    fn subscribe(&self) -> (Vec<ConsoleEvent>, broadcast::Receiver<ConsoleEvent>) {
+        (self.initial.clone(), self.events.subscribe())
+    }
+}
+
+pub fn trace_stream_router(hub: Arc<ConsoleStreamHub>) -> Router {
+    Router::new()
+        .route("/platform/traces/stream", get(trace_stream))
+        .with_state(hub)
+}
+
+async fn trace_stream(
+    State(hub): State<Arc<ConsoleStreamHub>>,
+) -> Sse<impl futures_core::Stream<Item = Result<Event, std::convert::Infallible>>> {
+    let (initial, mut receiver) = hub.subscribe();
+    let stream = async_stream::stream! {
+        for event in initial {
+            yield Ok(Event::default().event(event.name).data(event.data.to_string()));
+        }
+        loop {
+            match receiver.recv().await {
+                Ok(event) => yield Ok(Event::default().event(event.name).data(event.data.to_string())),
+                // A slow Console client may miss best-effort live events. Keep the SSE connection
+                // alive and wait for the next ticker event; reconnects receive a fresh snapshot.
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    };
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(1))
+            .text("heartbeat"),
+    )
+}
+
+/// Builds the exact initial event order required by `TraceStreamService.open()`.
+pub fn console_initial_events(
+    traces: &TraceStore,
+    metrics: &TraceMetrics,
+    modules: Vec<ModuleStatus>,
+    now_millis: u64,
+    summary_window_millis: u64,
+) -> Vec<ConsoleEvent> {
+    let active_modules = modules
+        .iter()
+        .filter(|module| module.desired_state == "ACTIVE")
+        .count() as u64;
+    let modules_by_mode = modules
+        .iter()
+        .filter(|module| module.desired_state == "ACTIVE")
+        .fold(BTreeMap::new(), |mut modes, module| {
+            *modes.entry(module.mode.to_owned()).or_insert(0) += 1;
+            modes
+        });
+    let trace_snapshot = traces.recent(TraceQuery {
+        limit: 200,
+        ..Default::default()
+    });
+    let summary = TraceSummary::from_traces(
+        traces.after(0),
+        now_millis,
+        summary_window_millis,
+        active_modules,
+        modules_by_mode,
+    );
+    vec![
+        ConsoleEvent {
+            name: "trace",
+            data: serde_json::to_value(trace_snapshot).expect("request traces serialize"),
+        },
+        ConsoleEvent {
+            name: "metrics",
+            data: serde_json::to_value(metrics.snapshots()).expect("metrics serialize"),
+        },
+        ConsoleEvent {
+            name: "modules",
+            data: serde_json::to_value(modules).expect("module statuses serialize"),
+        },
+        ConsoleEvent {
+            name: "summary",
+            data: serde_json::to_value(summary).expect("trace summary serializes"),
+        },
+    ]
+}
+impl ModuleStatus {
+    fn from_record(record: ModuleRecord, runtime_id: Option<String>) -> Self {
+        let desired_state = match record.desired_state {
+            protrus_core::DesiredState::Inactive => "INACTIVE",
+            protrus_core::DesiredState::PendingApproval => "PENDING_APPROVAL",
+            protrus_core::DesiredState::Active => "ACTIVE",
+        };
+        Self {
+            id: record.module_id.to_string(),
+            version: record.revision.0.to_string(),
+            trust_tier: "TRUSTED",
+            desired_state,
+            controller_fqcn: None,
+            mode: "rust",
+            needs_shared_beans: false,
+            bridged_interfaces: vec![],
+            runtime_id: if record.observed_state == protrus_core::ObservedState::Active {
+                runtime_id
+            } else {
+                None
+            },
+            observed_state: record.observed_state,
+            artifact_digest: record.artifact_digest,
+            dependency_generations: record.dependency_generations,
+            sticky_reason: record.sticky_reason,
+        }
+    }
+}
+
+fn module_status(source: &dyn ModuleStatusSource, record: ModuleRecord) -> ModuleStatus {
+    let runtime_id = source.runtime_id(&record);
+    ModuleStatus::from_record(record, runtime_id)
+}
+
+async fn modules(
+    State(WebState { source, .. }): State<WebState>,
+) -> Result<Json<Vec<ModuleStatus>>, (StatusCode, Json<ErrorBody>)> {
+    source
+        .active_modules()
+        .map(|records| Json(records.into_iter().map(|record| module_status(source.as_ref(), record)).collect()))
+        .map_err(|message| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorBody {
+                    code: "status_unavailable",
+                    message,
+                }),
+            )
+        })
+}
+
+/// Protean-compatible REST fallback for the Console live trace view.
+pub fn trace_router(store: Arc<TraceStore>) -> Router {
+    Router::new()
+        .route("/platform/traces", get(recent_traces))
+        .with_state(store)
+}
+
+/// Protean-compatible point-in-time per-module metric snapshots.
+pub fn trace_metrics_router(metrics: Arc<TraceMetrics>) -> Router {
+    Router::new()
+        .route("/platform/traces/metrics", get(trace_metrics))
+        .with_state(metrics)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MetricsParams {
+    module_id: Option<String>,
+}
+
+async fn trace_metrics(
+    State(metrics): State<Arc<TraceMetrics>>,
+    Query(params): Query<MetricsParams>,
+) -> Json<Vec<ModuleMetricsSnapshot>> {
+    Json(match params.module_id {
+        Some(module_id) => metrics.snapshot(Some(&module_id)).into_iter().collect(),
+        None => metrics.snapshots(),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TraceParams {
+    limit: Option<usize>,
+    module_id: Option<String>,
+    errors_only: Option<bool>,
+    status: Option<u16>,
+    min_latency_ms: Option<u64>,
+    since: Option<u64>,
+    before_seq: Option<u64>,
+}
+
+async fn recent_traces(
+    State(store): State<Arc<TraceStore>>,
+    Query(params): Query<TraceParams>,
+) -> Json<Vec<RequestTrace>> {
+    Json(store.recent(TraceQuery {
+        limit: params.limit.unwrap_or(50).max(1),
+        module_id: params.module_id,
+        errors_only: params.errors_only.unwrap_or(false),
+        status: params.status,
+        min_latency_ms: params.min_latency_ms,
+        since: params.since,
+        before_seq: params.before_seq,
+    }))
+}
+async fn deploy(
+    State(WebState {
+        source, authorizer, ..
+    }): State<WebState>,
+    principal: Option<axum::Extension<AuthenticatedPrincipal>>,
+    Json(input): Json<DeployInput>,
+) -> Result<(StatusCode, HeaderMap, Json<ModuleStatus>), (StatusCode, Json<ErrorBody>)> {
+    let request = input.try_into().map_err(|message| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                code: "invalid_deploy",
+                message,
+            }),
+        )
+    })?;
+    dispatch_control_command(
+        &*source,
+        &*authorizer,
+        principal.as_ref().map(|principal| &principal.0),
+        ControlCommand::Deploy(request),
+    )
+    .and_then(|result| match result {
+        ControlCommandResult::Module(record) => Ok(record),
+        ControlCommandResult::Uninstalled => Err("unexpected uninstall result".into()),
+        ControlCommandResult::Rejected => Err("unexpected rejection result".into()),
+    })
+    .map(|record| {
+        let mut headers = HeaderMap::new();
+        let location = format!("/platform/modules/{}", record.module_id);
+        headers.insert(
+            LOCATION,
+            HeaderValue::from_str(&location).expect("module id is a safe path segment"),
+        );
+        (
+            StatusCode::CREATED,
+            headers,
+            Json(module_status(source.as_ref(), record)),
+        )
+    })
+    .map_err(|message| {
+        (
+            StatusCode::CONFLICT,
+            Json(ErrorBody {
+                code: "deploy_rejected",
+                message,
+            }),
+        )
+    })
+}
+
+/// Rust's manifest endpoint accepts a YAML representation of the same complete signed deployment
+/// envelope accepted by `POST /platform/modules`. It never compiles Java sources or signs bytes.
+async fn deploy_from_manifest(
+    State(state): State<WebState>,
+    principal: Option<axum::Extension<AuthenticatedPrincipal>>,
+    body: String,
+) -> Result<(StatusCode, HeaderMap, Json<ModuleStatus>), (StatusCode, Json<ErrorBody>)> {
+    let input = serde_yaml::from_str::<DeployInput>(&body).map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                code: "invalid_manifest",
+                message: error.to_string(),
+            }),
+        )
+    })?;
+    deploy(State(state), principal, Json(input)).await
+}
+/// Replaces a deployed module with a complete, newly signed artifact. Unlike the Java descriptor
+/// endpoint, this boundary never constructs executable content or a signature from a partial body.
+async fn replace_module(
+    State(state): State<WebState>,
+    principal: Option<axum::Extension<AuthenticatedPrincipal>>,
+    Path(raw): Path<String>,
+    Json(input): Json<DeployInput>,
+) -> Result<Json<ModuleStatus>, (StatusCode, Json<ErrorBody>)> {
+    let id = ModuleId::parse(raw).map_err(invalid_module_id)?;
+    if input.record.module_id != id {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                code: "invalid_deploy",
+                message: format!(
+                    "path module id ({id}) does not match body module id ({})",
+                    input.record.module_id
+                ),
+            }),
+        ));
+    }
+    let exists = state.source.module(&id).map_err(status_unavailable)?;
+    if exists.is_none() {
+        return Err(module_not_found(&id));
+    }
+    let request = input.try_into().map_err(invalid_deploy)?;
+    dispatch_control_command(
+        &*state.source,
+        &*state.authorizer,
+        principal.as_ref().map(|principal| &principal.0),
+        ControlCommand::Deploy(request),
+    )
+    .and_then(|result| match result {
+        ControlCommandResult::Module(record) => Ok(record),
+        ControlCommandResult::Uninstalled => Err("unexpected uninstall result".into()),
+        ControlCommandResult::Rejected => Err("unexpected rejection result".into()),
+    })
+    .map(|record| module_status(state.source.as_ref(), record))
+    .map(Json)
+    .map_err(|message| {
+        (
+            StatusCode::CONFLICT,
+            Json(ErrorBody {
+                code: "update_rejected",
+                message,
+            }),
+        )
+    })
+}
+
+/// A file delta plus the complete signed artifact produced from that delta. The server verifies
+/// the relation, but does not possess a signing key and cannot manufacture a deployable artifact.
+#[derive(Deserialize)]
+pub struct ArtifactPatchInput {
+    pub idempotency_key: String,
+    pub expected_revision: Option<protrus_core::Revision>,
+    pub record: ModuleRecord,
+    pub routes: Vec<RouteInput>,
+    pub base_digest: protrus_artifact::ArtifactDigest,
+    #[serde(default)]
+    pub add_or_replace: BTreeMap<String, Vec<u8>>,
+    #[serde(default)]
+    pub remove: Vec<String>,
+    pub version: Option<String>,
+    pub signed_artifact: protrus_artifact::SignedArtifact,
+}
+
+async fn patch_module(
+    State(WebState { source, .. }): State<WebState>,
+    Path(raw): Path<String>,
+    Json(input): Json<ArtifactPatchInput>,
+) -> Result<Json<ModuleStatus>, (StatusCode, Json<ErrorBody>)> {
+    let id = ModuleId::parse(raw).map_err(invalid_module_id)?;
+    if input.record.module_id != id || input.signed_artifact.bundle.manifest.id != id {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                code: "invalid_patch",
+                message: "path module id must match the record and signed artifact manifest".into(),
+            }),
+        ));
+    }
+    if source.module(&id).map_err(status_unavailable)?.is_none() {
+        return Err(module_not_found(&id));
+    }
+    let base = source
+        .artifact(&input.base_digest)
+        .map_err(status_unavailable)?
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                Json(ErrorBody {
+                    code: "patch_base_not_found",
+                    message: input.base_digest.0.clone(),
+                }),
+            )
+        })?;
+    let expected = base
+        .bundle
+        .apply_patch(&protrus_artifact::ArtifactPatch {
+            base_digest: input.base_digest,
+            add_or_replace: input.add_or_replace,
+            remove: input.remove,
+            version: input.version,
+        })
+        .map_err(|error| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody {
+                    code: "invalid_patch",
+                    message: error.to_string(),
+                }),
+            )
+        })?;
+    if expected != input.signed_artifact.bundle {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                code: "patch_candidate_mismatch",
+                message: "signed artifact does not equal the requested patch result".into(),
+            }),
+        ));
+    }
+    let request = protrus_gate::DeployRequest {
+        idempotency_key: input.idempotency_key,
+        expected_revision: input.expected_revision,
+        record: input.record,
+        routes: input
+            .routes
+            .into_iter()
+            .map(|route| protrus_router::RouteKey::parse(route.method, route.path))
+            .collect::<Result<_, _>>()
+            .map_err(|error| invalid_deploy(error.to_string()))?,
+        signed_artifact: Some(input.signed_artifact),
+    };
+    source
+        .deploy(request)
+        .map(|record| module_status(source.as_ref(), record))
+        .map(Json)
+        .map_err(|message| {
+            (
+                StatusCode::CONFLICT,
+                Json(ErrorBody {
+                    code: "patch_rejected",
+                    message,
+                }),
+            )
+        })
+}
+
+/// Resource updates retain artifact immutability: the caller supplies a delta and the complete
+/// newly signed candidate, but only paths under `resources/` may change. Component guests are
+/// activated as a new revision; this is intentionally not Java's in-place classpath reload.
+async fn reload_resources(
+    State(state): State<WebState>,
+    Path(raw): Path<String>,
+    Json(input): Json<ArtifactPatchInput>,
+) -> Result<Json<ModuleStatus>, (StatusCode, Json<ErrorBody>)> {
+    let resource_path = |path: &str| path.starts_with("resources/");
+    if input.add_or_replace.keys().any(|path| !resource_path(path))
+        || input.remove.iter().any(|path| !resource_path(path))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                code: "invalid_resource_patch",
+                message: "reload-resources only accepts paths under resources/".into(),
+            }),
+        ));
+    }
+    patch_module(State(state), Path(raw), Json(input)).await
+}
+#[derive(Deserialize)]
+struct ApproverParams {
+    approver: String,
+}
+async fn approve_module(
+    State(WebState { source, authorizer, .. }): State<WebState>,
+    principal: Option<axum::Extension<AuthenticatedPrincipal>>,
+    Path(raw): Path<String>,
+    Query(params): Query<ApproverParams>,
+) -> Result<Json<ModuleStatus>, (StatusCode, Json<ErrorBody>)> {
+    let id = ModuleId::parse(raw).map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                code: "invalid_module_id",
+                message: error.to_string(),
+            }),
+        )
+    })?;
+    if params.approver.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                code: "invalid_approver",
+                message: "approver is required".into(),
+            }),
+        ));
+    }
+    dispatch_control_command(
+        &*source,
+        &*authorizer,
+        principal.as_ref().map(|principal| &principal.0),
+        ControlCommand::Approve { id, approver: params.approver },
+    )
+        .and_then(|result| match result {
+            ControlCommandResult::Module(record) => Ok(record),
+            _ => Err("unexpected control command result".into()),
+        })
+        .map(|record| module_status(source.as_ref(), record))
+        .map(Json)
+        .map_err(|message| {
+            (
+                StatusCode::CONFLICT,
+                Json(ErrorBody {
+                    code: "approval_rejected",
+                    message,
+                }),
+            )
+        })
+}
+async fn reject_module(
+    State(WebState { source, authorizer, .. }): State<WebState>,
+    principal: Option<axum::Extension<AuthenticatedPrincipal>>,
+    Path(raw): Path<String>,
+    Query(params): Query<ApproverParams>,
+) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
+    let id = ModuleId::parse(raw).map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                code: "invalid_module_id",
+                message: error.to_string(),
+            }),
+        )
+    })?;
+    if params.approver.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                code: "invalid_approver",
+                message: "approver is required".into(),
+            }),
+        ));
+    }
+    dispatch_control_command(
+        &*source,
+        &*authorizer,
+        principal.as_ref().map(|principal| &principal.0),
+        ControlCommand::Reject { id, approver: params.approver },
+    )
+        .and_then(|result| match result {
+            ControlCommandResult::Rejected => Ok(()),
+            _ => Err("unexpected control command result".into()),
+        })
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|message| {
+            (
+                StatusCode::CONFLICT,
+                Json(ErrorBody {
+                    code: "rejection_rejected",
+                    message,
+                }),
+            )
+        })
+}
+#[derive(Deserialize)]
+struct RollbackParams {
+    version: u64,
+}
+async fn rollback_module(
+    State(WebState { source, authorizer, .. }): State<WebState>,
+    principal: Option<axum::Extension<AuthenticatedPrincipal>>,
+    Path(raw): Path<String>,
+    Query(params): Query<RollbackParams>,
+) -> Result<Json<ModuleStatus>, (StatusCode, Json<ErrorBody>)> {
+    let id = ModuleId::parse(raw).map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                code: "invalid_module_id",
+                message: error.to_string(),
+            }),
+        )
+    })?;
+    dispatch_control_command(
+        &*source,
+        &*authorizer,
+        principal.as_ref().map(|principal| &principal.0),
+        ControlCommand::Rollback { id, revision: protrus_core::Revision(params.version) },
+    )
+        .and_then(|result| match result {
+            ControlCommandResult::Module(record) => Ok(record),
+            _ => Err("unexpected control command result".into()),
+        })
+        .map(|record| module_status(source.as_ref(), record))
+        .map(Json)
+        .map_err(|message| {
+            (
+                StatusCode::CONFLICT,
+                Json(ErrorBody {
+                    code: "rollback_rejected",
+                    message,
+                }),
+            )
+        })
+}
+async fn module_routes(
+    State(WebState { source, .. }): State<WebState>,
+    Path(raw): Path<String>,
+) -> Result<Json<Vec<RouteInfo>>, (StatusCode, Json<ErrorBody>)> {
+    let id = ModuleId::parse(raw).map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                code: "invalid_module_id",
+                message: error.to_string(),
+            }),
+        )
+    })?;
+    if source
+        .module(&id)
+        .map_err(|message| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorBody {
+                    code: "status_unavailable",
+                    message,
+                }),
+            )
+        })?
+        .is_none()
+    {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorBody {
+                code: "module_not_found",
+                message: id.to_string(),
+            }),
+        ));
+    }
+    source.routes(&id).map(Json).map_err(|message| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorBody {
+                code: "routes_unavailable",
+                message,
+            }),
+        )
+    })
+}
+async fn module_versions(
+    State(WebState { source, .. }): State<WebState>,
+    Path(raw): Path<String>,
+) -> Result<Json<Vec<ModuleStatus>>, (StatusCode, Json<ErrorBody>)> {
+    let id = ModuleId::parse(raw).map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                code: "invalid_module_id",
+                message: error.to_string(),
+            }),
+        )
+    })?;
+    if source
+        .module(&id)
+        .map_err(|message| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorBody {
+                    code: "status_unavailable",
+                    message,
+                }),
+            )
+        })?
+        .is_none()
+    {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorBody {
+                code: "module_not_found",
+                message: id.to_string(),
+            }),
+        ));
+    }
+    source
+        .history(&id)
+        .map(|records| Json(records.into_iter().map(|record| module_status(source.as_ref(), record)).collect()))
+        .map_err(|message| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorBody {
+                    code: "history_unavailable",
+                    message,
+                }),
+            )
+        })
+}
+async fn uninstall(
+    State(state): State<WebState>,
+    principal: Option<axum::Extension<AuthenticatedPrincipal>>,
+    Path(raw): Path<String>,
+) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
+    let id = ModuleId::parse(raw).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                code: "invalid_module_id",
+                message: e.to_string(),
+            }),
+        )
+    })?;
+    dispatch_control_command(
+        &*state.source,
+        &*state.authorizer,
+        principal.as_ref().map(|principal| &principal.0),
+        ControlCommand::Uninstall(id),
+    )
+    .map(|_| StatusCode::NO_CONTENT)
+    .map_err(|message| {
+        (
+            StatusCode::CONFLICT,
+            Json(ErrorBody {
+                code: "uninstall_rejected",
+                message,
+            }),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use protrus_core::{
+        DesiredState, ModuleStore, ObservedState, Revision, RuntimeBackend, RuntimeError,
+    };
+    use protrus_runtime_wasm::async_component_host::AsyncDatabaseCapability;
+    use protrus_runtime_wasm::request_db::{
+        AsyncDbExecutor, AsyncDbTransaction, DbFailure, DbFuture, DbPolicy,
+    };
+    use std::sync::Mutex as StdMutex;
+    use tokio::sync::Notify;
+    use tower::ServiceExt;
+    struct Source;
+    #[derive(Default)]
+    struct DeploymentStore(std::sync::Mutex<BTreeMap<ModuleId, ModuleRecord>>);
+    impl ModuleStore for DeploymentStore {
+        type Error = std::convert::Infallible;
+        fn save(&self, record: &ModuleRecord) -> Result<(), Self::Error> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(record.module_id.clone(), record.clone());
+            Ok(())
+        }
+        fn load(&self, id: &ModuleId) -> Result<Option<ModuleRecord>, Self::Error> {
+            Ok(self.0.lock().unwrap().get(id).cloned())
+        }
+        fn list_active(&self) -> Result<Vec<ModuleRecord>, Self::Error> {
+            Ok(self.0.lock().unwrap().values().cloned().collect())
+        }
+        fn history(&self, id: &ModuleId) -> Result<Vec<ModuleRecord>, Self::Error> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .into_iter()
+                .collect())
+        }
+    }
+    struct DrainDeadlineOnceBackend(std::sync::Mutex<bool>);
+    impl RuntimeBackend for DrainDeadlineOnceBackend {
+        fn prepare(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn verify(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn activate(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn drain_and_stop(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            let mut drained = self.0.lock().unwrap();
+            if !*drained {
+                *drained = true;
+                Err(RuntimeError {
+                    phase: "drain",
+                    message: "drain deadline exceeded".into(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+    }
+    impl Source {
+        fn base_artifact() -> protrus_artifact::SignedArtifact {
+            protrus_artifact::SignedArtifact {
+                bundle: protrus_artifact::ArtifactBundle {
+                    manifest: protrus_artifact::ManifestV1 {
+                        api_version: "v1".into(),
+                        kind: "wasm".into(),
+                        id: ModuleId::parse("hello").unwrap(),
+                        version: "1".into(),
+                        component_abi_version: 1,
+                        scope: None,
+                        routes: vec![],
+                        capabilities: vec![],
+                    },
+                    files: BTreeMap::from([("component.wasm".into(), vec![0])]),
+                },
+                signer_key_id: "fixture".into(),
+                signature: vec![],
+            }
+        }
+    }
+    impl ModuleStatusSource for Source {
+        fn module(&self, id: &ModuleId) -> Result<Option<ModuleRecord>, String> {
+            if id.as_str() != "hello" {
+                return Ok(None);
+            }
+            Ok(Some(ModuleRecord {
+                module_id: ModuleId::parse("hello").unwrap(),
+                revision: Revision(1),
+                scope: None,
+                artifact_digest: "sha256:test".into(),
+                dependency_generations: vec![],
+                provided_generation: None,
+                observed_binding: None,
+                sticky_reason: None,
+                routes: vec![],
+                pending_cleanup: vec![],
+                desired_state: DesiredState::Active,
+                observed_state: ObservedState::Active,
+            }))
+        }
+    }
+    impl ModuleListSource for Source {
+        fn active_modules(&self) -> Result<Vec<ModuleRecord>, String> {
+            self.module(&ModuleId::parse("hello").unwrap())
+                .map(|record| record.into_iter().collect())
+        }
+    }
+    impl ModuleRouteSource for Source {
+        fn routes(&self, _: &ModuleId) -> Result<Vec<RouteInfo>, String> {
+            Ok(vec![RouteInfo {
+                methods: vec!["GET".into()],
+                patterns: vec!["/hello".into()],
+            }])
+        }
+    }
+    impl ModuleHistorySource for Source {
+        fn history(&self, id: &ModuleId) -> Result<Vec<ModuleRecord>, String> {
+            self.module(id).map(|record| record.into_iter().collect())
+        }
+    }
+    impl ApprovalSource for Source {
+        fn approve_pending(&self, id: &ModuleId, _: &str) -> Result<ModuleRecord, String> {
+            self.module(id)?.ok_or_else(|| "missing".into())
+        }
+        fn reject_pending(&self, _: &ModuleId, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    impl RollbackSource for Source {
+        fn rollback_stored(&self, id: &ModuleId, _: Revision) -> Result<ModuleRecord, String> {
+            self.module(id)?.ok_or_else(|| "missing".into())
+        }
+    }
+    impl DeploySource for Source {
+        fn deploy(&self, request: protrus_gate::DeployRequest) -> Result<ModuleRecord, String> {
+            Ok(request.record)
+        }
+    }
+    impl ArtifactSource for Source {
+        fn artifact(
+            &self,
+            _: &protrus_artifact::ArtifactDigest,
+        ) -> Result<Option<protrus_artifact::SignedArtifact>, String> {
+            Ok(Some(Self::base_artifact()))
+        }
+    }
+    impl UninstallSource for Source {
+        fn uninstall(&self, _: &ModuleId) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    #[tokio::test]
+    async fn status_route_returns_the_protean_status_projection() {
+        let response = router(Arc::new(Source))
+            .oneshot(
+                Request::get("/platform/modules/hello")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["id"], "hello");
+        assert_eq!(json["version"], "1");
+        assert_eq!(json["moduleId"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn mcp_is_absent_by_default_and_opt_in_initialize_is_protocol_pinned() {
+        let disabled = router(Arc::new(Source))
+            .oneshot(
+                Request::post("/platform/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disabled.status(), StatusCode::NOT_FOUND);
+
+        let enabled = router_with_mcp(Arc::new(Source), true)
+            .oneshot(
+                Request::post("/platform/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enabled.status(), StatusCode::OK);
+        assert!(enabled.headers().get("Mcp-Session-Id").is_some());
+        let body = http_body_util::BodyExt::collect(enabled.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["result"]["protocolVersion"], "2025-11-25");
+        assert_eq!(json["result"]["serverInfo"]["name"], "protean");
+    }
+
+    #[tokio::test]
+    async fn mcp_session_get_delete_and_unknown_session_contracts() {
+        let app = router_with_mcp(Arc::new(Source), true);
+        let initialize = app
+            .clone()
+            .oneshot(
+                Request::post("/platform/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let session = initialize
+            .headers()
+            .get("Mcp-Session-Id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+
+        let stream = app
+            .clone()
+            .oneshot(
+                Request::get("/platform/mcp")
+                    .header("Mcp-Session-Id", &session)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream.status(), StatusCode::OK);
+        assert!(
+            stream
+                .headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("text/event-stream")
+        );
+
+        let deleted = app
+            .clone()
+            .oneshot(
+                Request::delete("/platform/mcp")
+                    .header("Mcp-Session-Id", &session)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+
+        let unknown = app
+            .oneshot(
+                Request::post("/platform/mcp")
+                    .header("content-type", "application/json")
+                    .header("Mcp-Session-Id", &session)
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn mcp_read_only_module_tool_returns_structured_content() {
+        let response = router_with_mcp(Arc::new(Source), true)
+            .oneshot(
+                Request::post("/platform/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"protrus.list_modules","arguments":{}}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["result"]["isError"], false);
+        assert_eq!(
+            json["result"]["structuredContent"]["modules"][0]["id"],
+            "hello"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_list_exposes_read_only_output_schema() {
+        let response = router_with_mcp(Arc::new(Source), true)
+            .oneshot(
+                Request::post("/platform/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":6,"method":"tools/list"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let tools = json["result"]["tools"].as_array().unwrap();
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool["name"] == "protrus.list_modules")
+        );
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool["name"] == "protrus.deploy_module")
+        );
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool["name"] == "protrus.uninstall_module")
+        );
+        assert_eq!(
+            tools
+                .iter()
+                .find(|tool| tool["name"] == "protrus.list_modules")
+                .unwrap()["outputSchema"]["properties"]["modules"]["type"],
+            "array"
+        );
+    }
+
+    struct DenyAndRecordAuthorizer(std::sync::Mutex<Vec<(Option<String>, ControlAction)>>);
+    impl ControlAuthorizer for DenyAndRecordAuthorizer {
+        fn authorize(
+            &self,
+            principal: Option<&AuthenticatedPrincipal>,
+            action: ControlAction,
+        ) -> Result<(), String> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((principal.map(|p| p.0.clone()), action));
+            Err("denied by fixture".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn rest_and_mcp_uninstall_use_the_same_principal_and_authorizer() {
+        let authorizer = Arc::new(DenyAndRecordAuthorizer(std::sync::Mutex::new(Vec::new())));
+        let principal = AuthenticatedPrincipal("operator-7".into());
+        let rest = router_with_mcp_and_authorizer(Arc::new(Source), false, authorizer.clone())
+            .layer(axum::Extension(principal.clone()))
+            .oneshot(
+                Request::delete("/platform/modules/hello")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rest.status(), StatusCode::CONFLICT);
+
+        let mcp = router_with_mcp_and_authorizer(Arc::new(Source), true, authorizer.clone())
+            .layer(axum::Extension(principal))
+            .oneshot(
+                Request::post("/platform/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"protrus.uninstall_module","arguments":{"module_id":"hello"}}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mcp.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(mcp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let result: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(result["result"]["isError"], true);
+        assert_eq!(
+            *authorizer.0.lock().unwrap(),
+            vec![
+                (Some("operator-7".into()), ControlAction::Uninstall),
+                (Some("operator-7".into()), ControlAction::Uninstall),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn remaining_rest_admin_commands_use_the_injected_authorizer() {
+        let authorizer = Arc::new(DenyAndRecordAuthorizer(std::sync::Mutex::new(Vec::new())));
+        let principal = AuthenticatedPrincipal("operator-7".into());
+        for (path, expected) in [
+            ("/platform/modules/hello/approve?approver=reviewer", ControlAction::Approve),
+            ("/platform/modules/hello/reject?approver=reviewer", ControlAction::Reject),
+            ("/platform/modules/hello/rollback?version=1", ControlAction::Rollback),
+        ] {
+            let response = router_with_mcp_and_authorizer(Arc::new(Source), false, authorizer.clone())
+                .layer(axum::Extension(principal.clone()))
+                .oneshot(Request::post(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(authorizer.0.lock().unwrap().last(), Some(&(Some("operator-7".into()), expected)));
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_resources_and_prompt_follow_the_signed_artifact_contract() {
+        let app = router_with_mcp(Arc::new(Source), true);
+        let call = |body: &'static str| {
+            Request::post("/platform/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+
+        let listed = app
+            .clone()
+            .oneshot(call(
+                r#"{"jsonrpc":"2.0","id":7,"method":"resources/list"}"#,
+            ))
+            .await
+            .unwrap();
+        let listed = http_body_util::BodyExt::collect(listed.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let listed: Value = serde_json::from_slice(&listed).unwrap();
+        assert_eq!(listed["result"]["resources"][0]["uri"], "protean://modules");
+
+        let versions = app
+            .clone()
+            .oneshot(call(r#"{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"protean://modules/hello/versions"}}"#))
+            .await
+            .unwrap();
+        let versions = http_body_util::BodyExt::collect(versions.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let versions: Value = serde_json::from_slice(&versions).unwrap();
+        assert_eq!(
+            versions["result"]["contents"][0]["mimeType"],
+            "application/json"
+        );
+        assert!(
+            versions["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("hello")
+        );
+
+        let prompt = app
+            .oneshot(call(r#"{"jsonrpc":"2.0","id":9,"method":"prompts/get","params":{"name":"create-module","arguments":{"purpose":"Greeting API"}}}"#))
+            .await
+            .unwrap();
+        let prompt = http_body_util::BodyExt::collect(prompt.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let prompt: Value = serde_json::from_slice(&prompt).unwrap();
+        let text = prompt["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("Greeting API"));
+        assert!(text.contains("signed artifact"));
+    }
+
+    #[tokio::test]
+    async fn mcp_rejects_an_explicitly_unsupported_protocol_header() {
+        let response = router_with_mcp(Arc::new(Source), true)
+            .oneshot(
+                Request::post("/platform/mcp")
+                    .header("content-type", "application/json")
+                    .header("MCP-Protocol-Version", "1999-01-01")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "application/problem+json"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_rejects_unknown_tools_with_invalid_params() {
+        let response = router_with_mcp(Arc::new(Source), true)
+            .oneshot(
+                Request::post("/platform/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"other.tool"}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"]["code"], -32602);
+    }
+
+    #[tokio::test]
+    async fn mcp_rejects_non_jsonrpc_two_envelopes() {
+        let response = router_with_mcp(Arc::new(Source), true)
+            .oneshot(
+                Request::post("/platform/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"id":4,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"]["code"], -32600);
+    }
+
+    #[tokio::test]
+    async fn mcp_rejects_non_object_tool_arguments() {
+        let response = router_with_mcp(Arc::new(Source), true)
+            .oneshot(
+                Request::post("/platform/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"protrus.list_modules","arguments":[]}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"]["code"], -32602);
+    }
+
+    #[tokio::test]
+    async fn mcp_suppresses_response_for_valid_notifications() {
+        let response = router_with_mcp(Arc::new(Source), true)
+            .oneshot(
+                Request::post("/platform/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn missing_module_status_uses_the_protean_not_found_contract() {
+        let response = router(Arc::new(Source))
+            .oneshot(
+                Request::get("/platform/modules/missing")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], "module_not_found");
+    }
+    #[tokio::test]
+    async fn modules_route_returns_console_status_projection() {
+        let response = router(Arc::new(Source))
+            .oneshot(
+                Request::get("/platform/modules")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json[0]["id"], "hello");
+        assert_eq!(json[0]["desiredState"], "ACTIVE");
+        assert_eq!(json[0]["mode"], "rust");
+    }
+    #[tokio::test]
+    async fn deploy_returns_the_protean_created_location() {
+        let source = Arc::new(Source);
+        let input = DeployInput {
+            idempotency_key: "create-hello".into(),
+            expected_revision: None,
+            record: source
+                .module(&ModuleId::parse("hello").unwrap())
+                .unwrap()
+                .unwrap(),
+            routes: vec![],
+            signed_artifact: None,
+        };
+        let (status, headers, Json(module)) =
+            match deploy(State(WebState::new(source)), None, Json(input)).await {
+                Ok(response) => response,
+                Err(_) => panic!("fixture deploy must succeed"),
+            };
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(headers.get(LOCATION).unwrap(), "/platform/modules/hello");
+        assert_eq!(module.id, "hello");
+        assert_eq!(module.version, "1");
+    }
+    #[tokio::test]
+    async fn manifest_route_rejects_invalid_yaml_before_deployment() {
+        let error = deploy_from_manifest(
+            State(WebState::new(Arc::new(Source))),
+            None,
+            "id: [not-a-deployment-envelope".into(),
+        )
+        .await
+        .expect_err("invalid YAML must fail");
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert_eq!(error.1.0.code, "invalid_manifest");
+    }
+    #[tokio::test]
+    async fn manifest_route_deploys_the_signed_envelope_yaml() {
+        let source = Arc::new(Source);
+        let input = DeployInput {
+            idempotency_key: "manifest-hello".into(),
+            expected_revision: None,
+            record: source
+                .module(&ModuleId::parse("hello").unwrap())
+                .unwrap()
+                .unwrap(),
+            routes: vec![],
+            signed_artifact: None,
+        };
+        let yaml = serde_yaml::to_string(&input).unwrap();
+        let (status, headers, Json(module)) =
+            deploy_from_manifest(State(WebState::new(source)), None, yaml)
+                .await
+                .expect("serialized deployment envelope must parse");
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(headers.get(LOCATION).unwrap(), "/platform/modules/hello");
+        assert_eq!(module.id, "hello");
+    }
+    #[tokio::test]
+    async fn manifest_static_route_wins_over_the_module_id_route() {
+        let source = Arc::new(Source);
+        let input = DeployInput {
+            idempotency_key: "manifest-route".into(),
+            expected_revision: None,
+            record: source
+                .module(&ModuleId::parse("hello").unwrap())
+                .unwrap()
+                .unwrap(),
+            routes: vec![],
+            signed_artifact: None,
+        };
+        let response = router(source)
+            .oneshot(
+                Request::post("/platform/modules/from-manifest")
+                    .header("content-type", "application/yaml")
+                    .body(Body::from(serde_yaml::to_string(&input).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(
+            response.headers().get(LOCATION).unwrap(),
+            "/platform/modules/hello"
+        );
+    }
+    #[tokio::test]
+    async fn replace_requires_the_path_module_and_returns_status() {
+        let source = Arc::new(Source);
+        let record = source
+            .module(&ModuleId::parse("hello").unwrap())
+            .unwrap()
+            .unwrap();
+        let response = replace_module(
+            State(WebState::new(source)),
+            None,
+            Path("hello".into()),
+            Json(DeployInput {
+                idempotency_key: "replace-hello".into(),
+                expected_revision: Some(Revision(1)),
+                record,
+                routes: vec![RouteInput {
+                    method: "GET".into(),
+                    path: "/hello".into(),
+                }],
+                signed_artifact: None,
+            }),
+        )
+        .await
+        .expect("fixture replacement must succeed");
+        assert_eq!(response.0.id, "hello");
+        assert_eq!(response.0.version, "1");
+    }
+    #[tokio::test]
+    async fn replace_rejects_mismatched_path_and_body_module_ids() {
+        let source = Arc::new(Source);
+        let record = source
+            .module(&ModuleId::parse("hello").unwrap())
+            .unwrap()
+            .unwrap();
+        let error = replace_module(
+            State(WebState::new(source)),
+            None,
+            Path("different".into()),
+            Json(DeployInput {
+                idempotency_key: "replace-wrong-id".into(),
+                expected_revision: Some(Revision(1)),
+                record,
+                routes: vec![],
+                signed_artifact: None,
+            }),
+        )
+        .await
+        .expect_err("mismatched path and body IDs must fail");
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert_eq!(error.1.0.code, "invalid_deploy");
+    }
+    #[tokio::test]
+    async fn patch_requires_a_signed_candidate_matching_the_delta() {
+        let source = Arc::new(Source);
+        let base = Source::base_artifact();
+        let base_digest = base.bundle.digest().unwrap();
+        let patch = protrus_artifact::ArtifactPatch {
+            base_digest: base_digest.clone(),
+            add_or_replace: BTreeMap::from([("resources/message.txt".into(), b"next".to_vec())]),
+            remove: vec![],
+            version: Some("2".into()),
+        };
+        let candidate = protrus_artifact::SignedArtifact {
+            bundle: base.bundle.apply_patch(&patch).unwrap(),
+            signer_key_id: "fixture".into(),
+            signature: vec![7; 64],
+        };
+        let mut record = source
+            .module(&ModuleId::parse("hello").unwrap())
+            .unwrap()
+            .unwrap();
+        record.artifact_digest = candidate.bundle.digest().unwrap().0;
+        let response = patch_module(
+            State(WebState::new(source)),
+            Path("hello".into()),
+            Json(ArtifactPatchInput {
+                idempotency_key: "patch-hello".into(),
+                expected_revision: Some(Revision(1)),
+                record,
+                routes: vec![],
+                base_digest,
+                add_or_replace: patch.add_or_replace,
+                remove: patch.remove,
+                version: patch.version,
+                signed_artifact: candidate,
+            }),
+        )
+        .await
+        .expect("matching signed fixture candidate must deploy");
+        assert_eq!(response.0.id, "hello");
+    }
+    #[tokio::test]
+    async fn reload_resources_rejects_non_resource_paths_before_deployment() {
+        let source = Arc::new(Source);
+        let base = Source::base_artifact();
+        let base_digest = base.bundle.digest().unwrap();
+        let record = source
+            .module(&ModuleId::parse("hello").unwrap())
+            .unwrap()
+            .unwrap();
+        let error = reload_resources(
+            State(WebState::new(source)),
+            Path("hello".into()),
+            Json(ArtifactPatchInput {
+                idempotency_key: "resource-wrong-path".into(),
+                expected_revision: Some(Revision(1)),
+                record,
+                routes: vec![],
+                base_digest,
+                add_or_replace: BTreeMap::from([("component.wasm".into(), vec![1])]),
+                remove: vec![],
+                version: None,
+                signed_artifact: base,
+            }),
+        )
+        .await
+        .expect_err("non-resource delta must fail");
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert_eq!(error.1.0.code, "invalid_resource_patch");
+    }
+    #[tokio::test]
+    async fn reload_resources_accepts_a_matching_signed_resource_candidate() {
+        let source = Arc::new(Source);
+        let base = Source::base_artifact();
+        let base_digest = base.bundle.digest().unwrap();
+        let patch = protrus_artifact::ArtifactPatch {
+            base_digest: base_digest.clone(),
+            add_or_replace: BTreeMap::from([("resources/message.txt".into(), b"updated".to_vec())]),
+            remove: vec![],
+            version: Some("2".into()),
+        };
+        let candidate = protrus_artifact::SignedArtifact {
+            bundle: base.bundle.apply_patch(&patch).unwrap(),
+            signer_key_id: "fixture".into(),
+            signature: vec![9; 64],
+        };
+        let mut record = source
+            .module(&ModuleId::parse("hello").unwrap())
+            .unwrap()
+            .unwrap();
+        record.artifact_digest = candidate.bundle.digest().unwrap().0;
+        let status = reload_resources(
+            State(WebState::new(source)),
+            Path("hello".into()),
+            Json(ArtifactPatchInput {
+                idempotency_key: "resource-good".into(),
+                expected_revision: Some(Revision(1)),
+                record,
+                routes: vec![],
+                base_digest,
+                add_or_replace: patch.add_or_replace,
+                remove: patch.remove,
+                version: patch.version,
+                signed_artifact: candidate,
+            }),
+        )
+        .await
+        .expect("matching resource candidate must deploy");
+        assert_eq!(status.0.id, "hello");
+    }
+    #[test]
+    fn component_data_plane_keeps_a_revision_pinned_until_drain() {
+        let bundle = protrus_artifact::ArtifactBundle {
+            manifest: protrus_artifact::ManifestV1 {
+                api_version: "v1".into(),
+                kind: "wasm".into(),
+                id: ModuleId::parse("hello").unwrap(),
+                version: "1".into(),
+                component_abi_version: 1,
+                scope: None,
+                routes: vec![],
+                capabilities: vec![],
+            },
+            files: BTreeMap::from([("component.wasm".into(), vec![0, 97, 115, 109])]),
+        };
+        let digest = bundle.digest().unwrap().0;
+        let signed = protrus_artifact::SignedArtifact {
+            bundle,
+            signer_key_id: "fixture".into(),
+            signature: vec![],
+        };
+        let mut record = Source
+            .module(&ModuleId::parse("hello").unwrap())
+            .unwrap()
+            .unwrap();
+        record.artifact_digest = digest;
+        let activation = ComponentDataPlaneActivation::new(
+            Arc::new(ComponentInvocationRegistry::default()),
+            Arc::new(TraceStore::new(2)),
+            HttpLimits::default(),
+            1,
+            Duration::from_millis(1),
+        );
+        protrus_gate::DataPlaneActivation::activate(&activation, &record, &signed).unwrap();
+        assert!(
+            activation
+                .invocations()
+                .resolve(&record.module_id, &record.revision)
+                .is_some()
+        );
+        protrus_gate::DataPlaneActivation::deactivate(&activation, &record);
+        assert!(
+            activation
+                .invocations()
+                .resolve(&record.module_id, &record.revision)
+                .is_none()
+        );
+    }
+    #[test]
+    fn async_component_data_plane_installs_and_removes_the_pinned_revision() {
+        let bundle = protrus_artifact::ArtifactBundle {
+            manifest: protrus_artifact::ManifestV1 {
+                api_version: "v1".into(),
+                kind: "wasm".into(),
+                id: ModuleId::parse("hello").unwrap(),
+                version: "1".into(),
+                component_abi_version: 1,
+                scope: None,
+                routes: vec![],
+                capabilities: vec![],
+            },
+            files: BTreeMap::from([("component.wasm".into(), vec![0, 97, 115, 109])]),
+        };
+        let mut record = Source
+            .module(&ModuleId::parse("hello").unwrap())
+            .unwrap()
+            .unwrap();
+        record.artifact_digest = bundle.digest().unwrap().0;
+        let signed = protrus_artifact::SignedArtifact {
+            bundle,
+            signer_key_id: "fixture".into(),
+            signature: vec![],
+        };
+        let activation = AsyncComponentDataPlaneActivation::new(
+            Arc::new(AsyncComponentInvocationRegistry::default()),
+            Arc::new(TraceStore::new(2)),
+            HttpLimits::default(),
+            1,
+            Duration::from_secs(30),
+        );
+        protrus_gate::DataPlaneActivation::activate(&activation, &record, &signed).unwrap();
+        assert!(
+            activation
+                .invocations()
+                .resolve(&record.module_id, &record.revision)
+                .is_some()
+        );
+        protrus_gate::DataPlaneActivation::deactivate(&activation, &record);
+        assert!(
+            activation
+                .invocations()
+                .resolve(&record.module_id, &record.revision)
+                .is_none()
+        );
+    }
+    #[test]
+    fn component_dispatch_reuses_one_activation_registry() {
+        let dispatch = ComponentDispatch::new(
+            Arc::new(TraceStore::new(2)),
+            HttpLimits::default(),
+            1,
+            Duration::from_millis(1),
+        );
+        let first = dispatch.activation();
+        let second = dispatch.activation();
+        assert!(Arc::ptr_eq(first.invocations(), second.invocations()));
+    }
+    #[tokio::test]
+    async fn component_fallback_misses_without_creating_a_module_request() {
+        let response = component_dispatch_router(
+            Arc::new(protrus_router::RouteRegistry::default()),
+            Arc::new(ComponentInvocationRegistry::default()),
+        )
+        .oneshot(Request::get("/unmapped").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    #[tokio::test]
+    async fn component_fallback_forwards_route_snapshot_to_worker_target() {
+        struct WorkerEcho;
+        impl protrus_runtime_worker::WorkerHttpTarget for WorkerEcho {
+            fn call(
+                &self,
+                request: WorkerHttpRequest,
+            ) -> Result<protrus_runtime_worker::WorkerHttpResponse, WorkerHttpError> {
+                assert_eq!(request.method, "POST");
+                assert_eq!(request.path, "/worker/echo");
+                assert_eq!(request.query.as_deref(), Some("via=host"));
+                assert_eq!(request.headers.get("x-demo"), Some(&vec!["yes".into()]));
+                assert_eq!(request.body, b"hello");
+                Ok(protrus_runtime_worker::WorkerHttpResponse {
+                    status: 201,
+                    headers: BTreeMap::from([("x-worker".into(), vec!["ready".into()])]),
+                    body: b"worker:hello".to_vec(),
+                })
+            }
+        }
+        let routes = Arc::new(protrus_router::RouteRegistry::default());
+        let record = Source
+            .module(&ModuleId::parse("hello").unwrap())
+            .unwrap()
+            .unwrap();
+        routes
+            .install_or_replace(
+                record.module_id.clone(),
+                record.revision.clone(),
+                [protrus_router::RouteKey::parse("POST", "/worker/echo").unwrap()],
+            )
+            .unwrap();
+        let workers = Arc::new(WorkerHttpProxy::default());
+        workers.register(record.module_id, record.revision, Arc::new(WorkerEcho));
+        let response = component_dispatch_router_with_worker(
+            routes,
+            Arc::new(ComponentInvocationRegistry::default()),
+            workers,
+        )
+        .oneshot(
+            Request::post("/worker/echo?via=host")
+                .header("x-demo", "yes")
+                .body(Body::from("hello"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.headers()["x-worker"], "ready");
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(body.as_ref(), b"worker:hello");
+    }
+    #[tokio::test]
+    async fn component_fallback_selects_host_registered_async_target() {
+        let routes = Arc::new(protrus_router::RouteRegistry::default());
+        let sync_invocations = Arc::new(ComponentInvocationRegistry::default());
+        let async_invocations = Arc::new(AsyncComponentInvocationRegistry::default());
+        let record = Source
+            .module(&ModuleId::parse("hello").unwrap())
+            .unwrap()
+            .unwrap();
+        let bytes = std::fs::read("../../poc/module-component/target/protrus-async-fixture.wasm")
+            .expect("WASI-free async fixture is built before this test");
+        async_invocations.install(Arc::new(
+            protrus_runtime_wasm::async_component_host::AsyncComponentInvocation::new(
+                record.clone(),
+                bytes,
+                HttpLimits::default(),
+                100_000,
+                Duration::from_millis(50),
+                Arc::new(TraceStore::new(2)),
+            ),
+        ));
+        routes
+            .install_or_replace(
+                record.module_id.clone(),
+                record.revision.clone(),
+                [protrus_router::RouteKey::parse("GET", "/async").unwrap()],
+            )
+            .unwrap();
+        let response =
+            component_dispatch_router_with_async(routes, sync_invocations, async_invocations)
+                .oneshot(Request::get("/async").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_cancels_async_invocation_and_rolls_back_its_db_lease() {
+        struct PendingQueryDb {
+            events: Arc<StdMutex<Vec<&'static str>>>,
+            query_started: Arc<Notify>,
+            rollback_done: Arc<Notify>,
+        }
+
+        struct PendingTransaction {
+            events: Arc<StdMutex<Vec<&'static str>>>,
+            query_started: Arc<Notify>,
+            rollback_done: Arc<Notify>,
+        }
+
+        impl AsyncDbExecutor for PendingQueryDb {
+            fn begin(&self, _scope: &str) -> DbFuture<'_, Box<dyn AsyncDbTransaction>> {
+                let events = self.events.clone();
+                let query_started = self.query_started.clone();
+                let rollback_done = self.rollback_done.clone();
+                Box::pin(async move {
+                    events.lock().unwrap().push("begin");
+                    Ok(Box::new(PendingTransaction {
+                        events,
+                        query_started,
+                        rollback_done,
+                    }) as Box<dyn AsyncDbTransaction>)
+                })
+            }
+        }
+
+        impl AsyncDbTransaction for PendingTransaction {
+            fn query(&mut self, _statement: &str, _parameters: &[u8]) -> DbFuture<'_, Vec<u8>> {
+                let events = self.events.clone();
+                let started = self.query_started.clone();
+                Box::pin(async move {
+                    events.lock().unwrap().push("query");
+                    started.notify_one();
+                    std::future::pending::<Result<Vec<u8>, DbFailure>>().await
+                })
+            }
+
+            fn commit(&mut self) -> DbFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn rollback(&mut self) -> DbFuture<'_, ()> {
+                let events = self.events.clone();
+                let done = self.rollback_done.clone();
+                Box::pin(async move {
+                    events.lock().unwrap().push("rollback");
+                    done.notify_one();
+                    Ok(())
+                })
+            }
+        }
+
+        let traces = Arc::new(TraceStore::new(4));
+        let async_invocations = Arc::new(AsyncComponentInvocationRegistry::default());
+        let activation = Arc::new(AsyncComponentDataPlaneActivation::new(
+            async_invocations.clone(),
+            traces.clone(),
+            HttpLimits::default(),
+            100_000,
+            Duration::from_secs(30),
+        ));
+        let service = Arc::new(
+            DeploymentService::new(
+                DeploymentStore::default(),
+                DrainDeadlineOnceBackend(std::sync::Mutex::new(false)),
+                Arc::new(protrus_router::RouteRegistry::default()),
+                protrus_gate::GatePipeline::default(),
+            )
+            .with_data_plane_activation(activation),
+        );
+
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let query_started = Arc::new(Notify::new());
+        let rollback_done = Arc::new(Notify::new());
+        let executor = Arc::new(PendingQueryDb {
+            events: events.clone(),
+            query_started: query_started.clone(),
+            rollback_done: rollback_done.clone(),
+        });
+        let database = AsyncDatabaseCapability::new(
+            executor,
+            DbPolicy {
+                allowed_scopes: std::collections::BTreeSet::from(["test".into()]),
+                ..DbPolicy::default()
+            },
+        );
+        let bytes = std::fs::read("../../poc/module-component/target/protrus-async-fixture.wasm")
+            .expect("WASI-free async fixture is built before this test");
+        let artifact = |version: &str| protrus_artifact::SignedArtifact {
+            bundle: protrus_artifact::ArtifactBundle {
+                manifest: protrus_artifact::ManifestV1 {
+                    api_version: "v1".into(),
+                    kind: "wasm".into(),
+                    id: ModuleId::parse("hello").unwrap(),
+                    version: version.into(),
+                    component_abi_version: 1,
+                    scope: None,
+                    routes: vec![],
+                    capabilities: vec![],
+                },
+                files: BTreeMap::from([("component.wasm".into(), bytes.clone())]),
+            },
+            signer_key_id: "test".into(),
+            signature: vec![],
+        };
+        let initial_artifact = artifact("1");
+        let record = ModuleRecord {
+            module_id: ModuleId::parse("hello").unwrap(),
+            revision: Revision(1),
+            scope: None,
+            artifact_digest: initial_artifact.bundle.digest().unwrap().0,
+            dependency_generations: vec![],
+            provided_generation: None,
+            observed_binding: None,
+            sticky_reason: None,
+            routes: vec![],
+            pending_cleanup: vec![],
+            desired_state: DesiredState::Active,
+            observed_state: ObservedState::Absent,
+        };
+        service
+            .deploy(protrus_gate::DeployRequest {
+                idempotency_key: "async-drain-initial".into(),
+                expected_revision: None,
+                record: record.clone(),
+                routes: vec![protrus_router::RouteKey::parse("GET", "/db").unwrap()],
+                signed_artifact: Some(initial_artifact),
+            })
+            .unwrap();
+        let invocation = protrus_runtime_wasm::async_component_host::AsyncComponentInvocation::new(
+            record.clone(),
+            bytes.clone(),
+            HttpLimits::default(),
+            100_000,
+            Duration::from_secs(30),
+            traces.clone(),
+        )
+        .with_database(database);
+        async_invocations.install(Arc::new(invocation));
+        let app = component_dispatch_router_with_async(
+            service.router().clone(),
+            Arc::new(ComponentInvocationRegistry::default()),
+            async_invocations.clone(),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        use tokio::io::AsyncWriteExt;
+        client
+            .write_all(b"GET /db HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), query_started.notified())
+            .await
+            .expect("guest should hold an open transaction while its query is pending");
+
+        let replacement_artifact = artifact("2");
+        let mut next_record = record.clone();
+        next_record.revision = Revision(2);
+        next_record.artifact_digest = replacement_artifact.bundle.digest().unwrap().0;
+        service
+            .deploy(protrus_gate::DeployRequest {
+                idempotency_key: "async-drain-replacement".into(),
+                expected_revision: Some(Revision(1)),
+                record: next_record,
+                routes: vec![protrus_router::RouteKey::parse("GET", "/async").unwrap()],
+                signed_artifact: Some(replacement_artifact),
+            })
+            .unwrap();
+        assert!(
+            async_invocations
+                .resolve(&record.module_id, &Revision(1))
+                .is_some()
+        );
+        assert!(
+            async_invocations
+                .resolve(&record.module_id, &Revision(2))
+                .is_some()
+        );
+        let mut replacement_client = tokio::net::TcpStream::connect(address).await.unwrap();
+        replacement_client
+            .write_all(b"GET /async HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut replacement_response = Vec::new();
+        use tokio::io::AsyncReadExt;
+        replacement_client
+            .read_to_end(&mut replacement_response)
+            .await
+            .unwrap();
+        assert!(replacement_response.starts_with(b"HTTP/1.1 200"));
+
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(10), rollback_done.notified())
+            .await
+            .expect("client disconnect should finish rollback");
+        assert_eq!(service.retry_draining(&record.module_id).unwrap(), 1);
+        assert!(
+            async_invocations
+                .resolve(&record.module_id, &Revision(1))
+                .is_none()
+        );
+        server.abort();
+        let _ = server.await;
+        assert_eq!(*events.lock().unwrap(), vec!["begin", "query", "rollback"]);
+        assert!(
+            traces.after(0).iter().any(|trace| {
+                trace.status == 503 && trace.error.as_deref() == Some("cancelled")
+            })
+        );
+    }
+    #[tokio::test]
+    async fn component_fallback_traces_bounded_body_rejection() {
+        let routes = Arc::new(protrus_router::RouteRegistry::default());
+        let invocations = Arc::new(ComponentInvocationRegistry::default());
+        let record = Source
+            .module(&ModuleId::parse("hello").unwrap())
+            .unwrap()
+            .unwrap();
+        let traces = Arc::new(TraceStore::new(2));
+        invocations.install(Arc::new(
+            protrus_runtime_wasm::component_host::ComponentInvocation::new(
+                record.clone(),
+                Vec::<u8>::new(),
+                HttpLimits {
+                    max_request_body: 0,
+                    max_response_body: 1024,
+                },
+                1,
+                Duration::from_millis(1),
+                traces.clone(),
+            ),
+        ));
+        routes
+            .install_or_replace(
+                record.module_id.clone(),
+                record.revision.clone(),
+                [protrus_router::RouteKey::parse("POST", "/bounded").unwrap()],
+            )
+            .unwrap();
+        let response = component_dispatch_router(routes, invocations)
+            .oneshot(Request::post("/bounded").body(Body::from("x")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let trace = traces.after(0).pop().unwrap();
+        assert_eq!(trace.status, 400);
+        assert_eq!(trace.error.as_deref(), Some("http"));
+    }
+    #[tokio::test]
+    async fn component_dispatch_composes_deployment_and_serving() {
+        let traces = Arc::new(TraceStore::new(2));
+        let dispatch = ComponentDispatch::new(
+            traces.clone(),
+            HttpLimits {
+                max_request_body: 0,
+                max_response_body: 1024,
+            },
+            1,
+            Duration::from_millis(1),
+        );
+        let service = Arc::new(
+            DeploymentService::new(
+                DeploymentStore::default(),
+                DrainDeadlineOnceBackend(std::sync::Mutex::new(false)),
+                Arc::new(protrus_router::RouteRegistry::default()),
+                protrus_gate::GatePipeline::default(),
+            )
+            .with_data_plane_activation(dispatch.activation()),
+        );
+        let bundle = protrus_artifact::ArtifactBundle {
+            manifest: protrus_artifact::ManifestV1 {
+                api_version: "v1".into(),
+                kind: "wasm".into(),
+                id: ModuleId::parse("hello").unwrap(),
+                version: "1".into(),
+                component_abi_version: 1,
+                scope: None,
+                routes: vec![],
+                capabilities: vec![],
+            },
+            files: BTreeMap::from([("component.wasm".into(), vec![0, 97, 115, 109])]),
+        };
+        let digest = bundle.digest().unwrap().0;
+        let artifact = protrus_artifact::SignedArtifact {
+            bundle,
+            signer_key_id: "fixture".into(),
+            signature: vec![],
+        };
+        let record = ModuleRecord {
+            module_id: ModuleId::parse("hello").unwrap(),
+            revision: Revision(1),
+            scope: None,
+            artifact_digest: digest,
+            dependency_generations: vec![],
+            provided_generation: None,
+            observed_binding: None,
+            sticky_reason: None,
+            routes: vec![],
+            pending_cleanup: vec![],
+            desired_state: DesiredState::Active,
+            observed_state: ObservedState::Absent,
+        };
+        service
+            .deploy(protrus_gate::DeployRequest {
+                idempotency_key: "component-compose".into(),
+                expected_revision: None,
+                record,
+                routes: vec![protrus_router::RouteKey::parse("POST", "/component").unwrap()],
+                signed_artifact: Some(artifact),
+            })
+            .unwrap();
+        let replacement_bundle = protrus_artifact::ArtifactBundle {
+            manifest: protrus_artifact::ManifestV1 {
+                api_version: "v1".into(),
+                kind: "wasm".into(),
+                id: ModuleId::parse("hello").unwrap(),
+                version: "2".into(),
+                component_abi_version: 1,
+                scope: None,
+                routes: vec![],
+                capabilities: vec![],
+            },
+            files: BTreeMap::from([("component.wasm".into(), vec![0, 97, 115, 110])]),
+        };
+        let replacement_digest = replacement_bundle.digest().unwrap().0;
+        service
+            .deploy(protrus_gate::DeployRequest {
+                idempotency_key: "component-compose-replacement".into(),
+                expected_revision: None,
+                record: ModuleRecord {
+                    module_id: ModuleId::parse("hello").unwrap(),
+                    revision: Revision(2),
+                    scope: None,
+                    artifact_digest: replacement_digest,
+                    dependency_generations: vec![],
+                    provided_generation: None,
+                    observed_binding: None,
+                    sticky_reason: None,
+                    routes: vec![],
+                    pending_cleanup: vec![],
+                    desired_state: DesiredState::Active,
+                    observed_state: ObservedState::Absent,
+                },
+                routes: vec![protrus_router::RouteKey::parse("POST", "/component").unwrap()],
+                signed_artifact: Some(protrus_artifact::SignedArtifact {
+                    bundle: replacement_bundle,
+                    signer_key_id: "fixture".into(),
+                    signature: vec![],
+                }),
+            })
+            .unwrap();
+        let route = service
+            .router()
+            .resolve(&protrus_router::RouteKey::parse("POST", "/component").unwrap())
+            .unwrap();
+        assert_eq!(route.revision, Revision(2));
+        assert!(
+            dispatch
+                .activation()
+                .invocations()
+                .resolve(&route.module_id, &Revision(1))
+                .is_some(),
+            "old target must remain available until drain retry succeeds"
+        );
+        assert!(
+            dispatch
+                .activation()
+                .invocations()
+                .resolve(&route.module_id, &Revision(2))
+                .is_some()
+        );
+        assert_eq!(service.retry_draining(&route.module_id).unwrap(), 1);
+        assert!(
+            dispatch
+                .activation()
+                .invocations()
+                .resolve(&route.module_id, &Revision(1))
+                .is_none(),
+            "old target is removed after successful drain"
+        );
+        let response = dispatch
+            .router_for_service(service)
+            .oneshot(Request::post("/component").body(Body::from("x")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            traces.after(0).pop().unwrap().error.as_deref(),
+            Some("http")
+        );
+    }
+    #[tokio::test]
+    async fn component_fallback_preserves_platform_control_routes() {
+        let response = router_with_component_dispatch(
+            Arc::new(Source),
+            Arc::new(protrus_router::RouteRegistry::default()),
+            Arc::new(ComponentInvocationRegistry::default()),
+        )
+        .oneshot(
+            Request::get("/platform/modules")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    #[tokio::test]
+    async fn worker_fallback_preserves_platform_control_routes() {
+        let response = router_with_worker_dispatch(
+            Arc::new(Source),
+            Arc::new(protrus_router::RouteRegistry::default()),
+            Arc::new(WorkerHttpProxy::default()),
+        )
+        .oneshot(
+            Request::get("/platform/modules")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    #[tokio::test]
+    async fn provisional_v1_route_is_not_exposed() {
+        let response = router(Arc::new(Source))
+            .oneshot(
+                Request::get("/v1/modules/hello")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    #[tokio::test]
+    async fn traces_route_uses_protean_query_names_and_filters() {
+        let store = Arc::new(TraceStore::new(4));
+        store.record(protrus_observe::TraceInput {
+            epoch_millis: 100,
+            method: "GET".into(),
+            uri: "/slow".into(),
+            pattern: None,
+            module_id: Some("hello".into()),
+            status: 500,
+            latency_ms: 20,
+            error: Some("failure".into()),
+            trace_id: None,
+        });
+        store.record(protrus_observe::TraceInput {
+            epoch_millis: 101,
+            method: "GET".into(),
+            uri: "/fast".into(),
+            pattern: None,
+            module_id: Some("other".into()),
+            status: 200,
+            latency_ms: 1,
+            error: None,
+            trace_id: None,
+        });
+        let response = trace_router(store)
+            .oneshot(
+                Request::get("/platform/traces?moduleId=hello&errorsOnly=true&minLatencyMs=10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let traces: Vec<RequestTrace> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0].uri, "/slow");
+    }
+    #[tokio::test]
+    async fn metrics_route_returns_an_array_for_a_single_module() {
+        let metrics = Arc::new(TraceMetrics::new(4, 8));
+        metrics.observe(Some("hello"), 200, 4, None, 100);
+        let response = trace_metrics_router(metrics)
+            .oneshot(
+                Request::get("/platform/traces/metrics?moduleId=hello")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let snapshots: Vec<ModuleMetricsSnapshot> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].module_id, "hello");
+    }
+    #[test]
+    fn console_initial_events_follow_the_protean_stream_order() {
+        let traces = TraceStore::new(4);
+        let metrics = TraceMetrics::new(4, 8);
+        let modules = vec![ModuleStatus::from_record(
+            Source
+                .module(&ModuleId::parse("hello").unwrap())
+                .unwrap()
+                .unwrap(),
+            None,
+        )];
+        let events = console_initial_events(&traces, &metrics, modules, 10_000, 1_000);
+        assert_eq!(
+            events.iter().map(|event| event.name).collect::<Vec<_>>(),
+            ["trace", "metrics", "modules", "summary"]
+        );
+        assert_eq!(events[2].data[0]["id"], "hello");
+        assert_eq!(events[3].data["activeModules"], 1);
+    }
+    #[tokio::test]
+    async fn trace_stream_route_is_exposed_at_the_protean_path() {
+        let hub = Arc::new(ConsoleStreamHub::start(
+            Arc::new(TraceStore::new(4)),
+            Arc::new(TraceMetrics::new(4, 8)),
+            Arc::new(Source),
+            || 10_000,
+            Duration::from_secs(1),
+        ));
+        let response = trace_stream_router(hub)
+            .oneshot(
+                Request::get("/platform/traces/stream")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct ErrorBody {
+    code: &'static str,
+    message: String,
+}
+
+fn invalid_module_id(error: impl std::fmt::Display) -> (StatusCode, Json<ErrorBody>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(ErrorBody {
+            code: "invalid_module_id",
+            message: error.to_string(),
+        }),
+    )
+}
+
+fn invalid_deploy(message: String) -> (StatusCode, Json<ErrorBody>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(ErrorBody {
+            code: "invalid_deploy",
+            message,
+        }),
+    )
+}
+
+fn status_unavailable(message: String) -> (StatusCode, Json<ErrorBody>) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(ErrorBody {
+            code: "status_unavailable",
+            message,
+        }),
+    )
+}
+
+fn module_not_found(id: &ModuleId) -> (StatusCode, Json<ErrorBody>) {
+    (
+        StatusCode::NOT_FOUND,
+        Json(ErrorBody {
+            code: "module_not_found",
+            message: id.to_string(),
+        }),
+    )
+}
+
+async fn module(
+    State(WebState { source, .. }): State<WebState>,
+    Path(raw): Path<String>,
+) -> Result<Json<ModuleStatus>, (StatusCode, Json<ErrorBody>)> {
+    let id = ModuleId::parse(raw).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                code: "invalid_module_id",
+                message: e.to_string(),
+            }),
+        )
+    })?;
+    source
+        .module(&id)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorBody {
+                    code: "status_unavailable",
+                    message: e,
+                }),
+            )
+        })?
+        .map(|record| module_status(source.as_ref(), record))
+        .map(Json)
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(ErrorBody {
+                    code: "module_not_found",
+                    message: id.to_string(),
+                }),
+            )
+        })
+}

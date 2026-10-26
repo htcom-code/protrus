@@ -1,0 +1,66 @@
+package protrus:module@0.1.0;
+
+interface types {
+  record request {
+    method: string,
+    path: string,
+    headers: list<tuple<string, string>>,
+    body: list<u8>,
+  }
+  record response {
+    status: u16,
+    headers: list<tuple<string, string>>,
+    body: list<u8>,
+  }
+  variant module-error { bad-request(string), forbidden(string), internal(string), timeout }
+}
+
+interface config {
+  get: func(key: string) -> option<string>;
+}
+
+interface observe {
+  enum level { trace, debug, info, warn, error }
+  log: func(level: level, message: string);
+  event: func(name: string, attributes: list<tuple<string, string>>);
+}
+
+interface control {
+  cancelled: func() -> bool;
+}
+
+/// A host-owned, explicitly registered integration.  This is deliberately not a
+/// Java interface or bean proxy: a component can only name a service/version
+/// that the deployment host has registered for its policy domain.
+interface bridge {
+  record failure {
+    code: string,
+    message: string,
+  }
+  call: func(service: string, version: string, input: list<u8>) -> result<list<u8>, failure>;
+}
+
+/// Host-owned, request-bound database access. A transaction cannot reveal a connection, DSN,
+/// credential, or cursor. Its resource lifetime is bounded by both guest drop and request end.
+interface db {
+  record failure {
+    code: string,
+    message: string,
+  }
+  resource transaction {
+    query: func(statement: string, parameters: list<u8>) -> result<list<u8>, failure>;
+    commit: func() -> result<_, failure>;
+    rollback: func() -> result<_, failure>;
+  }
+  begin: func(scope: string) -> result<transaction, failure>;
+}
+
+world module {
+  import config;
+  import observe;
+  import control;
+  import bridge;
+  import db;
+  use types.{request, response, module-error};
+  export handle: func(request: request) -> result<response, module-error>;
+}

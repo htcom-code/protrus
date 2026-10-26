@@ -1,0 +1,3056 @@
+//! Host composition boundaries. This crate owns no public HTTP surface and
+//! never recreates OCI runtimes directly; it connects host observation to the
+//! deployment owner's persisted, signed-record reconciliation.
+
+use ed25519_dalek::VerifyingKey;
+use protrus_artifact::{ArtifactDigest, ArtifactRepository, FsArtifactRepository, SignedArtifact};
+use protrus_core::{
+    DependencyRegistry, ModuleId, ModuleRecord, ModuleStore, Revision, RuntimeBackend, RuntimeError,
+};
+pub mod db_scope;
+mod worker_stream;
+use db_scope::{DbScopeCredentialLifecycle, PostgresDbScopeProvisioner};
+
+use protrus_gate::{CapabilityPolicyGate, DeploymentService, GatePipeline, SignatureGate};
+use protrus_observe::TraceStore;
+use protrus_router::RouteRegistry;
+use protrus_runtime_oci::{
+    DockerCliEngine, DockerGateway, OciContainer, OciCrashWatcher, OciEngine, OciHttpWorkerRuntime,
+    OciSecurityProfile, OciWorkerLaunch, StoredReconcileTrigger,
+};
+use protrus_runtime_wasm::component_host::HttpLimits;
+use protrus_runtime_wasm::{
+    async_component_host::{
+        AsyncComponentInvocationRegistry, AsyncDatabaseCapability, AsyncStreamBridgeRegistry,
+    },
+    request_db::{AsyncDbExecutor, DbPolicy},
+};
+use protrus_runtime_worker::{PROTOCOL_VERSION, WorkerExpectation, WorkerHttpProxy};
+use protrus_runtime_worker::{
+    WorkerLaunch, WorkerProcessConfig, WorkerProcessResolver, WorkerProcessRuntimeFactory,
+};
+use protrus_store_fs::FsModuleStore;
+use protrus_store_sqlx::SqliteExecutor;
+use protrus_web::{
+    ApprovalSource, ArtifactSource, ControlPlaneSource, DeploySource, ModuleHistorySource,
+    ModuleListSource, ModuleRouteSource, ModuleStatusSource, RollbackSource, RouteInfo,
+    UninstallSource,
+};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use sqlx::{
+    SqlitePool,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
+use std::str::FromStr;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+/// Private deployment-file shape for the host binary. It creates no public
+/// control-plane field and is intentionally distinct from a module manifest.
+#[derive(Clone, Debug, Deserialize)]
+pub struct HostBootstrapConfig {
+    pub state_root: PathBuf,
+    pub artifact_root: PathBuf,
+    pub control_socket_root: PathBuf,
+    pub control_secret_file: PathBuf,
+    pub worker_image_digest: String,
+    pub gateway_image_digest: String,
+    pub gateway_profile_artifact_digest: String,
+    pub worker_network: String,
+    #[serde(default)]
+    pub worker_command: Vec<String>,
+    #[serde(default)]
+    pub gateway_command: Vec<String>,
+    #[serde(default)]
+    pub allowed_capabilities: BTreeSet<String>,
+    /// Private host policy mirroring Java's false-by-default container restart setting.
+    #[serde(default)]
+    pub container_auto_restart: bool,
+    #[serde(default = "default_pair_watch_interval_ms")]
+    pub pair_watch_interval_ms: u64,
+    pub trusted_signers_hex: BTreeMap<String, String>,
+    #[serde(default)]
+    pub database_provisioning: Option<DatabaseProvisioningBootstrapConfig>,
+    #[serde(default)]
+    pub identity: Option<HostIdentityBootstrapConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct HostIdentityBootstrapConfig {
+    pub principal: String,
+    pub bearer_token_file: PathBuf,
+}
+
+fn validate_identity(identity: Option<&HostIdentityBootstrapConfig>) -> Result<(), String> {
+    if let Some(identity) = identity {
+        if identity.principal.trim().is_empty() || !identity.bearer_token_file.is_absolute() {
+            return Err("host identity requires a principal and absolute bearer token path".into());
+        }
+        let metadata = std::fs::metadata(&identity.bearer_token_file)
+            .map_err(|_| "host bearer token file is missing".to_owned())?;
+        if !metadata.is_file() {
+            return Err("host bearer token path must be a regular file".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o077 != 0 {
+                return Err(
+                    "host bearer token file must not be accessible by group or others".into(),
+                );
+            }
+        }
+        let token = std::fs::read(&identity.bearer_token_file)
+            .map_err(|_| "host bearer token file cannot be read".to_owned())?;
+        if token.iter().all(u8::is_ascii_whitespace) {
+            return Err("host bearer token file is empty".into());
+        }
+    }
+    Ok(())
+}
+
+fn default_pair_watch_interval_ms() -> u64 {
+    1_000
+}
+
+impl HostBootstrapConfig {
+    pub fn from_json_file(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+        let config: Self = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.state_root.is_absolute()
+            || !self.artifact_root.is_absolute()
+            || !self.control_socket_root.is_absolute()
+            || !self.control_secret_file.is_absolute()
+        {
+            return Err("host bootstrap paths must be absolute".into());
+        }
+        if !self.worker_image_digest.starts_with("sha256:")
+            || !self.gateway_image_digest.starts_with("sha256:")
+            || !self.gateway_profile_artifact_digest.starts_with("sha256:")
+            || self.worker_network.is_empty()
+        {
+            return Err(
+                "host bootstrap requires pinned images, profile digest, and worker network".into(),
+            );
+        }
+        if let Some(database) = &self.database_provisioning {
+            validate_database_provisioning(database)?;
+        }
+        validate_identity(self.identity.as_ref())?;
+        self.trusted_signers().map(|_| ()).and_then(|_| {
+            if self.pair_watch_interval_ms == 0 {
+                Err("pair watch interval must be non-zero".into())
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    pub fn trusted_signers(&self) -> Result<BTreeMap<String, VerifyingKey>, String> {
+        self.trusted_signers_hex
+            .iter()
+            .map(|(id, encoded)| {
+                let bytes = hex_decode(encoded)?;
+                let bytes: [u8; 32] = bytes
+                    .try_into()
+                    .map_err(|_| format!("trusted signer {id} must be a 32-byte hex key"))?;
+                VerifyingKey::from_bytes(&bytes)
+                    .map(|key| (id.clone(), key))
+                    .map_err(|error| error.to_string())
+            })
+            .collect()
+    }
+}
+
+/// Private configuration for the explicitly selected async Wasm production topology. Database
+/// URLs and scope grants are host-owned; neither is read from signed module artifacts.
+#[derive(Clone, Debug, Deserialize)]
+pub struct AsyncWasmBootstrapConfig {
+    pub state_root: PathBuf,
+    pub artifact_root: PathBuf,
+    pub trusted_signers_hex: BTreeMap<String, String>,
+    #[serde(default)]
+    pub allowed_capabilities: BTreeSet<String>,
+    /// Scope name to host-owned SQLite connection URL, for example `sqlite:///srv/db/a.sqlite`.
+    #[serde(default)]
+    pub sqlite_scopes: BTreeMap<String, String>,
+    /// Exact module ID to scopes granted to that module's revisions.
+    #[serde(default)]
+    pub module_db_scopes: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    pub identity: Option<HostIdentityBootstrapConfig>,
+}
+
+impl AsyncWasmBootstrapConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.state_root.is_absolute() || !self.artifact_root.is_absolute() {
+            return Err("async Wasm bootstrap paths must be absolute".into());
+        }
+        validate_identity(self.identity.as_ref())?;
+        for (scope, url) in &self.sqlite_scopes {
+            if scope.is_empty() {
+                return Err("async Wasm database scope names cannot be empty".into());
+            }
+            let options = SqliteConnectOptions::from_str(url)
+                .map_err(|error| format!("invalid SQLite pool URL for scope {scope}: {error}"))?;
+            if !options.get_filename().is_absolute() {
+                return Err(format!(
+                    "SQLite database path for scope {scope} must be absolute"
+                ));
+            }
+        }
+        for (module, scopes) in &self.module_db_scopes {
+            ModuleId::parse(module).map_err(|error| error.to_string())?;
+            if scopes.is_empty()
+                || scopes
+                    .iter()
+                    .any(|scope| !self.sqlite_scopes.contains_key(scope))
+            {
+                return Err(format!(
+                    "module {module} references an unknown or empty database scope grant"
+                ));
+            }
+        }
+        self.trusted_signers().map(|_| ())
+    }
+
+    pub fn trusted_signers(&self) -> Result<BTreeMap<String, VerifyingKey>, String> {
+        self.trusted_signers_hex
+            .iter()
+            .map(|(id, encoded)| {
+                let bytes = hex_decode(encoded)?;
+                let bytes: [u8; 32] = bytes
+                    .try_into()
+                    .map_err(|_| format!("trusted signer {id} must be a 32-byte hex key"))?;
+                VerifyingKey::from_bytes(&bytes)
+                    .map(|key| (id.clone(), key))
+                    .map_err(|error| error.to_string())
+            })
+            .collect()
+    }
+}
+
+struct AsyncWasmActivation {
+    invocations: Arc<AsyncComponentInvocationRegistry>,
+    traces: Arc<TraceStore>,
+    limits: HttpLimits,
+    module_scopes: BTreeMap<String, BTreeSet<String>>,
+    executor: Option<Arc<dyn AsyncDbExecutor>>,
+    stream_bridges: AsyncStreamBridgeRegistry,
+}
+
+impl protrus_gate::DataPlaneActivation for AsyncWasmActivation {
+    fn activate(&self, record: &ModuleRecord, artifact: &SignedArtifact) -> Result<(), String> {
+        let component = artifact
+            .bundle
+            .files
+            .get("component.wasm")
+            .ok_or_else(|| "signed artifact is missing component.wasm".to_owned())?;
+        match artifact.bundle.manifest.component_abi_version {
+            1 => protrus_runtime_wasm::async_component_host::preflight_async_component(component)?,
+            2 => protrus_runtime_wasm::async_component_host::preflight_http_stream_component(
+                component,
+            )?,
+            version => return Err(format!("unsupported component ABI version {version}")),
+        }
+        let requests_database = artifact
+            .bundle
+            .manifest
+            .capabilities
+            .iter()
+            .any(|capability| capability == "db");
+        let database = if requests_database {
+            let executor = self.executor.as_ref().ok_or_else(|| {
+                "artifact requests database capability but no SQLite scopes are configured"
+                    .to_owned()
+            })?;
+            let scopes = self
+                .module_scopes
+                .get(record.module_id.as_str())
+                .ok_or_else(|| {
+                    "artifact requests database capability but the module has no host scope grant"
+                        .to_owned()
+                })?;
+            Some(AsyncDatabaseCapability::new(
+                executor.clone(),
+                DbPolicy {
+                    allowed_scopes: scopes.clone(),
+                    ..DbPolicy::default()
+                },
+            ))
+        } else {
+            None
+        };
+        self.invocations
+            .install_verified_artifact_with_capabilities(
+                record.clone(),
+                artifact,
+                self.limits,
+                10_000_000,
+                Duration::from_secs(30),
+                self.traces.clone(),
+                database,
+                self.stream_bridges.clone(),
+            )
+            .map(|_| ())
+    }
+
+    fn deactivate(&self, record: &ModuleRecord) {
+        self.invocations.remove(&record.module_id, &record.revision);
+    }
+}
+
+#[derive(Clone)]
+struct AsyncWasmRuntimeBackend;
+
+impl RuntimeBackend for AsyncWasmRuntimeBackend {
+    fn prepare(&self, _record: &ModuleRecord) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+    fn verify(&self, _record: &ModuleRecord) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+    fn activate(&self, _record: &ModuleRecord) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+    fn drain_and_stop(&self, _record: &ModuleRecord) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+}
+
+type AsyncWasmService = DeploymentService<FsModuleStore, AsyncWasmRuntimeBackend>;
+
+/// Production composition for the opted-in async Wasm topology. It shares the canonical
+/// deployment service, signed artifact repository, route registry, and async invocation registry.
+pub struct AsyncWasmDeployment {
+    service: Arc<AsyncWasmService>,
+    pub invocations: Arc<AsyncComponentInvocationRegistry>,
+    pub stream_bridges: AsyncStreamBridgeRegistry,
+}
+
+impl AsyncWasmDeployment {
+    pub fn from_config(config: AsyncWasmBootstrapConfig) -> Result<Self, String> {
+        config.validate()?;
+        let trusted_signers = config.trusted_signers()?;
+        let pools = config
+            .sqlite_scopes
+            .iter()
+            .map(|(scope, url)| {
+                SqlitePoolOptions::new()
+                    .connect_lazy(url)
+                    .map(|pool| (scope.clone(), pool))
+                    .map_err(|error| format!("invalid SQLite pool URL for scope {scope}: {error}"))
+            })
+            .collect::<Result<BTreeMap<String, SqlitePool>, String>>()?;
+        let executor: Option<Arc<dyn AsyncDbExecutor>> = if pools.is_empty() {
+            None
+        } else {
+            Some(Arc::new(SqliteExecutor::new(pools)))
+        };
+        let invocations = Arc::new(AsyncComponentInvocationRegistry::default());
+        let stream_bridges = AsyncStreamBridgeRegistry::default();
+        let traces = Arc::new(TraceStore::new(10_000));
+        let activation = Arc::new(AsyncWasmActivation {
+            invocations: invocations.clone(),
+            traces,
+            limits: HttpLimits::default(),
+            module_scopes: config.module_db_scopes,
+            executor,
+            stream_bridges: stream_bridges.clone(),
+        });
+        let routes = Arc::new(RouteRegistry::default());
+        let gates = GatePipeline::new(vec![
+            Arc::new(SignatureGate::new(trusted_signers)),
+            Arc::new(CapabilityPolicyGate::new(config.allowed_capabilities)),
+        ]);
+        let service = Arc::new(
+            DeploymentService::new_with_dependencies_and_artifacts(
+                FsModuleStore::new(config.state_root),
+                AsyncWasmRuntimeBackend,
+                routes,
+                gates,
+                Arc::new(DependencyRegistry::default()),
+                Arc::new(FsArtifactRepository::new(config.artifact_root)),
+            )
+            .with_data_plane_activation(activation),
+        );
+        let outcomes = service
+            .reconcile_stored()
+            .map_err(|error| format!("async Wasm startup reconcile failed: {error}"))?;
+        if let Some(error) = outcomes.into_iter().find_map(Result::err) {
+            return Err(format!("async Wasm startup activation failed: {error}"));
+        }
+        Ok(Self {
+            service,
+            invocations,
+            stream_bridges,
+        })
+    }
+
+    pub fn router(&self) -> axum::Router {
+        let source: Arc<dyn ControlPlaneSource> = self.service.clone();
+        protrus_web::router(source).merge(protrus_web::component_dispatch_router_with_async(
+            self.service.router().clone(),
+            Arc::new(protrus_runtime_wasm::component_host::ComponentInvocationRegistry::default()),
+            self.invocations.clone(),
+        ))
+    }
+
+    pub fn router_with_authorizer(
+        &self,
+        mcp_enabled: bool,
+        authorizer: Arc<dyn protrus_web::ControlAuthorizer>,
+    ) -> axum::Router {
+        let source: Arc<dyn ControlPlaneSource> = self.service.clone();
+        protrus_web::router_with_mcp_and_authorizer(source, mcp_enabled, authorizer).merge(
+            protrus_web::component_dispatch_router_with_async(
+                self.service.router().clone(),
+                Arc::new(
+                    protrus_runtime_wasm::component_host::ComponentInvocationRegistry::default(),
+                ),
+                self.invocations.clone(),
+            ),
+        )
+    }
+
+    /// Submits a deployment through the same signed gate and lifecycle service used by `/platform`.
+    pub fn deploy(
+        &self,
+        request: protrus_gate::DeployRequest,
+    ) -> Result<protrus_gate::DeploymentOutcome, protrus_gate::DeploymentError> {
+        self.service.deploy(request)
+    }
+}
+
+fn hex_decode(value: &str) -> Result<Vec<u8>, String> {
+    if !value.len().is_multiple_of(2) {
+        return Err("hex value has odd length".into());
+    }
+    (0..value.len())
+        .step_by(2)
+        .map(|index| {
+            u8::from_str_radix(&value[index..index + 2], 16).map_err(|error| error.to_string())
+        })
+        .collect()
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Adapts the deployment owner to the OCI crash-watcher callback. A host
+/// launcher shares this value with every pair watcher; the deployment service
+/// reloads signed artifacts and applies its revision fence before activation.
+pub struct DeploymentReconcileTrigger<S: ModuleStore, B: RuntimeBackend> {
+    service: Arc<DeploymentService<S, B>>,
+}
+
+/// Resolves only host-owned launch inputs for a persisted deployment record.
+/// The record remains the lifecycle authority; this resolver must not read
+/// image, command, network, or secret values from an artifact manifest.
+pub trait OciLaunchResolver: Send + Sync {
+    fn resolve(&self, record: &ModuleRecord) -> Result<ResolvedOciLaunch, String>;
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedOciLaunch {
+    pub launch: OciWorkerLaunch,
+    pub control_secret: Vec<u8>,
+}
+
+/// Reads the host-owned control secret after its file/OS handle policy has
+/// been applied. The secret bytes never enter artifact metadata or Docker
+/// command/environment configuration.
+pub trait ControlSecretSource: Send + Sync {
+    fn read_secret(&self) -> Result<Vec<u8>, String>;
+}
+
+/// Makes a verified artifact bundle available to the worker filesystem. This
+/// happens only after its signature has been checked by the launch policy.
+pub trait ArtifactMaterializer: Send + Sync {
+    fn materialize(
+        &self,
+        digest: &ArtifactDigest,
+        artifact: &SignedArtifact,
+    ) -> Result<PathBuf, String>;
+}
+
+pub struct FsArtifactMaterializer {
+    root: PathBuf,
+}
+
+impl FsArtifactMaterializer {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    fn target(&self, digest: &ArtifactDigest) -> Result<PathBuf, String> {
+        let name = digest
+            .0
+            .strip_prefix("sha256:")
+            .filter(|value| value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or_else(|| "artifact digest must be sha256 hex".to_owned())?;
+        Ok(self.root.join(name))
+    }
+}
+
+impl ArtifactMaterializer for FsArtifactMaterializer {
+    fn materialize(
+        &self,
+        digest: &ArtifactDigest,
+        artifact: &SignedArtifact,
+    ) -> Result<PathBuf, String> {
+        if !self.root.is_absolute() {
+            return Err("artifact materializer root must be absolute".into());
+        }
+        let actual = artifact
+            .bundle
+            .digest()
+            .map_err(|error| error.to_string())?;
+        if &actual != digest {
+            return Err("materialized artifact digest does not match".into());
+        }
+        let target = self.target(digest)?;
+        if target.exists() {
+            return Ok(target);
+        }
+        let temporary = self
+            .root
+            .join(format!(".{}.tmp", digest.0.replace(':', "-")));
+        std::fs::create_dir_all(&temporary).map_err(|error| error.to_string())?;
+        for (relative, bytes) in &artifact.bundle.files {
+            let path = temporary.join(relative);
+            let parent = path
+                .parent()
+                .ok_or_else(|| "artifact path has no parent".to_owned())?;
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
+        }
+        std::fs::create_dir_all(&self.root).map_err(|error| error.to_string())?;
+        match std::fs::rename(&temporary, &target) {
+            Ok(()) => Ok(target),
+            Err(_) if target.exists() => {
+                let _ = std::fs::remove_dir_all(&temporary);
+                Ok(target)
+            }
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&temporary);
+                Err(error.to_string())
+            }
+        }
+    }
+}
+
+impl<F> ControlSecretSource for F
+where
+    F: Fn() -> Result<Vec<u8>, String> + Send + Sync,
+{
+    fn read_secret(&self) -> Result<Vec<u8>, String> {
+        self()
+    }
+}
+
+/// Typed host bootstrap policy for a Docker/OCI worker profile. Artifact
+/// signature and manifest capability checks are deliberately repeated here:
+/// `RuntimeBackend` receives only a persisted record, not a signed artifact.
+pub struct VerifiedOciLaunchPolicy {
+    pub worker_image_digest: String,
+    pub artifact_root: PathBuf,
+    pub materializer: Arc<dyn ArtifactMaterializer>,
+    pub control_socket_root: PathBuf,
+    pub control_secret_file: PathBuf,
+    pub security_profile: OciSecurityProfile,
+    pub required_component_abi_version: u32,
+    pub allowed_capabilities: BTreeSet<String>,
+    pub artifacts: Arc<dyn ArtifactRepository>,
+    pub trusted_signers: BTreeMap<String, VerifyingKey>,
+    pub control_secret: Arc<dyn ControlSecretSource>,
+    pub database_credentials: Option<Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>,
+    pub allowed_database_scopes: BTreeSet<String>,
+    pub container_db_host: String,
+}
+
+impl OciLaunchResolver for VerifiedOciLaunchPolicy {
+    fn resolve(&self, record: &ModuleRecord) -> Result<ResolvedOciLaunch, String> {
+        if !self.artifact_root.is_absolute()
+            || !self.control_socket_root.is_absolute()
+            || !self.control_secret_file.is_absolute()
+        {
+            return Err("OCI host paths must be absolute".into());
+        }
+        let signed = self
+            .artifacts
+            .load(&ArtifactDigest(record.artifact_digest.clone()))
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "persisted OCI artifact is unavailable".to_owned())?;
+        let key = self
+            .trusted_signers
+            .get(&signed.signer_key_id)
+            .ok_or_else(|| format!("untrusted OCI artifact signer {}", signed.signer_key_id))?;
+        signed.verify(key).map_err(|error| error.to_string())?;
+        let digest = signed.bundle.digest().map_err(|error| error.to_string())?;
+        if digest.0 != record.artifact_digest || signed.bundle.manifest.id != record.module_id {
+            return Err("signed OCI artifact does not match deployment record".into());
+        }
+        if signed.bundle.manifest.component_abi_version != 1 {
+            return Err("OCI worker currently supports component ABI version 1 only".into());
+        }
+        let granted_capabilities = signed
+            .bundle
+            .manifest
+            .capabilities
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if granted_capabilities.contains("db")
+            && (record.scope.is_none() || self.database_credentials.is_none())
+        {
+            return Err(
+                "OCI db capability requires a signed scope and database provisioning".into(),
+            );
+        }
+        if signed.bundle.manifest.scope != record.scope {
+            return Err("signed OCI artifact scope does not match deployment record".into());
+        }
+        if let Some(scope) = record.scope.as_deref()
+            && self.database_credentials.is_some()
+            && !self.allowed_database_scopes.contains(scope)
+        {
+            return Err("signed OCI artifact requests an unregistered database scope".into());
+        }
+        if !granted_capabilities.is_subset(&self.allowed_capabilities) {
+            return Err("signed OCI artifact requests a disallowed capability".into());
+        }
+        let component = signed
+            .bundle
+            .files
+            .get("component.wasm")
+            .ok_or_else(|| "signed OCI artifact is missing component.wasm".to_owned())?;
+        let secret = self.control_secret.read_secret()?;
+        if secret.is_empty() {
+            return Err("OCI control secret is empty".into());
+        }
+        let artifact_directory = self.materializer.materialize(&digest, &signed)?;
+        let database_credential_file = match &self.database_credentials {
+            Some(credentials) => Some(
+                credentials
+                    .ensure_container_record_scope_with_host(record, &self.container_db_host)?
+                    .path,
+            ),
+            None => None,
+        };
+        Ok(ResolvedOciLaunch {
+            launch: OciWorkerLaunch {
+                module_id: record.module_id.clone(),
+                revision: record.revision.clone(),
+                image_digest: self.worker_image_digest.clone(),
+                control_socket: self.control_socket_root.join(format!(
+                    "{}-{}.sock",
+                    record.module_id.as_str(),
+                    record.revision.0
+                )),
+                artifact_directory,
+                component_digest: format!("sha256:{}", hex_encode(&Sha256::digest(component))),
+                control_secret_file: Some(self.control_secret_file.clone()),
+                database_scope: record.scope.clone(),
+                database_credential_file,
+                profile: self.security_profile.clone(),
+                worker_expectation: WorkerExpectation {
+                    protocol_version: PROTOCOL_VERSION,
+                    artifact_digest: record.artifact_digest.clone(),
+                    required_component_abi_version: self.required_component_abi_version,
+                    granted_capabilities,
+                    resolved_dependency_generations: record.dependency_generations.clone(),
+                    revision: record.revision.clone(),
+                },
+            },
+            control_secret: secret,
+        })
+    }
+}
+
+/// Host-private attestation for the gateway image. The signature artifact
+/// carries only the image digest; gateway command and worker network remain
+/// host configuration, never artifact-controlled values.
+pub struct GatewayImageProvenance {
+    pub image_digest: String,
+    pub profile_artifact_digest: String,
+    pub artifacts: Arc<dyn ArtifactRepository>,
+    pub trusted_signers: BTreeMap<String, VerifyingKey>,
+}
+
+impl GatewayImageProvenance {
+    pub fn verify(
+        &self,
+        worker_network: String,
+        command: Vec<String>,
+    ) -> Result<DockerGateway, String> {
+        if !self.image_digest.starts_with("sha256:") {
+            return Err("gateway image must be digest-pinned".into());
+        }
+        if worker_network.is_empty() {
+            return Err("gateway worker network is required".into());
+        }
+        let signed = self
+            .artifacts
+            .load(&ArtifactDigest(self.profile_artifact_digest.clone()))
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "gateway profile artifact is unavailable".to_owned())?;
+        let key = self
+            .trusted_signers
+            .get(&signed.signer_key_id)
+            .ok_or_else(|| format!("untrusted gateway profile signer {}", signed.signer_key_id))?;
+        signed.verify(key).map_err(|error| error.to_string())?;
+        let digest = signed.bundle.digest().map_err(|error| error.to_string())?;
+        if digest.0 != self.profile_artifact_digest {
+            return Err("gateway profile artifact digest does not match".into());
+        }
+        if signed.bundle.manifest.kind != "gateway-profile" {
+            return Err("gateway profile artifact has an invalid kind".into());
+        }
+        if signed
+            .bundle
+            .files
+            .get("gateway-image.digest")
+            .map(Vec::as_slice)
+            != Some(self.image_digest.as_bytes())
+        {
+            return Err("gateway profile does not attest the configured image digest".into());
+        }
+        Ok(DockerGateway {
+            image_digest: self.image_digest.clone(),
+            worker_network,
+            command,
+        })
+    }
+}
+
+/// Applies a provenance-verified gateway to a host Docker engine. This is the
+/// supported bootstrap path for the egress-deny profile; callers cannot get a
+/// gateway from this helper without completing signature verification first.
+pub fn docker_engine_with_verified_gateway(
+    mut engine: DockerCliEngine,
+    provenance: &GatewayImageProvenance,
+    worker_network: String,
+    command: Vec<String>,
+) -> Result<DockerCliEngine, String> {
+    engine.gateway = Some(provenance.verify(worker_network, command)?);
+    Ok(engine)
+}
+
+/// Fully host-owned assembly inputs for the OCI deployment backend. A caller
+/// may use its `module_store`, `artifacts`, `engine`, and `resolver` to build
+/// `DeploymentService<OciRuntimeFactory<...>>`; this value intentionally does
+/// not start a public listener.
+pub struct DockerOciBootstrap {
+    pub module_store: FsModuleStore,
+    pub artifacts: Arc<dyn ArtifactRepository>,
+    pub engine: DockerCliEngine,
+    pub resolver: VerifiedOciLaunchPolicy,
+    trusted_signers: BTreeMap<String, VerifyingKey>,
+    allowed_capabilities: BTreeSet<String>,
+}
+
+impl DockerOciBootstrap {
+    pub fn from_config(
+        config: HostBootstrapConfig,
+        control_secret: Arc<dyn ControlSecretSource>,
+        allowed_capabilities: BTreeSet<String>,
+    ) -> Result<Self, String> {
+        config.validate()?;
+        let trusted_signers = config.trusted_signers()?;
+        let database_credentials =
+            build_db_scope_credentials(config.database_provisioning.as_ref())?;
+        let allowed_database_scopes = config
+            .database_provisioning
+            .as_ref()
+            .map_or_else(BTreeSet::new, |database| database.allowed_scopes.clone());
+        let artifacts: Arc<dyn ArtifactRepository> = Arc::new(
+            protrus_artifact::FsArtifactRepository::new(&config.state_root),
+        );
+        let provenance = GatewayImageProvenance {
+            image_digest: config.gateway_image_digest.clone(),
+            profile_artifact_digest: config.gateway_profile_artifact_digest.clone(),
+            artifacts: artifacts.clone(),
+            trusted_signers: trusted_signers.clone(),
+        };
+        let base_engine = DockerCliEngine {
+            command: config.worker_command,
+            ..Default::default()
+        };
+        let engine = docker_engine_with_verified_gateway(
+            base_engine,
+            &provenance,
+            config.worker_network,
+            config.gateway_command,
+        )?;
+        let resolver = VerifiedOciLaunchPolicy {
+            worker_image_digest: config.worker_image_digest,
+            artifact_root: config.artifact_root.clone(),
+            materializer: Arc::new(FsArtifactMaterializer::new(config.artifact_root)),
+            control_socket_root: config.control_socket_root,
+            control_secret_file: config.control_secret_file,
+            security_profile: OciSecurityProfile {
+                run_as_non_root: true,
+                read_only_rootfs: true,
+                drop_all_capabilities: true,
+                writable_tmpfs: vec!["/tmp".into()],
+                private_control_network: true,
+            },
+            required_component_abi_version: 1,
+            allowed_capabilities: allowed_capabilities.clone(),
+            artifacts: artifacts.clone(),
+            trusted_signers: trusted_signers.clone(),
+            control_secret,
+            database_credentials,
+            allowed_database_scopes,
+            container_db_host: config
+                .database_provisioning
+                .as_ref()
+                .map(|database| database.container_db_host.clone())
+                .unwrap_or_else(default_container_db_host),
+        };
+        Ok(Self {
+            module_store: FsModuleStore::new(config.state_root),
+            artifacts,
+            engine,
+            resolver,
+            trusted_signers,
+            allowed_capabilities,
+        })
+    }
+
+    /// Creates the single deployment owner used by a production Docker host.
+    /// The same factory remains available for exact-pair supervision; public
+    /// HTTP transport is deliberately assembled by the web host separately.
+    pub fn into_deployment(self, max_response_body: usize) -> DockerOciDeployment {
+        let router = Arc::new(RouteRegistry::default());
+        let worker_proxy = Arc::new(WorkerHttpProxy::default());
+        let engine = self.engine.clone();
+        let database_credentials = self.resolver.database_credentials.clone();
+        let factory = Arc::new(
+            OciRuntimeFactory::new(self.engine, self.resolver)
+                .with_data_plane(worker_proxy.clone(), max_response_body),
+        );
+        let gates = GatePipeline::new(vec![
+            Arc::new(SignatureGate::new(self.trusted_signers)),
+            Arc::new(CapabilityPolicyGate::new(self.allowed_capabilities)),
+        ]);
+        let service = Arc::new(DeploymentService::new_with_dependencies_and_artifacts(
+            self.module_store,
+            factory.clone(),
+            router.clone(),
+            gates,
+            Arc::new(DependencyRegistry::default()),
+            self.artifacts,
+        ));
+        DockerOciDeployment {
+            service,
+            factory,
+            engine,
+            router,
+            worker_proxy,
+            database_credentials,
+        }
+    }
+}
+
+/// Fully wired private deployment composition. It exposes the exact objects a
+/// web host needs, but does not create a second lifecycle API or HTTP route.
+pub struct DockerOciDeployment {
+    pub service: Arc<
+        DeploymentService<
+            FsModuleStore,
+            Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
+        >,
+    >,
+    pub factory: Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
+    pub engine: DockerCliEngine,
+    pub router: Arc<RouteRegistry>,
+    pub worker_proxy: Arc<WorkerHttpProxy>,
+    pub database_credentials: Option<Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>,
+}
+
+impl DockerOciDeployment {
+    pub fn open_database_scope(&self, scope: &str) -> Result<(), String> {
+        self.database_credentials
+            .as_ref()
+            .ok_or_else(|| "database auto-provision is not configured".to_owned())?
+            .open(scope)
+    }
+
+    /// Takes down every active module bound to the scope before disabling its DB login.
+    pub fn detach_database_scope(&self, scope: &str) -> Result<(), String> {
+        let credentials = self
+            .database_credentials
+            .as_ref()
+            .ok_or_else(|| "database auto-provision is not configured".to_owned())?;
+        uninstall_scope_modules(self.service.as_ref(), scope)?;
+        credentials.detach(scope)
+    }
+
+    /// Detaches first, then irreversibly removes the schema and role. Caller must enforce the
+    /// operator's destroy policy and confirmation contract before invoking this method.
+    pub fn destroy_database_scope(&self, scope: &str) -> Result<(), String> {
+        let credentials = self
+            .database_credentials
+            .as_ref()
+            .ok_or_else(|| "database auto-provision is not configured".to_owned())?;
+        uninstall_scope_modules(self.service.as_ref(), scope)?;
+        credentials.detach(scope)?;
+        credentials.destroy(scope)
+    }
+
+    /// Registers an already-activated pair for crash recovery. Intentional
+    /// drain must call `mark_pair_retiring` before the deployment service
+    /// stops the pair, matching Protean's retiring fence.
+    pub fn register_pair_watch(
+        &self,
+        watches: &OciPairWatchRegistry,
+        record: &ModuleRecord,
+    ) -> Result<(), String> {
+        let container = self.factory.container(record)?;
+        let watcher = watch_oci_factory_pair(
+            self.engine.clone(),
+            container.clone(),
+            record.clone(),
+            self.factory.clone(),
+            self.service.clone(),
+        );
+        watches.register(&container, Arc::new(watcher))
+    }
+
+    pub fn mark_pair_retiring(
+        &self,
+        watches: &OciPairWatchRegistry,
+        record: &ModuleRecord,
+    ) -> Result<(), String> {
+        let container = self.factory.container(record)?;
+        watches.mark_retiring(&container.runtime_id)
+    }
+}
+
+/// Private process-worker bootstrap file. This is host configuration rather than a module
+/// manifest or public `/platform` contract; the worker executable and its arguments are always
+/// selected by the operator.
+#[derive(Clone, Debug, Deserialize)]
+pub struct WorkerProcessBootstrapConfig {
+    pub state_root: PathBuf,
+    pub artifact_root: PathBuf,
+    pub control_socket_root: PathBuf,
+    pub worker_program: PathBuf,
+    #[serde(default)]
+    pub worker_args: Vec<String>,
+    #[serde(default)]
+    pub allowed_capabilities: BTreeSet<String>,
+    pub trusted_signers_hex: BTreeMap<String, String>,
+    #[serde(default)]
+    pub database_provisioning: Option<DatabaseProvisioningBootstrapConfig>,
+    #[serde(default)]
+    pub identity: Option<HostIdentityBootstrapConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct DatabaseProvisioningBootstrapConfig {
+    pub database_url: String,
+    pub admin_user: String,
+    pub admin_password_file: PathBuf,
+    pub secret_directory: PathBuf,
+    #[serde(default)]
+    pub allowed_scopes: BTreeSet<String>,
+    #[serde(default = "default_container_db_host")]
+    pub container_db_host: String,
+}
+
+fn default_container_db_host() -> String {
+    "host.docker.internal".into()
+}
+
+fn validate_database_provisioning(
+    database: &DatabaseProvisioningBootstrapConfig,
+) -> Result<(), String> {
+    if !database.admin_password_file.is_absolute() || !database.secret_directory.is_absolute() {
+        return Err("database provisioning paths must be absolute".into());
+    }
+    if !database.admin_password_file.is_file() {
+        return Err("database admin password file is missing".into());
+    }
+    if database.database_url.is_empty() || database.admin_user.is_empty() {
+        return Err("database provisioning URL and admin user are required".into());
+    }
+    if database.allowed_scopes.is_empty() {
+        return Err("database provisioning requires at least one allowed scope".into());
+    }
+    for scope in &database.allowed_scopes {
+        db_scope::validate_scope(scope)?;
+    }
+    Ok(())
+}
+
+fn build_db_scope_credentials(
+    database: Option<&DatabaseProvisioningBootstrapConfig>,
+) -> Result<Option<Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>, String> {
+    database
+        .map(|database| {
+            validate_database_provisioning(database)?;
+            let password = std::fs::read_to_string(&database.admin_password_file)
+                .map_err(|error| error.to_string())?;
+            let provisioner = Arc::new(PostgresDbScopeProvisioner::new(
+                database.database_url.clone(),
+                database.admin_user.clone(),
+                password.trim_end_matches(['\r', '\n']).to_owned(),
+            )?);
+            DbScopeCredentialLifecycle::new(provisioner, &database.secret_directory).map(Arc::new)
+        })
+        .transpose()
+}
+
+fn uninstall_scope_modules<S, B>(
+    service: &DeploymentService<S, B>,
+    scope: &str,
+) -> Result<(), String>
+where
+    S: protrus_core::ModuleStore,
+    B: RuntimeBackend,
+{
+    for record in service
+        .active_modules()?
+        .into_iter()
+        .filter(|record| record.scope.as_deref() == Some(scope))
+    {
+        service
+            .uninstall(&record.module_id)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+impl WorkerProcessBootstrapConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.state_root.is_absolute()
+            || !self.artifact_root.is_absolute()
+            || !self.control_socket_root.is_absolute()
+            || !self.worker_program.is_absolute()
+        {
+            return Err("worker bootstrap paths must be absolute".into());
+        }
+        if !self.worker_program.is_file() {
+            return Err("worker executable is missing or not a regular file".into());
+        }
+        if let Some(database) = &self.database_provisioning {
+            validate_database_provisioning(database)?;
+        }
+        validate_identity(self.identity.as_ref())?;
+        self.trusted_signers().map(|_| ())
+    }
+
+    pub fn trusted_signers(&self) -> Result<BTreeMap<String, VerifyingKey>, String> {
+        self.trusted_signers_hex
+            .iter()
+            .map(|(id, encoded)| {
+                let bytes: [u8; 32] = hex_decode(encoded)?
+                    .try_into()
+                    .map_err(|_| format!("trusted signer {id} must be a 32-byte hex key"))?;
+                VerifyingKey::from_bytes(&bytes)
+                    .map(|key| (id.clone(), key))
+                    .map_err(|e| e.to_string())
+            })
+            .collect()
+    }
+}
+
+pub struct VerifiedWorkerLaunchPolicy {
+    pub worker_program: PathBuf,
+    pub worker_args: Vec<String>,
+    pub artifact_root: PathBuf,
+    pub materializer: Arc<dyn ArtifactMaterializer>,
+    pub control_socket_root: PathBuf,
+    pub allowed_capabilities: BTreeSet<String>,
+    pub artifacts: Arc<dyn ArtifactRepository>,
+    pub trusted_signers: BTreeMap<String, VerifyingKey>,
+    pub database_credentials: Option<Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>,
+    pub allowed_database_scopes: BTreeSet<String>,
+    pub stream_bridges: AsyncStreamBridgeRegistry,
+}
+
+impl WorkerProcessResolver for VerifiedWorkerLaunchPolicy {
+    fn resolve(&self, record: &ModuleRecord) -> Result<WorkerProcessConfig, String> {
+        if !self.worker_program.is_absolute()
+            || !self.artifact_root.is_absolute()
+            || !self.control_socket_root.is_absolute()
+        {
+            return Err("worker resolver paths must be absolute".into());
+        }
+        let signed = self
+            .artifacts
+            .load(&ArtifactDigest(record.artifact_digest.clone()))
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "persisted worker artifact is unavailable".to_owned())?;
+        let key = self
+            .trusted_signers
+            .get(&signed.signer_key_id)
+            .ok_or_else(|| format!("untrusted worker artifact signer {}", signed.signer_key_id))?;
+        signed.verify(key).map_err(|error| error.to_string())?;
+        let digest = signed.bundle.digest().map_err(|error| error.to_string())?;
+        if digest.0 != record.artifact_digest
+            || signed.bundle.manifest.id != record.module_id
+            || signed.bundle.manifest.scope != record.scope
+        {
+            return Err("signed worker artifact does not match deployment record".into());
+        }
+        if let Some(scope) = record.scope.as_deref()
+            && self.database_credentials.is_some()
+            && !self.allowed_database_scopes.contains(scope)
+        {
+            return Err("signed worker artifact requests an unregistered database scope".into());
+        }
+        let granted_capabilities: BTreeSet<_> = signed
+            .bundle
+            .manifest
+            .capabilities
+            .iter()
+            .cloned()
+            .collect();
+        if granted_capabilities.contains("db")
+            && (record.scope.is_none() || self.database_credentials.is_none())
+        {
+            return Err(
+                "worker db capability requires a signed scope and database provisioning".into(),
+            );
+        }
+        if !granted_capabilities.is_subset(&self.allowed_capabilities) {
+            return Err("signed worker artifact requests a disallowed capability".into());
+        }
+        let component = signed
+            .bundle
+            .files
+            .get("component.wasm")
+            .ok_or_else(|| "signed worker artifact is missing component.wasm".to_owned())?;
+        let component_abi_version = signed.bundle.manifest.component_abi_version;
+        match component_abi_version {
+            1 => protrus_runtime_wasm::async_component_host::preflight_async_component(component)?,
+            2 => {
+                if !granted_capabilities.contains("stream") {
+                    return Err(
+                        "worker component ABI 2 requires the signed stream capability".into(),
+                    );
+                }
+                if granted_capabilities.contains("db") {
+                    return Err(
+                        "worker ABI 2 cannot combine stream and database capabilities yet".into(),
+                    );
+                }
+                protrus_runtime_wasm::async_component_host::preflight_http_stream_component(
+                    component,
+                )?;
+            }
+            version => {
+                return Err(format!(
+                    "unsupported worker component ABI version {version}"
+                ));
+            }
+        }
+        let component_digest = format!("sha256:{}", hex_encode(&Sha256::digest(component)));
+        secure_private_directory(&self.control_socket_root)?;
+        let artifact_directory = self.materializer.materialize(&digest, &signed)?;
+        let control_socket = self
+            .control_socket_root
+            .join(format!("{}-{}.sock", record.module_id, record.revision.0));
+        clear_stale_worker_socket(&control_socket)?;
+        if component_abi_version == 2 {
+            worker_stream::start_worker_stream_server(
+                control_socket.with_extension("streams.sock"),
+                record.clone(),
+                self.stream_bridges.clone(),
+            )?;
+        }
+        let mut entropy = [0_u8; 16];
+        getrandom::fill(&mut entropy).map_err(|error| error.to_string())?;
+        let session_id = format!("worker-{}", hex_encode(&entropy));
+        let launch = WorkerLaunch {
+            module_id: record.module_id.clone(),
+            revision: record.revision.clone(),
+            program: self.worker_program.clone(),
+            args: self.worker_args.clone(),
+            control_socket,
+            artifact_directory,
+            artifact_digest: record.artifact_digest.clone(),
+            component_digest,
+            component_abi_version,
+            granted_capabilities: granted_capabilities.clone(),
+            dependency_generations: record.dependency_generations.clone(),
+            database_scope: record.scope.clone(),
+            database_credential_file: match &self.database_credentials {
+                Some(credentials) => Some(credentials.ensure_record_scope(record)?.path),
+                None if record.scope.is_some() => None,
+                None => None,
+            },
+        };
+        Ok(WorkerProcessConfig {
+            launch,
+            expectation: WorkerExpectation {
+                protocol_version: PROTOCOL_VERSION,
+                artifact_digest: record.artifact_digest.clone(),
+                required_component_abi_version: component_abi_version,
+                granted_capabilities,
+                resolved_dependency_generations: record.dependency_generations.clone(),
+                revision: record.revision.clone(),
+            },
+            session_id,
+            journal_limit: 256,
+            max_response_body: protrus_runtime_worker::MAX_PROXY_BODY_BYTES,
+        })
+    }
+}
+
+type ProcessWorkerFactory = WorkerProcessRuntimeFactory<VerifiedWorkerLaunchPolicy>;
+type ProcessWorkerService = DeploymentService<FsModuleStore, Arc<ProcessWorkerFactory>>;
+
+/// Signed deployment composition for local process workers. Its route registry and proxy are the
+/// same objects used by the `/platform` host router.
+pub struct WorkerProcessDeployment {
+    pub service: Arc<ProcessWorkerService>,
+    pub factory: Arc<ProcessWorkerFactory>,
+    pub router: Arc<RouteRegistry>,
+    pub worker_proxy: Arc<WorkerHttpProxy>,
+    pub database_credentials: Option<Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>,
+    pub stream_bridges: AsyncStreamBridgeRegistry,
+}
+
+impl WorkerProcessDeployment {
+    pub fn from_config(config: WorkerProcessBootstrapConfig) -> Result<Self, String> {
+        config.validate()?;
+        let trusted_signers = config.trusted_signers()?;
+        let artifacts: Arc<dyn ArtifactRepository> =
+            Arc::new(FsArtifactRepository::new(&config.state_root));
+        let database_credentials =
+            build_db_scope_credentials(config.database_provisioning.as_ref())?;
+        let allowed_database_scopes = config
+            .database_provisioning
+            .as_ref()
+            .map_or_else(BTreeSet::new, |database| database.allowed_scopes.clone());
+        let stream_bridges = AsyncStreamBridgeRegistry::default();
+        let resolver = VerifiedWorkerLaunchPolicy {
+            worker_program: config.worker_program,
+            worker_args: config.worker_args,
+            artifact_root: config.artifact_root.clone(),
+            materializer: Arc::new(FsArtifactMaterializer::new(config.artifact_root)),
+            control_socket_root: config.control_socket_root,
+            allowed_capabilities: config.allowed_capabilities.clone(),
+            artifacts: artifacts.clone(),
+            trusted_signers: trusted_signers.clone(),
+            database_credentials: database_credentials.clone(),
+            allowed_database_scopes,
+            stream_bridges: stream_bridges.clone(),
+        };
+        let router = Arc::new(RouteRegistry::default());
+        let worker_proxy = Arc::new(WorkerHttpProxy::default());
+        let factory = Arc::new(WorkerProcessRuntimeFactory::new(
+            resolver,
+            worker_proxy.clone(),
+        ));
+        let gates = GatePipeline::new(vec![
+            Arc::new(SignatureGate::new(trusted_signers)),
+            Arc::new(CapabilityPolicyGate::new(config.allowed_capabilities)),
+        ]);
+        let service = Arc::new(DeploymentService::new_with_dependencies_and_artifacts(
+            FsModuleStore::new(config.state_root),
+            factory.clone(),
+            router.clone(),
+            gates,
+            Arc::new(DependencyRegistry::default()),
+            artifacts,
+        ));
+        Ok(Self {
+            service,
+            factory,
+            router,
+            worker_proxy,
+            database_credentials,
+            stream_bridges,
+        })
+    }
+
+    pub fn reconcile_stored(&self) -> Result<(), String> {
+        let outcomes = self
+            .service
+            .reconcile_stored()
+            .map_err(|error| error.to_string())?;
+        if let Some(error) = outcomes.into_iter().find_map(Result::err) {
+            return Err(error.to_string());
+        }
+        Ok(())
+    }
+
+    pub fn detach_database_scope(&self, scope: &str) -> Result<(), String> {
+        let credentials = self
+            .database_credentials
+            .as_ref()
+            .ok_or_else(|| "database auto-provision is not configured".to_owned())?;
+        uninstall_scope_modules(self.service.as_ref(), scope)?;
+        credentials.detach(scope)
+    }
+
+    pub fn open_database_scope(&self, scope: &str) -> Result<(), String> {
+        self.database_credentials
+            .as_ref()
+            .ok_or_else(|| "database auto-provision is not configured".to_owned())?
+            .open(scope)
+    }
+
+    pub fn destroy_database_scope(&self, scope: &str) -> Result<(), String> {
+        let credentials = self
+            .database_credentials
+            .as_ref()
+            .ok_or_else(|| "database auto-provision is not configured".to_owned())?;
+        uninstall_scope_modules(self.service.as_ref(), scope)?;
+        credentials.detach(scope)?;
+        credentials.destroy(scope)
+    }
+
+    pub fn application(&self) -> axum::Router {
+        let source: Arc<dyn ControlPlaneSource> = self.service.clone();
+        protrus_web::router_with_worker_dispatch(
+            source,
+            self.router.clone(),
+            self.worker_proxy.clone(),
+        )
+    }
+
+    /// Compose the process-worker host with the embedding application's trusted identity resolver.
+    /// The resolver must authenticate its input; this adapter does not trust arbitrary request
+    /// headers or infer a principal from deployment payload fields.
+    pub fn application_with_identity_provider<F>(
+        &self,
+        authorizer: Arc<dyn protrus_web::ControlAuthorizer>,
+        identity_provider: Arc<F>,
+    ) -> axum::Router
+    where
+        F: Fn(&axum::http::request::Parts) -> Option<protrus_web::AuthenticatedPrincipal>
+            + Send
+            + Sync
+            + 'static
+            + ?Sized,
+    {
+        self.application_with_mcp_identity_provider(false, authorizer, identity_provider)
+    }
+
+    pub fn application_with_mcp_identity_provider<F>(
+        &self,
+        mcp_enabled: bool,
+        authorizer: Arc<dyn protrus_web::ControlAuthorizer>,
+        identity_provider: Arc<F>,
+    ) -> axum::Router
+    where
+        F: Fn(&axum::http::request::Parts) -> Option<protrus_web::AuthenticatedPrincipal>
+            + Send
+            + Sync
+            + 'static
+            + ?Sized,
+    {
+        use axum::middleware::{self, Next};
+        use axum::{extract::Request, response::Response};
+
+        let source: Arc<dyn ControlPlaneSource> = self.service.clone();
+        let app = protrus_web::router_with_worker_dispatch_and_mcp(
+            source,
+            self.router.clone(),
+            self.worker_proxy.clone(),
+            mcp_enabled,
+            authorizer,
+        );
+        app.layer(middleware::from_fn(move |request: Request, next: Next| {
+            let identity_provider = identity_provider.clone();
+            async move {
+                let (mut parts, body) = request.into_parts();
+                let principal = identity_provider(&parts);
+                if let Some(principal) = principal {
+                    parts.extensions.insert(principal);
+                }
+                let request = Request::from_parts(parts, body);
+                let response: Response = next.run(request).await;
+                response
+            }
+        }))
+    }
+}
+
+fn secure_private_directory(path: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(path).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn clear_stale_worker_socket(path: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::{fs::FileTypeExt, net::UnixStream};
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    if !metadata.file_type().is_socket() {
+        return Err("worker control socket path exists and is not a socket".into());
+    }
+    match UnixStream::connect(path) {
+        Ok(_) => Err("worker control socket is already active".into()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+            ) =>
+        {
+            std::fs::remove_file(path).map_err(|error| error.to_string())
+        }
+        Err(error) => Err(format!("cannot determine worker socket liveness: {error}")),
+    }
+}
+
+/// Control-plane adapter for the existing `/platform` routes. It does not add
+/// a route or alter any response shape: it only brackets lifecycle operations
+/// with watcher retirement fencing and registration.
+pub struct DockerOciControlPlane {
+    service: Arc<
+        DeploymentService<
+            FsModuleStore,
+            Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
+        >,
+    >,
+    factory: Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
+    engine: DockerCliEngine,
+    watches: Arc<OciPairWatchRegistry>,
+}
+
+#[derive(Clone)]
+struct RetiringPair {
+    runtime_id: String,
+    revision: Revision,
+}
+
+impl DockerOciDeployment {
+    pub fn control_plane(self, watches: Arc<OciPairWatchRegistry>) -> DockerOciControlPlane {
+        DockerOciControlPlane {
+            service: self.service,
+            factory: self.factory,
+            engine: self.engine,
+            watches,
+        }
+    }
+}
+
+impl DockerOciControlPlane {
+    fn fence(&self, module_id: &ModuleId) -> Result<Option<RetiringPair>, String> {
+        let Some(record) = self
+            .service
+            .module_record(module_id)
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+        if record.observed_state != protrus_core::ObservedState::Active {
+            return Ok(None);
+        }
+        let container = self.factory.container(&record)?;
+        self.watches.mark_retiring(&container.runtime_id)?;
+        Ok(Some(RetiringPair {
+            runtime_id: container.runtime_id,
+            revision: record.revision,
+        }))
+    }
+
+    fn restore(&self, retiring: Option<&RetiringPair>) {
+        if let Some(retiring) = retiring {
+            let _ = self.watches.resume(&retiring.runtime_id);
+        }
+    }
+
+    fn finish(&self, retiring: Option<RetiringPair>, record: &ModuleRecord) -> Result<(), String> {
+        if let Some(retiring) = retiring {
+            if retiring.revision == record.revision {
+                self.watches.resume(&retiring.runtime_id)?;
+                return Ok(());
+            }
+            self.watches.remove(&retiring.runtime_id)?;
+        }
+        if record.observed_state == protrus_core::ObservedState::Active {
+            let container = self.factory.container(record)?;
+            let watcher = RegisteredOciFactoryWatch::new(
+                container.clone(),
+                record.clone(),
+                self.factory.clone(),
+                self.service.clone(),
+                self.engine.clone(),
+                self.watches.clone(),
+            );
+            self.watches.register(&container, Arc::new(watcher))?;
+        }
+        Ok(())
+    }
+
+    pub fn service(
+        &self,
+    ) -> &Arc<
+        DeploymentService<
+            FsModuleStore,
+            Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
+        >,
+    > {
+        &self.service
+    }
+}
+
+macro_rules! delegate_control_read {
+    ($trait_name:ident, $method:ident, ($($arg:ident : $type:ty),*) -> $result:ty) => {
+        impl $trait_name for DockerOciControlPlane {
+            fn $method(&self, $($arg: $type),*) -> $result { self.service.$method($($arg),*) }
+        }
+    };
+}
+delegate_control_read!(ModuleStatusSource, module, (id: &ModuleId) -> Result<Option<ModuleRecord>, String>);
+delegate_control_read!(ModuleListSource, active_modules, () -> Result<Vec<ModuleRecord>, String>);
+delegate_control_read!(ModuleRouteSource, routes, (id: &ModuleId) -> Result<Vec<RouteInfo>, String>);
+delegate_control_read!(ModuleHistorySource, history, (id: &ModuleId) -> Result<Vec<ModuleRecord>, String>);
+delegate_control_read!(ArtifactSource, artifact, (digest: &ArtifactDigest) -> Result<Option<SignedArtifact>, String>);
+
+impl DeploySource for DockerOciControlPlane {
+    fn deploy(&self, request: protrus_gate::DeployRequest) -> Result<ModuleRecord, String> {
+        let retiring = self.fence(&request.record.module_id)?;
+        match self.service.deploy(request) {
+            Ok(outcome) => self
+                .finish(retiring, &outcome.record)
+                .map(|_| outcome.record),
+            Err(error) => {
+                self.restore(retiring.as_ref());
+                Err(error.to_string())
+            }
+        }
+    }
+}
+impl ApprovalSource for DockerOciControlPlane {
+    fn approve_pending(&self, id: &ModuleId, approver: &str) -> Result<ModuleRecord, String> {
+        let outcome = self
+            .service
+            .approve_pending(id, approver)
+            .map_err(|error| error.to_string())?;
+        self.finish(None, &outcome.record)?;
+        Ok(outcome.record)
+    }
+    fn reject_pending(&self, id: &ModuleId, approver: &str) -> Result<(), String> {
+        self.service
+            .reject_pending(id, approver)
+            .map_err(|error| error.to_string())
+    }
+}
+impl RollbackSource for DockerOciControlPlane {
+    fn rollback_stored(&self, id: &ModuleId, revision: Revision) -> Result<ModuleRecord, String> {
+        let retiring = self.fence(id)?;
+        match self.service.rollback_stored(id, revision) {
+            Ok(outcome) => self
+                .finish(retiring, &outcome.record)
+                .map(|_| outcome.record),
+            Err(error) => {
+                self.restore(retiring.as_ref());
+                Err(error.to_string())
+            }
+        }
+    }
+}
+impl UninstallSource for DockerOciControlPlane {
+    fn uninstall(&self, id: &ModuleId) -> Result<(), String> {
+        let retiring = self.fence(id)?;
+        match self.service.uninstall(id) {
+            Ok(()) => {
+                if let Some(retiring) = retiring {
+                    self.watches.remove(&retiring.runtime_id)?;
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.restore(retiring.as_ref());
+                Err(error.to_string())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RuntimeKey {
+    module_id: String,
+    revision: u64,
+}
+
+impl RuntimeKey {
+    fn from_record(record: &ModuleRecord) -> Self {
+        Self {
+            module_id: record.module_id.as_str().into(),
+            revision: record.revision.0,
+        }
+    }
+}
+
+/// `RuntimeBackend` factory for module/revision-specific HTTP OCI runtimes.
+/// It creates a pair during Prepare, retains it through Verify/Activate, and
+/// retires exactly that pair during Drain/Stop. The resolver supplies all
+/// host-owned launch inputs, so a signed module artifact cannot choose an OCI
+/// image, gateway, network, or control secret.
+pub struct OciRuntimeFactory<E: OciEngine + Clone, R: OciLaunchResolver> {
+    engine: E,
+    resolver: R,
+    data_plane: Option<(Arc<WorkerHttpProxy>, usize)>,
+    runtimes: Mutex<BTreeMap<RuntimeKey, OciHttpWorkerRuntime<E>>>,
+}
+
+impl<E: OciEngine + Clone, R: OciLaunchResolver> OciRuntimeFactory<E, R> {
+    pub fn new(engine: E, resolver: R) -> Self {
+        Self {
+            engine,
+            resolver,
+            data_plane: None,
+            runtimes: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn with_data_plane(
+        mut self,
+        proxy: Arc<WorkerHttpProxy>,
+        max_response_body: usize,
+    ) -> Self {
+        self.data_plane = Some((proxy, max_response_body));
+        self
+    }
+
+    /// Returns the immutable worker+gateway identity after Prepare so a host
+    /// can register its crash watcher. It exposes no lifecycle operation.
+    pub fn container(&self, record: &ModuleRecord) -> Result<OciContainer, String> {
+        self.runtimes
+            .lock()
+            .map_err(|_| "runtime factory lock poisoned".to_owned())?
+            .get(&RuntimeKey::from_record(record))
+            .map(|runtime| runtime.container().clone())
+            .ok_or_else(|| "runtime does not exist for module revision".to_owned())
+    }
+
+    /// Releases the host-side entry for a pair that the watcher has already
+    /// established is dead. A best-effort lifecycle stop removes the exact
+    /// proxy target even though its control request is expected to fail after
+    /// a crash. Reconciliation must be allowed to create the persisted
+    /// revision again, so a dead entry is never retained on that failure.
+    pub fn reap_crashed(&self, record: &ModuleRecord) -> Result<(), String> {
+        let runtime = self
+            .runtimes
+            .lock()
+            .map_err(|_| "runtime factory lock poisoned".to_owned())?
+            .remove(&RuntimeKey::from_record(record));
+        if let Some(runtime) = runtime {
+            let _ = runtime.drain_and_stop(record);
+        }
+        Ok(())
+    }
+
+    fn runtime_error(phase: &'static str, error: impl ToString) -> RuntimeError {
+        RuntimeError {
+            phase,
+            message: error.to_string(),
+        }
+    }
+}
+
+impl<E: OciEngine + Clone, R: OciLaunchResolver> RuntimeBackend for OciRuntimeFactory<E, R> {
+    fn prepare(&self, record: &ModuleRecord) -> Result<(), RuntimeError> {
+        let key = RuntimeKey::from_record(record);
+        let mut runtimes = self
+            .runtimes
+            .lock()
+            .map_err(|_| Self::runtime_error("oci_runtime", "runtime factory lock poisoned"))?;
+        if runtimes.contains_key(&key) {
+            return Err(Self::runtime_error(
+                "oci_prepare",
+                "runtime already exists for module revision",
+            ));
+        }
+        let resolved = self
+            .resolver
+            .resolve(record)
+            .map_err(|error| Self::runtime_error("oci_resolve", error))?;
+        if resolved.launch.module_id != record.module_id
+            || resolved.launch.revision != record.revision
+        {
+            return Err(Self::runtime_error(
+                "oci_resolve",
+                "resolved OCI launch does not match deployment record",
+            ));
+        }
+        let runtime = OciHttpWorkerRuntime::launch(
+            self.engine.clone(),
+            resolved.launch,
+            resolved.control_secret,
+        )
+        .map_err(|error| Self::runtime_error("oci_launch", error))?;
+        let runtime = match &self.data_plane {
+            Some((proxy, max_response_body)) => runtime
+                .with_data_plane(proxy.clone(), *max_response_body)
+                .map_err(|error| Self::runtime_error("oci_data_plane", error))?,
+            None => runtime,
+        };
+        runtime.prepare(record)?;
+        runtimes.insert(key, runtime);
+        Ok(())
+    }
+
+    fn verify(&self, record: &ModuleRecord) -> Result<(), RuntimeError> {
+        self.runtimes
+            .lock()
+            .map_err(|_| Self::runtime_error("oci_runtime", "runtime factory lock poisoned"))?
+            .get(&RuntimeKey::from_record(record))
+            .ok_or_else(|| {
+                Self::runtime_error("oci_verify", "runtime does not exist for module revision")
+            })?
+            .verify(record)
+    }
+
+    fn activate(&self, record: &ModuleRecord) -> Result<(), RuntimeError> {
+        self.runtimes
+            .lock()
+            .map_err(|_| Self::runtime_error("oci_runtime", "runtime factory lock poisoned"))?
+            .get(&RuntimeKey::from_record(record))
+            .ok_or_else(|| {
+                Self::runtime_error("oci_activate", "runtime does not exist for module revision")
+            })?
+            .activate(record)
+    }
+
+    fn drain_and_stop(&self, record: &ModuleRecord) -> Result<(), RuntimeError> {
+        let runtime = self
+            .runtimes
+            .lock()
+            .map_err(|_| Self::runtime_error("oci_runtime", "runtime factory lock poisoned"))?
+            .remove(&RuntimeKey::from_record(record))
+            .ok_or_else(|| {
+                Self::runtime_error("oci_stop", "runtime does not exist for module revision")
+            })?;
+        runtime.drain_and_stop(record)
+    }
+
+    fn runtime_id(&self, record: &ModuleRecord) -> Option<String> {
+        self.runtimes
+            .lock()
+            .ok()?
+            .get(&RuntimeKey::from_record(record))
+            .and_then(|runtime| runtime.runtime_id(record))
+    }
+}
+
+impl<S: ModuleStore, B: RuntimeBackend> DeploymentReconcileTrigger<S, B> {
+    pub fn new(service: Arc<DeploymentService<S, B>>) -> Self {
+        Self { service }
+    }
+}
+
+impl<S: ModuleStore, B: RuntimeBackend> StoredReconcileTrigger
+    for DeploymentReconcileTrigger<S, B>
+{
+    fn reconcile_stored(&self) -> Result<(), String> {
+        let outcomes = self
+            .service
+            .reconcile_stored()
+            .map_err(|error| error.to_string())?;
+        if let Some(error) = outcomes.into_iter().find_map(Result::err) {
+            return Err(error.to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Constructs the only supported OCI crash-recovery connection: pair liveness
+/// may request persisted reconciliation, but cannot launch a replacement on
+/// its own. The caller drives `poll_once` from its host event loop.
+pub fn watch_oci_pair<S, B, E>(
+    engine: E,
+    container: OciContainer,
+    service: Arc<DeploymentService<S, B>>,
+) -> OciCrashWatcher<E, DeploymentReconcileTrigger<S, B>>
+where
+    S: ModuleStore,
+    B: RuntimeBackend,
+    E: OciEngine,
+{
+    OciCrashWatcher::new(engine, container, DeploymentReconcileTrigger::new(service))
+}
+
+/// Crash callback for the production OCI runtime factory. It first drops the
+/// dead pair's local lifecycle and proxy state, then asks the deployment owner
+/// to reconcile only persisted signed records. The watcher never launches a
+/// replacement directly.
+pub struct ReapingDeploymentReconcileTrigger<S, E, R>
+where
+    S: ModuleStore,
+    E: OciEngine + Clone,
+    R: OciLaunchResolver,
+{
+    record: ModuleRecord,
+    factory: Arc<OciRuntimeFactory<E, R>>,
+    service: Arc<DeploymentService<S, Arc<OciRuntimeFactory<E, R>>>>,
+}
+
+impl<S, E, R> ReapingDeploymentReconcileTrigger<S, E, R>
+where
+    S: ModuleStore,
+    E: OciEngine + Clone,
+    R: OciLaunchResolver,
+{
+    pub fn new(
+        record: ModuleRecord,
+        factory: Arc<OciRuntimeFactory<E, R>>,
+        service: Arc<DeploymentService<S, Arc<OciRuntimeFactory<E, R>>>>,
+    ) -> Self {
+        Self {
+            record,
+            factory,
+            service,
+        }
+    }
+}
+
+impl<S, E, R> StoredReconcileTrigger for ReapingDeploymentReconcileTrigger<S, E, R>
+where
+    S: ModuleStore,
+    E: OciEngine + Clone,
+    R: OciLaunchResolver,
+{
+    fn reconcile_stored(&self) -> Result<(), String> {
+        self.factory.reap_crashed(&self.record)?;
+        let outcomes = self
+            .service
+            .reconcile_stored()
+            .map_err(|error| error.to_string())?;
+        if let Some(error) = outcomes.into_iter().find_map(Result::err) {
+            return Err(error.to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Constructs a crash watcher with factory reaping. Keep the returned watcher
+/// in `OciPairWatchRegistry` immediately after successful activation.
+pub fn watch_oci_factory_pair<S, E, R>(
+    engine: E,
+    container: OciContainer,
+    record: ModuleRecord,
+    factory: Arc<OciRuntimeFactory<E, R>>,
+    service: Arc<DeploymentService<S, Arc<OciRuntimeFactory<E, R>>>>,
+) -> OciCrashWatcher<E, ReapingDeploymentReconcileTrigger<S, E, R>>
+where
+    S: ModuleStore,
+    E: OciEngine + Clone,
+    R: OciLaunchResolver,
+{
+    OciCrashWatcher::new(
+        engine,
+        container,
+        ReapingDeploymentReconcileTrigger::new(record, factory, service),
+    )
+}
+
+/// Registry-aware production watcher. A successful stored reconciliation has
+/// created a replacement pair through the deployment owner; this wrapper
+/// swaps the consumed one-shot watcher for that replacement identity.
+struct RegisteredOciFactoryWatch {
+    inner: OciCrashWatcher<
+        DockerCliEngine,
+        ReapingDeploymentReconcileTrigger<FsModuleStore, DockerCliEngine, VerifiedOciLaunchPolicy>,
+    >,
+    runtime_id: String,
+    record: ModuleRecord,
+    factory: Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
+    service: Arc<
+        DeploymentService<
+            FsModuleStore,
+            Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
+        >,
+    >,
+    engine: DockerCliEngine,
+    registry: Arc<OciPairWatchRegistry>,
+}
+
+impl RegisteredOciFactoryWatch {
+    fn new(
+        container: OciContainer,
+        record: ModuleRecord,
+        factory: Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
+        service: Arc<
+            DeploymentService<
+                FsModuleStore,
+                Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
+            >,
+        >,
+        engine: DockerCliEngine,
+        registry: Arc<OciPairWatchRegistry>,
+    ) -> Self {
+        Self {
+            inner: watch_oci_factory_pair(
+                engine.clone(),
+                container.clone(),
+                record.clone(),
+                factory.clone(),
+                service.clone(),
+            ),
+            runtime_id: container.runtime_id,
+            record,
+            factory,
+            service,
+            engine,
+            registry,
+        }
+    }
+
+    fn replace_after_reconcile(&self) -> Result<(), String> {
+        let container = self.factory.container(&self.record)?;
+        self.registry.remove(&self.runtime_id)?;
+        let replacement = Self::new(
+            container.clone(),
+            self.record.clone(),
+            self.factory.clone(),
+            self.service.clone(),
+            self.engine.clone(),
+            self.registry.clone(),
+        );
+        self.registry.register(&container, Arc::new(replacement))
+    }
+
+    fn observe(
+        &self,
+        outcome: protrus_runtime_oci::CrashWatchOutcome,
+    ) -> Result<protrus_runtime_oci::CrashWatchOutcome, String> {
+        if outcome == protrus_runtime_oci::CrashWatchOutcome::ReconcileTriggered {
+            self.replace_after_reconcile()?;
+        }
+        Ok(outcome)
+    }
+}
+
+impl HostPairWatch for RegisteredOciFactoryWatch {
+    fn poll_once(&self) -> Result<protrus_runtime_oci::CrashWatchOutcome, String> {
+        self.inner
+            .poll_once()
+            .map_err(|error| error.to_string())
+            .and_then(|outcome| self.observe(outcome))
+    }
+    fn poll_once_with_auto_restart(
+        &self,
+        auto_restart: bool,
+    ) -> Result<protrus_runtime_oci::CrashWatchOutcome, String> {
+        self.inner
+            .poll_once_with_auto_restart(auto_restart)
+            .map_err(|error| error.to_string())
+            .and_then(|outcome| self.observe(outcome))
+    }
+    fn mark_retiring(&self) {
+        self.inner.mark_retiring();
+    }
+    fn resume(&self) {
+        self.inner.resume();
+    }
+}
+
+/// Object-safe watcher boundary for a host event loop. It deliberately has no
+/// start method: the application owns scheduling and shutdown, while this
+/// registry owns only pair identity and retirement fencing.
+pub trait HostPairWatch: Send + Sync {
+    fn poll_once(&self) -> Result<protrus_runtime_oci::CrashWatchOutcome, String>;
+    fn poll_once_with_auto_restart(
+        &self,
+        auto_restart: bool,
+    ) -> Result<protrus_runtime_oci::CrashWatchOutcome, String>;
+    fn mark_retiring(&self);
+    fn resume(&self);
+}
+
+pub type PairWatchPoll = (
+    String,
+    Result<protrus_runtime_oci::CrashWatchOutcome, String>,
+);
+
+/// Host-owned live policy matching Protean's exit-time auto-restart setting.
+#[derive(Default)]
+pub struct LiveAutoRestart(AtomicBool);
+
+impl LiveAutoRestart {
+    pub fn new(enabled: bool) -> Self {
+        Self(AtomicBool::new(enabled))
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.0.store(enabled, Ordering::Release);
+    }
+}
+
+pub trait AutoRestartPolicy: Send + Sync {
+    fn enabled(&self) -> bool;
+}
+
+impl AutoRestartPolicy for LiveAutoRestart {
+    fn enabled(&self) -> bool {
+        self.enabled()
+    }
+}
+
+impl<F> AutoRestartPolicy for F
+where
+    F: Fn() -> bool + Send + Sync,
+{
+    fn enabled(&self) -> bool {
+        self()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PairWatchEvent {
+    Poll(PairWatchPoll),
+    RegistryError(String),
+}
+
+pub trait PairWatchEventSink: Send + Sync {
+    fn record(&self, event: PairWatchEvent);
+}
+
+impl<F> PairWatchEventSink for F
+where
+    F: Fn(PairWatchEvent) + Send + Sync,
+{
+    fn record(&self, event: PairWatchEvent) {
+        self(event)
+    }
+}
+
+/// Host-private supervision counters. These are intentionally separate from
+/// request tracing and `AuditEvent`: a pair crash has no trustworthy module
+/// id/revision until stored reconciliation has completed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PairWatchMetricsSnapshot {
+    pub polls: u64,
+    pub running: u64,
+    pub retiring: u64,
+    pub restart_suppressed: u64,
+    pub reconcile_triggered: u64,
+    pub already_triggered: u64,
+    pub failures: u64,
+}
+
+#[derive(Default)]
+pub struct PairWatchMetrics {
+    snapshot: Mutex<PairWatchMetricsSnapshot>,
+}
+
+impl PairWatchMetrics {
+    pub fn snapshot(&self) -> PairWatchMetricsSnapshot {
+        self.snapshot
+            .lock()
+            .expect("pair watch metrics lock is not poisoned")
+            .clone()
+    }
+}
+
+impl PairWatchEventSink for PairWatchMetrics {
+    fn record(&self, event: PairWatchEvent) {
+        let mut snapshot = self
+            .snapshot
+            .lock()
+            .expect("pair watch metrics lock is not poisoned");
+        match event {
+            PairWatchEvent::Poll((_, Ok(outcome))) => {
+                snapshot.polls += 1;
+                match outcome {
+                    protrus_runtime_oci::CrashWatchOutcome::Running => snapshot.running += 1,
+                    protrus_runtime_oci::CrashWatchOutcome::Retiring => snapshot.retiring += 1,
+                    protrus_runtime_oci::CrashWatchOutcome::RestartSuppressed => {
+                        snapshot.restart_suppressed += 1
+                    }
+                    protrus_runtime_oci::CrashWatchOutcome::ReconcileTriggered => {
+                        snapshot.reconcile_triggered += 1
+                    }
+                    protrus_runtime_oci::CrashWatchOutcome::AlreadyTriggered => {
+                        snapshot.already_triggered += 1
+                    }
+                }
+            }
+            PairWatchEvent::Poll((_, Err(_))) | PairWatchEvent::RegistryError(_) => {
+                snapshot.failures += 1
+            }
+        }
+    }
+}
+
+/// Default production sink for pair supervision. Counters remain in-process
+/// and every non-steady result is emitted as one structured stderr line so a
+/// host log collector can alert without creating a public control-plane API.
+pub struct PairWatchTelemetry {
+    metrics: Arc<PairWatchMetrics>,
+}
+
+impl PairWatchTelemetry {
+    pub fn new(metrics: Arc<PairWatchMetrics>) -> Self {
+        Self { metrics }
+    }
+
+    pub fn metrics(&self) -> &Arc<PairWatchMetrics> {
+        &self.metrics
+    }
+}
+
+impl PairWatchEventSink for PairWatchTelemetry {
+    fn record(&self, event: PairWatchEvent) {
+        self.metrics.record(event.clone());
+        match event {
+            PairWatchEvent::Poll((
+                runtime_id,
+                Ok(protrus_runtime_oci::CrashWatchOutcome::Running),
+            )) => {
+                let _ = runtime_id;
+            }
+            PairWatchEvent::Poll((runtime_id, outcome)) => {
+                eprintln!(
+                    "{{\"event\":\"protrus_pair_watch\",\"runtime_id\":{},\"outcome\":{}}}",
+                    json_string(&runtime_id),
+                    json_string(&format!("{outcome:?}"))
+                );
+            }
+            PairWatchEvent::RegistryError(error) => {
+                eprintln!(
+                    "{{\"event\":\"protrus_pair_watch_registry_error\",\"error\":{}}}",
+                    json_string(&error)
+                );
+            }
+        }
+    }
+}
+
+fn json_string(value: &str) -> String {
+    serde_json::to_string(value).expect("serializing a string cannot fail")
+}
+
+impl<E, T> HostPairWatch for OciCrashWatcher<E, T>
+where
+    E: OciEngine,
+    T: StoredReconcileTrigger,
+{
+    fn poll_once(&self) -> Result<protrus_runtime_oci::CrashWatchOutcome, String> {
+        OciCrashWatcher::poll_once(self).map_err(|error| error.to_string())
+    }
+
+    fn poll_once_with_auto_restart(
+        &self,
+        auto_restart: bool,
+    ) -> Result<protrus_runtime_oci::CrashWatchOutcome, String> {
+        OciCrashWatcher::poll_once_with_auto_restart(self, auto_restart)
+            .map_err(|error| error.to_string())
+    }
+
+    fn mark_retiring(&self) {
+        OciCrashWatcher::mark_retiring(self);
+    }
+
+    fn resume(&self) {
+        OciCrashWatcher::resume(self);
+    }
+}
+
+/// Host-owned collection of pair watchers. `poll_once` snapshots the
+/// collection before callbacks run, so a reconciliation path may register or
+/// remove a pair without holding the registry lock.
+#[derive(Default)]
+pub struct OciPairWatchRegistry {
+    watches: Mutex<BTreeMap<String, Arc<dyn HostPairWatch>>>,
+}
+
+impl OciPairWatchRegistry {
+    pub fn register(
+        &self,
+        container: &OciContainer,
+        watcher: Arc<dyn HostPairWatch>,
+    ) -> Result<(), String> {
+        let mut watches = self.watches.lock().map_err(|_| "watch registry poisoned")?;
+        if watches.contains_key(&container.runtime_id) {
+            return Err(format!(
+                "pair watcher already exists for {}",
+                container.runtime_id
+            ));
+        }
+        watches.insert(container.runtime_id.clone(), watcher);
+        Ok(())
+    }
+
+    /// Fence an intentional drain/stop before the runtime is retired.
+    pub fn mark_retiring(&self, runtime_id: &str) -> Result<(), String> {
+        let watches = self.watches.lock().map_err(|_| "watch registry poisoned")?;
+        let watcher = watches
+            .get(runtime_id)
+            .ok_or_else(|| format!("pair watcher does not exist for {runtime_id}"))?;
+        watcher.mark_retiring();
+        Ok(())
+    }
+
+    /// Re-enables crash observation when a replacement/stop transaction
+    /// fails before it has actually retired the previous pair.
+    pub fn resume(&self, runtime_id: &str) -> Result<(), String> {
+        let watches = self.watches.lock().map_err(|_| "watch registry poisoned")?;
+        let watcher = watches
+            .get(runtime_id)
+            .ok_or_else(|| format!("pair watcher does not exist for {runtime_id}"))?;
+        watcher.resume();
+        Ok(())
+    }
+
+    /// Removes a watcher after the host has retired a pair or installed its
+    /// replacement. It does not stop containers.
+    pub fn remove(&self, runtime_id: &str) -> Result<(), String> {
+        self.watches
+            .lock()
+            .map_err(|_| "watch registry poisoned")?
+            .remove(runtime_id);
+        Ok(())
+    }
+
+    pub fn poll_once(&self) -> Result<Vec<PairWatchPoll>, String> {
+        self.poll_once_with_auto_restart(true)
+    }
+
+    /// The flag is sampled once per host poll; an exited pair consumes the
+    /// value that was live when its crash was observed.
+    pub fn poll_once_with_auto_restart(
+        &self,
+        auto_restart: bool,
+    ) -> Result<Vec<PairWatchPoll>, String> {
+        let snapshot = self
+            .watches
+            .lock()
+            .map_err(|_| "watch registry poisoned")?
+            .iter()
+            .map(|(runtime_id, watcher)| (runtime_id.clone(), watcher.clone()))
+            .collect::<Vec<_>>();
+        Ok(snapshot
+            .into_iter()
+            .map(|(runtime_id, watcher)| {
+                (
+                    runtime_id,
+                    watcher.poll_once_with_auto_restart(auto_restart),
+                )
+            })
+            .collect())
+    }
+}
+
+/// Background driver for a host-owned registry. It does not own container
+/// lifecycles; every observed result is emitted to the caller-supplied sink so
+/// the host can audit, meter, or alert on recovery decisions.
+pub struct OciPairWatchScheduler {
+    shutdown: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl OciPairWatchScheduler {
+    pub fn start(
+        registry: Arc<OciPairWatchRegistry>,
+        auto_restart: Arc<dyn AutoRestartPolicy>,
+        interval: Duration,
+        sink: Arc<dyn PairWatchEventSink>,
+    ) -> Result<Self, String> {
+        if interval.is_zero() {
+            return Err("pair watch interval must be non-zero".into());
+        }
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let thread_shutdown = shutdown.clone();
+        let thread = thread::Builder::new()
+            .name("protrus-oci-pair-watch".into())
+            .spawn(move || {
+                while !thread_shutdown.load(Ordering::Acquire) {
+                    let enabled = auto_restart.enabled();
+                    match registry.poll_once_with_auto_restart(enabled) {
+                        Ok(results) => {
+                            for result in results {
+                                sink.record(PairWatchEvent::Poll(result));
+                            }
+                        }
+                        Err(error) => sink.record(PairWatchEvent::RegistryError(error)),
+                    }
+                    thread::park_timeout(interval);
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            shutdown,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for OciPairWatchScheduler {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+    use protrus_artifact::{
+        ArtifactBundle, FsArtifactRepository, ManifestV1, MemoryArtifactRepository, SignedArtifact,
+    };
+    use protrus_core::{
+        DesiredState, ModuleId, ModuleRecord, ObservedState, Revision, RuntimeError,
+    };
+    use protrus_gate::{GatePipeline, SignatureGate};
+    use protrus_router::RouteRegistry;
+    use protrus_runtime_oci::{CrashWatchOutcome, OciEngineError};
+    use std::{collections::BTreeMap, sync::Mutex};
+
+    fn temporary_directory(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "protrus-host-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock is after epoch")
+                .as_nanos()
+        ))
+    }
+
+    #[derive(Default)]
+    struct Store(Mutex<BTreeMap<ModuleId, ModuleRecord>>);
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("store failure")]
+    struct StoreError;
+
+    impl ModuleStore for Store {
+        type Error = StoreError;
+
+        fn save(&self, record: &ModuleRecord) -> Result<(), Self::Error> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(record.module_id.clone(), record.clone());
+            Ok(())
+        }
+
+        fn load(&self, id: &ModuleId) -> Result<Option<ModuleRecord>, Self::Error> {
+            Ok(self.0.lock().unwrap().get(id).cloned())
+        }
+
+        fn list_active(&self) -> Result<Vec<ModuleRecord>, Self::Error> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|record| record.desired_state == DesiredState::Active)
+                .cloned()
+                .collect())
+        }
+
+        fn history(&self, id: &ModuleId) -> Result<Vec<ModuleRecord>, Self::Error> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .into_iter()
+                .collect())
+        }
+    }
+
+    struct Backend;
+
+    impl RuntimeBackend for Backend {
+        fn prepare(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn verify(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn activate(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn drain_and_stop(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone)]
+    struct ExitedEngine;
+
+    impl OciEngine for ExitedEngine {
+        fn start(
+            &self,
+            _: &protrus_runtime_oci::OciWorkerLaunch,
+        ) -> Result<OciContainer, OciEngineError> {
+            unreachable!("host test observes an existing pair")
+        }
+        fn stop(&self, _: &OciContainer) -> Result<(), OciEngineError> {
+            Ok(())
+        }
+        fn is_running(&self, _: &OciContainer) -> Result<bool, OciEngineError> {
+            Ok(false)
+        }
+    }
+
+    struct RejectingResolver;
+
+    impl OciLaunchResolver for RejectingResolver {
+        fn resolve(&self, _: &ModuleRecord) -> Result<ResolvedOciLaunch, String> {
+            Err("host launch policy rejected record".into())
+        }
+    }
+
+    struct FixtureMaterializer;
+
+    impl ArtifactMaterializer for FixtureMaterializer {
+        fn materialize(&self, _: &ArtifactDigest, _: &SignedArtifact) -> Result<PathBuf, String> {
+            Ok("/private/artifacts/fixture".into())
+        }
+    }
+
+    struct TestWatch {
+        outcome: CrashWatchOutcome,
+        retiring: std::sync::atomic::AtomicBool,
+    }
+
+    impl HostPairWatch for TestWatch {
+        fn poll_once(&self) -> Result<CrashWatchOutcome, String> {
+            Ok(
+                if self.retiring.load(std::sync::atomic::Ordering::Relaxed) {
+                    CrashWatchOutcome::Retiring
+                } else {
+                    self.outcome
+                },
+            )
+        }
+
+        fn poll_once_with_auto_restart(&self, _: bool) -> Result<CrashWatchOutcome, String> {
+            self.poll_once()
+        }
+
+        fn mark_retiring(&self) {
+            self.retiring
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn resume(&self) {
+            self.retiring
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn trigger_delegates_to_persisted_reconciliation() {
+        let service = Arc::new(DeploymentService::new(
+            Store::default(),
+            Backend,
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        ));
+        DeploymentReconcileTrigger::new(service)
+            .reconcile_stored()
+            .unwrap();
+    }
+
+    #[test]
+    fn pair_watch_builder_only_requests_stored_reconciliation() {
+        let service = Arc::new(DeploymentService::new(
+            Store::default(),
+            Backend,
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        ));
+        let watcher = watch_oci_pair(
+            ExitedEngine,
+            OciContainer {
+                runtime_id: "worker".into(),
+                associated_runtime_ids: vec!["gateway".into()],
+                control_socket: "/private/control.sock".into(),
+                data_plane_address: "127.0.0.1:18080".parse().unwrap(),
+            },
+            service,
+        );
+        assert_eq!(
+            watcher.poll_once().unwrap(),
+            CrashWatchOutcome::ReconcileTriggered
+        );
+    }
+
+    #[test]
+    fn factory_pair_watcher_reaps_local_state_before_persisted_reconciliation() {
+        let factory = Arc::new(OciRuntimeFactory::new(ExitedEngine, RejectingResolver));
+        let service = Arc::new(DeploymentService::new(
+            Store::default(),
+            factory.clone(),
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        ));
+        let record = ModuleRecord {
+            module_id: ModuleId::parse("factory-watch").unwrap(),
+            revision: Revision(2),
+            scope: None,
+            artifact_digest: "sha256:fixture".into(),
+            dependency_generations: vec![],
+            provided_generation: None,
+            observed_binding: None,
+            sticky_reason: None,
+            routes: vec![],
+            pending_cleanup: vec![],
+            desired_state: DesiredState::Active,
+            observed_state: ObservedState::Active,
+        };
+        let watcher = watch_oci_factory_pair(
+            ExitedEngine,
+            OciContainer {
+                runtime_id: "worker".into(),
+                associated_runtime_ids: vec!["gateway".into()],
+                control_socket: "/private/control.sock".into(),
+                data_plane_address: "127.0.0.1:18080".parse().unwrap(),
+            },
+            record.clone(),
+            factory.clone(),
+            service,
+        );
+        assert_eq!(
+            watcher.poll_once().unwrap(),
+            CrashWatchOutcome::ReconcileTriggered
+        );
+        assert!(factory.container(&record).is_err());
+    }
+
+    #[test]
+    fn runtime_factory_rejects_before_an_oci_engine_can_start() {
+        let factory = OciRuntimeFactory::new(ExitedEngine, RejectingResolver);
+        let error = factory
+            .prepare(&ModuleRecord {
+                module_id: ModuleId::parse("factory-fixture").unwrap(),
+                revision: Revision(1),
+                scope: None,
+                artifact_digest: "sha256:fixture".into(),
+                dependency_generations: vec![],
+                provided_generation: None,
+                observed_binding: None,
+                sticky_reason: None,
+                routes: vec![],
+                pending_cleanup: vec![],
+                desired_state: DesiredState::Active,
+                observed_state: ObservedState::Preparing,
+            })
+            .unwrap_err();
+        assert_eq!(error.phase, "oci_resolve");
+        assert!(error.message.contains("host launch policy"));
+    }
+
+    #[test]
+    fn bootstrap_config_rejects_relative_paths_and_invalid_signers() {
+        let config = HostBootstrapConfig {
+            state_root: "relative".into(),
+            artifact_root: "/private/artifacts".into(),
+            control_socket_root: "/private/control".into(),
+            control_secret_file: "/private/control/secret".into(),
+            worker_image_digest: "sha256:worker".into(),
+            gateway_image_digest: "sha256:gateway".into(),
+            gateway_profile_artifact_digest: "sha256:profile".into(),
+            worker_network: "internal".into(),
+            worker_command: vec![],
+            gateway_command: vec![],
+            allowed_capabilities: BTreeSet::new(),
+            container_auto_restart: false,
+            pair_watch_interval_ms: 1_000,
+            trusted_signers_hex: BTreeMap::from([("test".into(), "zz".into())]),
+            database_provisioning: None,
+            identity: None,
+        };
+        assert!(config.validate().unwrap_err().contains("absolute"));
+    }
+
+    #[test]
+    fn filesystem_materializer_writes_a_verified_bundle_once() {
+        let root = temporary_directory("materializer");
+        let artifact = SignedArtifact {
+            bundle: ArtifactBundle {
+                manifest: ManifestV1 {
+                    api_version: "protrus/v1".into(),
+                    kind: "component".into(),
+                    id: ModuleId::parse("materializer-fixture").unwrap(),
+                    version: "1".into(),
+                    component_abi_version: 1,
+                    scope: None,
+                    routes: vec![],
+                    capabilities: vec![],
+                },
+                files: BTreeMap::from([("module/component.wasm".into(), vec![1, 2, 3])]),
+            },
+            signer_key_id: "unused-for-materialization".into(),
+            signature: vec![],
+        };
+        let digest = artifact.bundle.digest().unwrap();
+        let materializer = FsArtifactMaterializer::new(root.clone());
+
+        let directory = materializer.materialize(&digest, &artifact).unwrap();
+        assert_eq!(
+            std::fs::read(directory.join("module/component.wasm")).unwrap(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            materializer.materialize(&digest, &artifact).unwrap(),
+            directory
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bootstrap_accepts_only_a_signed_gateway_profile_from_its_state_store() {
+        let root = temporary_directory("bootstrap");
+        let key = SigningKey::from_bytes(&[12; 32]);
+        let gateway_image = "sha256:gateway-image";
+        let profile = SignedArtifact::sign(
+            ArtifactBundle {
+                manifest: ManifestV1 {
+                    api_version: "protrus/v1".into(),
+                    kind: "gateway-profile".into(),
+                    id: ModuleId::parse("gateway-profile").unwrap(),
+                    version: "1".into(),
+                    component_abi_version: 1,
+                    scope: None,
+                    routes: vec![],
+                    capabilities: vec![],
+                },
+                files: BTreeMap::from([(
+                    "gateway-image.digest".into(),
+                    gateway_image.as_bytes().to_vec(),
+                )]),
+            },
+            "gateway-signer",
+            &key,
+        )
+        .unwrap();
+        let repository = FsArtifactRepository::new(&root);
+        let profile_digest = repository.publish(&profile).unwrap();
+        let config = HostBootstrapConfig {
+            state_root: root.clone(),
+            artifact_root: root.join("materialized"),
+            control_socket_root: root.join("control"),
+            control_secret_file: root.join("control/secret"),
+            worker_image_digest: "sha256:worker-image".into(),
+            gateway_image_digest: gateway_image.into(),
+            gateway_profile_artifact_digest: profile_digest.0,
+            worker_network: "protrus-internal".into(),
+            worker_command: vec!["node".into(), "/fixture/worker.js".into()],
+            gateway_command: vec!["node".into(), "/gateway.js".into()],
+            allowed_capabilities: BTreeSet::new(),
+            container_auto_restart: false,
+            pair_watch_interval_ms: 1_000,
+            trusted_signers_hex: BTreeMap::from([(
+                "gateway-signer".into(),
+                key.verifying_key()
+                    .as_bytes()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect(),
+            )]),
+            database_provisioning: None,
+            identity: None,
+        };
+
+        let bootstrap = DockerOciBootstrap::from_config(
+            config,
+            Arc::new(|| Ok(b"control-secret".to_vec())),
+            BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            bootstrap.engine.gateway.as_ref().unwrap().image_digest,
+            gateway_image
+        );
+        assert_eq!(
+            bootstrap.engine.gateway.as_ref().unwrap().worker_network,
+            "protrus-internal"
+        );
+        let deployment = bootstrap.into_deployment(64 * 1024);
+        assert!(Arc::ptr_eq(deployment.service.router(), &deployment.router));
+        assert_eq!(
+            deployment.engine.gateway.as_ref().unwrap().command,
+            vec!["node", "/gateway.js"]
+        );
+        assert_eq!(
+            deployment.engine.command,
+            vec!["node", "/fixture/worker.js"]
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn host_policy(
+        artifacts: Arc<dyn ArtifactRepository>,
+        trusted_signers: BTreeMap<String, VerifyingKey>,
+        allowed_capabilities: BTreeSet<String>,
+    ) -> VerifiedOciLaunchPolicy {
+        VerifiedOciLaunchPolicy {
+            worker_image_digest: "sha256:worker".into(),
+            artifact_root: "/private/artifacts".into(),
+            materializer: Arc::new(FixtureMaterializer),
+            control_socket_root: "/private/control".into(),
+            control_secret_file: "/private/control/secret".into(),
+            security_profile: OciSecurityProfile {
+                run_as_non_root: true,
+                read_only_rootfs: true,
+                drop_all_capabilities: true,
+                writable_tmpfs: vec!["/tmp".into()],
+                private_control_network: true,
+            },
+            required_component_abi_version: 1,
+            allowed_capabilities,
+            artifacts,
+            trusted_signers,
+            control_secret: Arc::new(|| Ok(b"host-secret".to_vec())),
+            database_credentials: None,
+            allowed_database_scopes: BTreeSet::new(),
+            container_db_host: "host.docker.internal".into(),
+        }
+    }
+
+    #[test]
+    fn verified_policy_derives_grants_only_from_the_signed_artifact() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let artifact = SignedArtifact::sign(
+            ArtifactBundle {
+                manifest: ManifestV1 {
+                    api_version: "protrus/v1".into(),
+                    kind: "component".into(),
+                    id: ModuleId::parse("policy-fixture").unwrap(),
+                    version: "1".into(),
+                    component_abi_version: 1,
+                    scope: None,
+                    routes: vec![],
+                    capabilities: vec!["observe".into()],
+                },
+                files: BTreeMap::from([("component.wasm".into(), vec![0])]),
+            },
+            "test",
+            &key,
+        )
+        .unwrap();
+        let digest = artifact.bundle.digest().unwrap().0;
+        let repository = Arc::new(MemoryArtifactRepository::default());
+        repository.publish(&artifact).unwrap();
+        let policy = host_policy(
+            repository,
+            BTreeMap::from([("test".into(), key.verifying_key())]),
+            BTreeSet::from(["observe".into()]),
+        );
+        let record = ModuleRecord {
+            module_id: ModuleId::parse("policy-fixture").unwrap(),
+            revision: Revision(3),
+            scope: None,
+            artifact_digest: digest,
+            dependency_generations: vec![],
+            provided_generation: None,
+            observed_binding: None,
+            sticky_reason: None,
+            routes: vec![],
+            pending_cleanup: vec![],
+            desired_state: DesiredState::Active,
+            observed_state: ObservedState::Preparing,
+        };
+        let resolved = policy.resolve(&record).unwrap();
+        assert_eq!(
+            resolved.launch.worker_expectation.granted_capabilities,
+            BTreeSet::from(["observe".into()])
+        );
+        assert_eq!(resolved.launch.worker_expectation.revision, Revision(3));
+    }
+
+    #[test]
+    fn verified_policy_rejects_disallowed_signed_capability() {
+        let key = SigningKey::from_bytes(&[8; 32]);
+        let artifact = SignedArtifact::sign(
+            ArtifactBundle {
+                manifest: ManifestV1 {
+                    api_version: "protrus/v1".into(),
+                    kind: "component".into(),
+                    id: ModuleId::parse("policy-denied").unwrap(),
+                    version: "1".into(),
+                    component_abi_version: 1,
+                    scope: None,
+                    routes: vec![],
+                    capabilities: vec!["observe".into()],
+                },
+                files: BTreeMap::from([("component.wasm".into(), vec![0])]),
+            },
+            "test",
+            &key,
+        )
+        .unwrap();
+        let digest = artifact.bundle.digest().unwrap().0;
+        let repository = Arc::new(MemoryArtifactRepository::default());
+        repository.publish(&artifact).unwrap();
+        let policy = host_policy(
+            repository,
+            BTreeMap::from([("test".into(), key.verifying_key())]),
+            BTreeSet::new(),
+        );
+        let error = policy
+            .resolve(&ModuleRecord {
+                module_id: ModuleId::parse("policy-denied").unwrap(),
+                revision: Revision(1),
+                scope: None,
+                artifact_digest: digest,
+                dependency_generations: vec![],
+                provided_generation: None,
+                observed_binding: None,
+                sticky_reason: None,
+                routes: vec![],
+                pending_cleanup: vec![],
+                desired_state: DesiredState::Active,
+                observed_state: ObservedState::Preparing,
+            })
+            .unwrap_err();
+        assert!(error.contains("disallowed capability"));
+    }
+
+    #[test]
+    fn gateway_provenance_requires_an_exact_signed_image_digest() {
+        let key = SigningKey::from_bytes(&[9; 32]);
+        let image_digest = "sha256:gateway";
+        let artifact = SignedArtifact::sign(
+            ArtifactBundle {
+                manifest: ManifestV1 {
+                    api_version: "protrus/v1".into(),
+                    kind: "gateway-profile".into(),
+                    id: ModuleId::parse("gateway-profile").unwrap(),
+                    version: "1".into(),
+                    component_abi_version: 1,
+                    scope: None,
+                    routes: vec![],
+                    capabilities: vec![],
+                },
+                files: BTreeMap::from([(
+                    "gateway-image.digest".into(),
+                    image_digest.as_bytes().to_vec(),
+                )]),
+            },
+            "gateway-signer",
+            &key,
+        )
+        .unwrap();
+        let profile_artifact_digest = artifact.bundle.digest().unwrap().0;
+        let repository = Arc::new(MemoryArtifactRepository::default());
+        repository.publish(&artifact).unwrap();
+        let provenance = GatewayImageProvenance {
+            image_digest: image_digest.into(),
+            profile_artifact_digest,
+            artifacts: repository,
+            trusted_signers: BTreeMap::from([("gateway-signer".into(), key.verifying_key())]),
+        };
+        let engine = docker_engine_with_verified_gateway(
+            DockerCliEngine::default(),
+            &provenance,
+            "worker-internal".into(),
+            vec!["gateway".into()],
+        )
+        .unwrap();
+        let gateway = engine.gateway.unwrap();
+        assert_eq!(gateway.image_digest, image_digest);
+        assert_eq!(gateway.worker_network, "worker-internal");
+        assert_eq!(gateway.command, ["gateway"]);
+    }
+
+    #[test]
+    fn gateway_provenance_rejects_a_profile_for_another_image() {
+        let key = SigningKey::from_bytes(&[10; 32]);
+        let artifact = SignedArtifact::sign(
+            ArtifactBundle {
+                manifest: ManifestV1 {
+                    api_version: "protrus/v1".into(),
+                    kind: "gateway-profile".into(),
+                    id: ModuleId::parse("gateway-profile").unwrap(),
+                    version: "1".into(),
+                    component_abi_version: 1,
+                    scope: None,
+                    routes: vec![],
+                    capabilities: vec![],
+                },
+                files: BTreeMap::from([(
+                    "gateway-image.digest".into(),
+                    b"sha256:another".to_vec(),
+                )]),
+            },
+            "gateway-signer",
+            &key,
+        )
+        .unwrap();
+        let profile_artifact_digest = artifact.bundle.digest().unwrap().0;
+        let repository = Arc::new(MemoryArtifactRepository::default());
+        repository.publish(&artifact).unwrap();
+        let error = GatewayImageProvenance {
+            image_digest: "sha256:gateway".into(),
+            profile_artifact_digest,
+            artifacts: repository,
+            trusted_signers: BTreeMap::from([("gateway-signer".into(), key.verifying_key())]),
+        }
+        .verify("worker-internal".into(), vec![])
+        .unwrap_err();
+        assert!(error.contains("does not attest"));
+    }
+
+    #[test]
+    fn registry_snapshots_pairs_and_fences_intentional_retirement() {
+        let registry = OciPairWatchRegistry::default();
+        let container = OciContainer {
+            runtime_id: "worker".into(),
+            associated_runtime_ids: vec!["gateway".into()],
+            control_socket: "/private/control.sock".into(),
+            data_plane_address: "127.0.0.1:18080".parse().unwrap(),
+        };
+        registry
+            .register(
+                &container,
+                Arc::new(TestWatch {
+                    outcome: CrashWatchOutcome::Running,
+                    retiring: std::sync::atomic::AtomicBool::new(false),
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            registry.poll_once().unwrap(),
+            vec![("worker".into(), Ok(CrashWatchOutcome::Running))]
+        );
+        registry.mark_retiring("worker").unwrap();
+        assert_eq!(
+            registry.poll_once().unwrap(),
+            vec![("worker".into(), Ok(CrashWatchOutcome::Retiring))]
+        );
+        registry.remove("worker").unwrap();
+        assert!(registry.poll_once().unwrap().is_empty());
+    }
+
+    #[test]
+    fn scheduler_emits_pair_observation_and_stops() {
+        let registry = Arc::new(OciPairWatchRegistry::default());
+        let container = OciContainer {
+            runtime_id: "worker".into(),
+            associated_runtime_ids: vec![],
+            control_socket: "/private/control.sock".into(),
+            data_plane_address: "127.0.0.1:18080".parse().unwrap(),
+        };
+        registry
+            .register(
+                &container,
+                Arc::new(TestWatch {
+                    outcome: CrashWatchOutcome::Running,
+                    retiring: AtomicBool::new(false),
+                }),
+            )
+            .unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let event_sink = events.clone();
+        let mut scheduler = OciPairWatchScheduler::start(
+            registry,
+            Arc::new(LiveAutoRestart::new(true)),
+            Duration::from_millis(1),
+            Arc::new(move |event| event_sink.lock().unwrap().push(event)),
+        )
+        .unwrap();
+        for _ in 0..100 {
+            if !events.lock().unwrap().is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        scheduler.stop();
+        assert!(events.lock().unwrap().iter().any(|event| {
+            matches!(event, PairWatchEvent::Poll((id, Ok(CrashWatchOutcome::Running))) if id == "worker")
+        }));
+    }
+
+    #[test]
+    fn pair_watch_metrics_keep_supervision_outcomes_separate_from_requests() {
+        let metrics = PairWatchMetrics::default();
+        metrics.record(PairWatchEvent::Poll((
+            "worker".into(),
+            Ok(CrashWatchOutcome::ReconcileTriggered),
+        )));
+        metrics.record(PairWatchEvent::Poll((
+            "worker".into(),
+            Ok(CrashWatchOutcome::RestartSuppressed),
+        )));
+        metrics.record(PairWatchEvent::RegistryError("docker unavailable".into()));
+        assert_eq!(
+            metrics.snapshot(),
+            PairWatchMetricsSnapshot {
+                polls: 2,
+                reconcile_triggered: 1,
+                restart_suppressed: 1,
+                failures: 1,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn trigger_surfaces_signed_artifact_reconciliation_failure() {
+        let store = Store::default();
+        store
+            .save(&ModuleRecord {
+                module_id: ModuleId::parse("host-fixture").unwrap(),
+                revision: Revision(1),
+                scope: None,
+                artifact_digest: "sha256:fixture".into(),
+                dependency_generations: vec![],
+                provided_generation: None,
+                observed_binding: None,
+                sticky_reason: None,
+                routes: vec![],
+                pending_cleanup: vec![],
+                desired_state: DesiredState::Active,
+                observed_state: ObservedState::Preparing,
+            })
+            .unwrap();
+        let service = Arc::new(DeploymentService::new(
+            store,
+            Backend,
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::new(vec![Arc::new(SignatureGate::new(BTreeMap::new()))]),
+        ));
+        let error = DeploymentReconcileTrigger::new(service)
+            .reconcile_stored()
+            .unwrap_err();
+        assert!(error.contains("signed artifact"), "{error}");
+    }
+}

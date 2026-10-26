@@ -1,0 +1,342 @@
+{
+  "schema_version": 1,
+  "source_revision": "ac3b230",
+  "recorded_at_utc": "2026-10-19T08:37:01Z",
+  "environment": "macOS host, Docker Engine 29.8.2 linux/aarch64, Rust 1.97.1",
+  "fixture_digests": {
+    "http_abi1": "sha256:ce66b83e48f8d247a0547f7be6499dea8d7533195b92e0b8132ea3ffc6a07164",
+    "http_stream_abi2": "sha256:321eae877b13b849a92fba10625c7e20d86f00f46b6c5295e8b2ab2ac8260565"
+  },
+  "commands": [
+    {
+      "command": "cargo test -p protrus-host --test async_host_composition",
+      "result": "pass",
+      "summary": "8 passed, 1 ignored; includes WASM propagation, worker provisioning-off sticky route, and worker PostgreSQL provisioning-on propagation"
+    },
+    {
+      "command": "cargo test -p protrus-host stream_server_rejects_wrong_identity_unknown_service_and_closes_on_disconnect -- --nocapture",
+      "result": "pass",
+      "summary": "identity rejection, unregistered service, disconnect close"
+    },
+    {
+      "command": "PROTRUS_OCI_WORKER_IMAGE=protrus-worker-runtime:local cargo test -p protrus-host --test async_host_composition signed_oci_postgres_scope_routes_and_reuses_data_after_host_restart -- --ignored --nocapture",
+      "result": "pass",
+      "summary": "OCI provisioning-on generation rebind, PostgreSQL route, restart, credential rotation and scope lifecycle"
+    },
+    {
+      "command": "cargo test -p protrus-host -p protrus-runtime-wasm --lib",
+      "result": "pass",
+      "summary": "20 host and 44 WASM library tests passed, including PostgreSQL scope, OCI policy, stream credit and reader lifecycle"
+    },
+    {
+      "command": "cargo test -p protrus-host --test async_host_composition signed_worker_ -- --nocapture",
+      "result": "pass",
+      "summary": "4 worker integration tests passed; includes generation update, failed consumer sticky fallback, provisioning-off restart, PostgreSQL scope and stream route"
+    },
+    {
+      "command": "cargo test -p protrus-gate",
+      "result": "pass",
+      "summary": "30 gate tests pass; reverse dependency propagation, rejected consumer sticky binding, retained route and later repair"
+    }
+  ],
+  "cells": [
+    {
+      "backend": "wasm",
+      "provisioning": "off",
+      "verdict": "partial",
+      "source_revision": "ac3b230",
+      "criteria": [
+        {
+          "name": "route",
+          "verdict": "pass",
+          "evidence": [
+            "signed_activation_failure_rolls_back_and_successful_revision_drains_old_target"
+          ]
+        },
+        {
+          "name": "propagation",
+          "verdict": "partial",
+          "evidence": [
+            "signed_wasm_provider_update_rebinds_dependent_route_automatically"
+          ],
+          "reason": "generation update and live route pass; this WASM fixture does not inject a dependent verification failure to prove sticky fallback"
+        },
+        {
+          "name": "reporting",
+          "verdict": "partial",
+          "reason": "active binding is persisted; REST/MCP/runtime cross-surface status was not compared"
+        },
+        {
+          "name": "secrets",
+          "verdict": "not_applicable",
+          "reason": "no spawned process/container secret channel"
+        },
+        {
+          "name": "reconcile",
+          "verdict": "pass",
+          "evidence": [
+            "signed active revision serves after host reconstruction"
+          ]
+        },
+        {
+          "name": "legacy_scenario",
+          "verdict": "skipped",
+          "reason": "Java MCP consumer scenario runner is not present"
+        }
+      ],
+      "reason": "Route and restart are proven; generation, cross-surface reporting and legacy scenario remain."
+    },
+    {
+      "backend": "wasm",
+      "provisioning": "on",
+      "verdict": "blocked",
+      "source_revision": "ac3b230",
+      "criteria": [
+        {
+          "name": "route",
+          "verdict": "pass",
+          "evidence": [
+            "database_grants_reject_unassigned_modules_and_unknown_scopes_and_shutdown_rolls_back"
+          ]
+        },
+        {
+          "name": "propagation",
+          "verdict": "skipped",
+          "evidence": [],
+          "reason": "no propagation scenario with WASM provisioning enabled"
+        },
+        {
+          "name": "reporting",
+          "verdict": "skipped",
+          "reason": "no REST/MCP/runtime comparison"
+        },
+        {
+          "name": "secrets",
+          "verdict": "not_applicable",
+          "reason": "WASM guest does not receive spawned process credentials"
+        },
+        {
+          "name": "reconcile",
+          "verdict": "partial",
+          "reason": "explicit SQLite grant behavior is covered; Protean AP-on no-scope semantics are not"
+        },
+        {
+          "name": "legacy_scenario",
+          "verdict": "blocked",
+          "reason": "Rust explicit grants are not a verified equivalent of Protean in-process AP-on"
+        }
+      ],
+      "reason": "Protean in-process AP-on binds no scope; Rust explicit SQLite grants do not establish that contract."
+    },
+    {
+      "backend": "worker",
+      "provisioning": "off",
+      "verdict": "partial",
+      "source_revision": "ac3b230",
+      "criteria": [
+        {
+          "name": "route",
+          "verdict": "pass",
+          "evidence": [
+            "signed_worker_deployment_composes_ready_endpoint_into_host_route_and_drains"
+          ]
+        },
+        {
+          "name": "propagation",
+          "verdict": "pass",
+          "evidence": [
+            "signed_worker_dependency_update_keeps_old_route_on_failed_consumer: automatic rebind; failed consumer sticky fallback; route remains available"
+          ]
+        },
+        {
+          "name": "reporting",
+          "verdict": "partial",
+          "reason": "runtimeId remains a fixed rust marker rather than the actual worker/container identity",
+          "evidence": [
+            "REST /platform/modules/{id} and MCP protrus.list_modules return identical active artifact and dependency status projection",
+            "persisted active observed binding matches artifact digest and route serves"
+          ]
+        },
+        {
+          "name": "secrets",
+          "verdict": "partial",
+          "reason": "launcher clears inherited environment; running-process argv/env/error/trace scan absent"
+        },
+        {
+          "name": "reconcile",
+          "verdict": "pass",
+          "evidence": [
+            "signed_worker_deployment_composes_ready_endpoint_into_host_route_and_drains: host reconstruction restores signed route and observed binding"
+          ]
+        },
+        {
+          "name": "legacy_scenario",
+          "verdict": "skipped",
+          "reason": "Java worker consumer scenario runner not present"
+        }
+      ],
+      "reason": "Signed route, generation fallback and restart pass; cross-surface reporting, full secrets and legacy consumer scenario remain."
+    },
+    {
+      "backend": "worker",
+      "provisioning": "on",
+      "verdict": "partial",
+      "source_revision": "ac3b230",
+      "criteria": [
+        {
+          "name": "route",
+          "verdict": "pass",
+          "evidence": [
+            "signed_worker_postgres_scope_routes_and_reuses_data_after_host_restart"
+          ]
+        },
+        {
+          "name": "propagation",
+          "verdict": "partial",
+          "evidence": [
+            "signed_worker_postgres_scope_routes_and_reuses_data_after_host_restart: generation update automatically advances consumer binding and PostgreSQL route remains available"
+          ],
+          "reason": "provisioning-on route and rebind pass; injected dependent verification failure is not exercised in this cell"
+        },
+        {
+          "name": "reporting",
+          "verdict": "partial",
+          "evidence": [
+            "REST /platform/modules/{id} and MCP protrus.list_modules return identical active artifact and dependency status projection",
+            "persisted active observed binding matches artifact digest and route serves"
+          ],
+          "reason": "runtimeId remains a fixed rust marker rather than the actual worker/container identity"
+        },
+        {
+          "name": "secrets",
+          "verdict": "partial",
+          "evidence": [
+            "owner-only credential file and password rotation",
+            "running host process argv/environment scan excludes provisioned password"
+          ],
+          "reason": "config/error/trace channels and full runtime secret matrix remain unverified"
+        },
+        {
+          "name": "reconcile",
+          "verdict": "pass",
+          "evidence": [
+            "host reconstruction, credential rotation, preserved row, detach/reopen and preserved row"
+          ]
+        },
+        {
+          "name": "legacy_scenario",
+          "verdict": "skipped",
+          "reason": "Java worker consumer scenario runner not present"
+        }
+      ],
+      "reason": "PostgreSQL route and scope lifecycle pass; propagation, full reporting, secret and legacy criteria remain."
+    },
+    {
+      "backend": "oci",
+      "provisioning": "off",
+      "verdict": "partial",
+      "source_revision": "ac3b230",
+      "criteria": [
+        {
+          "name": "route",
+          "verdict": "pass",
+          "evidence": [
+            "docker_fixture_completes_control_handshake_and_lifecycle"
+          ]
+        },
+        {
+          "name": "propagation",
+          "verdict": "skipped",
+          "evidence": [],
+          "reason": "no provisioning-off OCI generation update scenario"
+        },
+        {
+          "name": "reporting",
+          "verdict": "partial",
+          "evidence": [
+            "signed worker control handshake and revision binding"
+          ],
+          "reason": "REST/MCP/runtime cross-surface comparison absent"
+        },
+        {
+          "name": "secrets",
+          "verdict": "partial",
+          "evidence": [
+            "Docker fixture checks args/env"
+          ],
+          "reason": "signed provisioning-off complete secret matrix absent"
+        },
+        {
+          "name": "reconcile",
+          "verdict": "pass",
+          "evidence": [
+            "stale same-name container replacement and crash watcher fixture"
+          ]
+        },
+        {
+          "name": "legacy_scenario",
+          "verdict": "skipped",
+          "reason": "Java container consumer scenario runner not present"
+        }
+      ],
+      "reason": "Docker fixture covers control and lifecycle but the full signed provisioning-off matrix is incomplete."
+    },
+    {
+      "backend": "oci",
+      "provisioning": "on",
+      "verdict": "partial",
+      "source_revision": "ac3b230",
+      "criteria": [
+        {
+          "name": "route",
+          "verdict": "pass",
+          "evidence": [
+            "signed_oci_postgres_scope_routes_and_reuses_data_after_host_restart"
+          ]
+        },
+        {
+          "name": "propagation",
+          "verdict": "partial",
+          "evidence": [
+            "signed_oci_postgres_scope_routes_and_reuses_data_after_host_restart: generation update automatically advances consumer binding and PostgreSQL route remains available"
+          ],
+          "reason": "provisioning-on route and rebind pass; injected dependent verification failure is not exercised in this cell"
+        },
+        {
+          "name": "reporting",
+          "verdict": "partial",
+          "evidence": [
+            "REST /platform/modules/{id} and MCP protrus.list_modules return identical active artifact and dependency status projection",
+            "persisted active observed binding matches artifact digest and route serves"
+          ],
+          "reason": "runtimeId remains a fixed rust marker rather than the actual worker/container identity"
+        },
+        {
+          "name": "secrets",
+          "verdict": "partial",
+          "evidence": [
+            "secret absent from docker inspect, non-root read-only credential mount"
+          ],
+          "reason": "config/error/trace secret scan absent"
+        },
+        {
+          "name": "reconcile",
+          "verdict": "pass",
+          "evidence": [
+            "host reconstruction replaces stale pair, rotates password, preserves row; detach/reopen retains row"
+          ]
+        },
+        {
+          "name": "legacy_scenario",
+          "verdict": "skipped",
+          "reason": "Java container consumer scenario runner not present"
+        }
+      ],
+      "reason": "Signed PostgreSQL OCI route and scope lifecycle pass; propagation, complete reporting/secrets, and Java consumer scenario remain."
+    }
+  ],
+  "release_verdict": "blocked",
+  "release_reason": "Required cells still contain partial, blocked, or skipped criteria. WASM provisioning-on and OCI provisioning-off propagation remain unverified; reporting, secrets, legacy consumer scenarios, per-cell timing and automated cleanup scan are incomplete.",
+  "worker_image_digest": "sha256:e9992f5163bf143608bb96af50fc0a5b9dd9acf98867b45301101c8f7adedd1a",
+  "validation_timing": "per-cell started/finished timestamps were not captured; release report remains incomplete"
+}

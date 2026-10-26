@@ -1,0 +1,24 @@
+[package]
+name = "protrus-store-sqlx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = []
+sqlite = ["dep:base64", "dep:serde_json", "dep:sqlx", "dep:tokio", "sqlx/sqlite"]
+postgres = ["dep:base64", "dep:serde_json", "dep:sqlx", "dep:tokio", "sqlx/postgres"]
+mysql = ["dep:base64", "dep:serde_json", "dep:sqlx", "dep:tokio", "sqlx/mysql"]
+
+[dependencies]
+protrus-runtime-wasm = { path = "../protrus-runtime-wasm" }
+base64 = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sqlx = { version = "0.8", optional = true, default-features = false, features = ["runtime-tokio"] }
+tokio = { version = "1", optional = true, features = ["macros", "rt", "sync"] }
+
+[dev-dependencies]
+protrus-core = { path = "../protrus-core" }
+protrus-observe = { path = "../protrus-observe" }

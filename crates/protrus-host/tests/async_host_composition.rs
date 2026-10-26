@@ -1,0 +1,2166 @@
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+};
+use ed25519_dalek::SigningKey;
+use http_body_util::BodyExt;
+use protrus_artifact::{
+    ArtifactBundle, ArtifactRepository, FsArtifactRepository, ManifestV1, Route, SignedArtifact,
+};
+use protrus_core::{DesiredState, GenerationId, ModuleId, ModuleRecord, ObservedState, Revision};
+use protrus_gate::DeployRequest;
+use protrus_host::{
+    AsyncWasmBootstrapConfig, AsyncWasmDeployment, DatabaseProvisioningBootstrapConfig,
+    DockerOciBootstrap, HostBootstrapConfig, WorkerProcessBootstrapConfig, WorkerProcessDeployment,
+};
+use protrus_router::RouteKey;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    process::Command,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tower::ServiceExt;
+
+struct TestDirectory(PathBuf);
+struct SocketDirectory(PathBuf);
+
+impl TestDirectory {
+    fn new() -> Self {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "protrus-async-host-{}-{nonce}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Drop for SocketDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fixture() -> &'static Vec<u8> {
+    static FIXTURE: OnceLock<Vec<u8>> = OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest.join("../..");
+        let script = root.join("poc/module-component/build-async-fixture.sh");
+        let component = root.join("poc/module-component/target/protrus-async-fixture.wasm");
+        let status = Command::new("sh")
+            .arg(script)
+            .status()
+            .expect("run async fixture build script");
+        assert!(status.success(), "async fixture build failed");
+        std::fs::read(component).expect("read WASI-free async component fixture")
+    })
+}
+
+fn stream_fixture() -> &'static Vec<u8> {
+    static FIXTURE: OnceLock<Vec<u8>> = OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let script = root.join("poc/module-component-stream/build-fixture.sh");
+        assert!(Command::new("sh").arg(script).status().unwrap().success());
+        std::fs::read(root.join("poc/module-component-stream/target/protrus-stream-fixture.wasm"))
+            .expect("read ABI 2 stream component")
+    })
+}
+
+fn key_hex(key: &SigningKey) -> String {
+    key.verifying_key()
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn config(directory: &TestDirectory, key: &SigningKey) -> AsyncWasmBootstrapConfig {
+    AsyncWasmBootstrapConfig {
+        state_root: directory.0.join("state"),
+        artifact_root: directory.0.join("artifacts"),
+        trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(key))]),
+        allowed_capabilities: BTreeSet::from(["db".into()]),
+        sqlite_scopes: BTreeMap::new(),
+        module_db_scopes: BTreeMap::new(),
+        identity: None,
+    }
+}
+
+fn artifact(key: &SigningKey, version: &str, capabilities: &[&str]) -> SignedArtifact {
+    SignedArtifact::sign(
+        ArtifactBundle {
+            manifest: ManifestV1 {
+                api_version: "protrus/v1".into(),
+                kind: "module".into(),
+                id: ModuleId::parse("hello").unwrap(),
+                version: version.into(),
+                component_abi_version: 1,
+                scope: None,
+                routes: vec![
+                    Route {
+                        method: "GET".into(),
+                        path: "/hello".into(),
+                    },
+                    Route {
+                        method: "GET".into(),
+                        path: "/db".into(),
+                    },
+                    Route {
+                        method: "GET".into(),
+                        path: "/db-unknown".into(),
+                    },
+                    Route {
+                        method: "GET".into(),
+                        path: "/db-deadline".into(),
+                    },
+                ],
+                capabilities: capabilities.iter().map(|value| (*value).into()).collect(),
+            },
+            files: BTreeMap::from([("component.wasm".into(), fixture().clone())]),
+        },
+        "host-test",
+        key,
+    )
+    .unwrap()
+}
+
+fn scoped_worker_artifact(key: &SigningKey, module_id: &ModuleId) -> SignedArtifact {
+    SignedArtifact::sign(
+        ArtifactBundle {
+            manifest: ManifestV1 {
+                api_version: "protrus/v1".into(),
+                kind: "module".into(),
+                id: module_id.clone(),
+                version: "1".into(),
+                component_abi_version: 1,
+                scope: Some("test".into()),
+                routes: vec![Route {
+                    method: "GET".into(),
+                    path: "/db".into(),
+                }],
+                capabilities: vec!["db".into()],
+            },
+            files: BTreeMap::from([("component.wasm".into(), fixture().clone())]),
+        },
+        "host-test",
+        key,
+    )
+    .unwrap()
+}
+
+fn dependency_worker_artifact(key: &SigningKey, version: &str) -> SignedArtifact {
+    SignedArtifact::sign(
+        ArtifactBundle {
+            manifest: ManifestV1 {
+                api_version: "protrus/v1".into(),
+                kind: "module".into(),
+                id: ModuleId::parse("library").unwrap(),
+                version: version.into(),
+                component_abi_version: 1,
+                scope: Some("test".into()),
+                routes: vec![Route {
+                    method: "GET".into(),
+                    path: "/library".into(),
+                }],
+                capabilities: vec!["db".into()],
+            },
+            files: BTreeMap::from([("component.wasm".into(), fixture().clone())]),
+        },
+        "host-test",
+        key,
+    )
+    .unwrap()
+}
+
+fn deploy_request(
+    artifact: SignedArtifact,
+    revision: u64,
+    expected: Option<u64>,
+    key: &str,
+) -> DeployRequest {
+    let digest = artifact.bundle.digest().unwrap().0;
+    DeployRequest {
+        idempotency_key: key.into(),
+        expected_revision: expected.map(Revision),
+        record: ModuleRecord {
+            module_id: ModuleId::parse("hello").unwrap(),
+            revision: Revision(revision),
+            scope: None,
+            artifact_digest: digest,
+            dependency_generations: vec![],
+            provided_generation: None,
+            observed_binding: None,
+            sticky_reason: None,
+            routes: vec![],
+            pending_cleanup: vec![],
+            desired_state: DesiredState::Active,
+            observed_state: ObservedState::Absent,
+        },
+        routes: ["/hello", "/db", "/db-unknown", "/db-deadline"]
+            .into_iter()
+            .map(|path| RouteKey::parse("GET", path).unwrap())
+            .collect(),
+        signed_artifact: Some(artifact),
+    }
+}
+
+async fn get(router: axum::Router, path: &str) -> (StatusCode, Vec<u8>) {
+    let response = router
+        .oneshot(Request::get(path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
+    (status, body)
+}
+
+async fn assert_status_equivalence(
+    source: std::sync::Arc<dyn protrus_web::ControlPlaneSource>,
+    application: axum::Router,
+    record: &ModuleRecord,
+) {
+    let path = format!("/platform/modules/{}", record.module_id);
+    let (status, body) = get(application, &path).await;
+    assert_eq!(status, StatusCode::OK);
+    let rest: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let response = protrus_web::router_with_mcp(source.clone(), true)
+        .oneshot(Request::post("/platform/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"protrus.list_modules","arguments":{}}}"#))
+            .unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let mcp: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(mcp["result"]["isError"], false);
+    let mcp_status = mcp["result"]["structuredContent"]["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|module| module["id"] == record.module_id.as_str())
+        .expect("MCP list reports the active module");
+    assert_eq!(&rest, mcp_status);
+    assert_eq!(rest["artifactDigest"], record.artifact_digest);
+    assert_eq!(rest["observedState"], "active");
+    assert_eq!(rest["runtimeId"], serde_json::json!(source.runtime_id(record)));
+    assert_eq!(
+        rest["dependencyGenerations"],
+        serde_json::to_value(&record.dependency_generations).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn signed_activation_failure_rolls_back_and_successful_revision_drains_old_target() {
+    let directory = TestDirectory::new();
+    let key = SigningKey::from_bytes(&[23; 32]);
+    let deployment = AsyncWasmDeployment::from_config(config(&directory, &key)).unwrap();
+
+    deployment
+        .deploy(deploy_request(artifact(&key, "1", &[]), 1, None, "first"))
+        .unwrap();
+    let id = ModuleId::parse("hello").unwrap();
+    assert!(deployment.invocations.resolve(&id, &Revision(1)).is_some());
+    assert_eq!(get(deployment.router(), "/hello").await.0, StatusCode::OK);
+
+    let mut broken = artifact(&key, "2", &[]);
+    broken
+        .bundle
+        .files
+        .insert("component.wasm".into(), b"not a component".to_vec());
+    broken = SignedArtifact::sign(broken.bundle, "host-test", &key).unwrap();
+    assert!(
+        deployment
+            .deploy(deploy_request(broken, 2, Some(1), "broken"))
+            .is_err()
+    );
+    assert!(deployment.invocations.resolve(&id, &Revision(1)).is_some());
+    assert!(deployment.invocations.resolve(&id, &Revision(2)).is_none());
+    assert_eq!(get(deployment.router(), "/hello").await.0, StatusCode::OK);
+
+    let mut missing_imports = artifact(&key, "2-import-mismatch", &[]);
+    missing_imports.bundle.files.insert(
+        "component.wasm".into(),
+        wat::parse_str("(component (import \"protrus:module/not-declared@0.1.0\" (func)))")
+            .expect("valid component with an unsupported import"),
+    );
+    missing_imports = SignedArtifact::sign(missing_imports.bundle, "host-test", &key).unwrap();
+    let error = deployment
+        .deploy(deploy_request(
+            missing_imports,
+            2,
+            Some(1),
+            "missing-imports",
+        ))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("component linker validation failed"),
+        "unexpected activation rejection: {error}"
+    );
+    assert!(deployment.invocations.resolve(&id, &Revision(1)).is_some());
+    assert!(deployment.invocations.resolve(&id, &Revision(2)).is_none());
+    assert_eq!(get(deployment.router(), "/hello").await.0, StatusCode::OK);
+
+    deployment
+        .deploy(deploy_request(
+            artifact(&key, "3", &[]),
+            2,
+            Some(1),
+            "replacement",
+        ))
+        .unwrap();
+    assert!(deployment.invocations.resolve(&id, &Revision(1)).is_none());
+    assert!(deployment.invocations.resolve(&id, &Revision(2)).is_some());
+    assert_eq!(get(deployment.router(), "/hello").await.0, StatusCode::OK);
+
+    let restarted = AsyncWasmDeployment::from_config(config(&directory, &key)).unwrap();
+    assert!(restarted.invocations.resolve(&id, &Revision(2)).is_some());
+    assert_eq!(get(restarted.router(), "/hello").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn signed_wasm_provider_update_rebinds_dependent_route_automatically() {
+    let key = SigningKey::from_bytes(&[24; 32]);
+    for provisioning_on in [false, true] {
+        let directory = TestDirectory::new();
+        let mut bootstrap = config(&directory, &key);
+        if provisioning_on {
+            bootstrap.sqlite_scopes = BTreeMap::from([(
+                "test".into(),
+                format!("sqlite://{}", directory.0.join("test.sqlite").display()),
+            )]);
+            bootstrap.module_db_scopes =
+                BTreeMap::from([("hello".into(), BTreeSet::from(["test".into()]))]);
+        }
+        let deployment = AsyncWasmDeployment::from_config(bootstrap).unwrap();
+        let generation_one = GenerationId("sha256:wasm-library-one".into());
+        let generation_two = GenerationId("sha256:wasm-library-two".into());
+        let generation_three = GenerationId("sha256:wasm-library-three".into());
+        let signed = |id: &str, version: &str, path: &str| {
+            SignedArtifact::sign(
+                ArtifactBundle {
+                    manifest: ManifestV1 {
+                        api_version: "protrus/v1".into(),
+                        kind: "module".into(),
+                        id: ModuleId::parse(id).unwrap(),
+                        version: version.into(),
+                        component_abi_version: 1,
+                        scope: (provisioning_on && id == "hello").then(|| "test".into()),
+                        routes: vec![Route {
+                            method: "GET".into(),
+                            path: path.into(),
+                        }],
+                        capabilities: if provisioning_on && id == "hello" {
+                            vec!["db".into()]
+                        } else {
+                            vec![]
+                        },
+                    },
+                    files: BTreeMap::from([("component.wasm".into(), fixture().clone())]),
+                },
+                "host-test",
+                &key,
+            )
+            .unwrap()
+        };
+        let deploy = |artifact: SignedArtifact,
+                      id: &str,
+                      revision: u64,
+                      expected: Option<u64>,
+                      path: &str,
+                      dependencies: Vec<GenerationId>,
+                      provided: Option<GenerationId>,
+                      key: &str| {
+            let digest = artifact.bundle.digest().unwrap().0;
+            DeployRequest {
+                idempotency_key: key.into(),
+                expected_revision: expected.map(Revision),
+                record: ModuleRecord {
+                    module_id: ModuleId::parse(id).unwrap(),
+                    revision: Revision(revision),
+                    scope: (provisioning_on && id == "hello").then(|| "test".into()),
+                    artifact_digest: digest,
+                    dependency_generations: dependencies,
+                    provided_generation: provided,
+                    observed_binding: None,
+                    sticky_reason: None,
+                    routes: vec![],
+                    pending_cleanup: vec![],
+                    desired_state: DesiredState::Active,
+                    observed_state: ObservedState::Absent,
+                },
+                routes: vec![RouteKey::parse("GET", path).unwrap()],
+                signed_artifact: Some(artifact),
+            }
+        };
+
+        deployment
+            .deploy(deploy(
+                signed("library", "1", "/library"),
+                "library",
+                1,
+                None,
+                "/library",
+                vec![],
+                Some(generation_one.clone()),
+                "wasm-library-one",
+            ))
+            .unwrap();
+        deployment
+            .deploy(deploy(
+                signed("hello", "1", "/hello"),
+                "hello",
+                1,
+                None,
+                "/hello",
+                vec![generation_one],
+                None,
+                "wasm-consumer-one",
+            ))
+            .unwrap();
+        assert_eq!(
+            get(deployment.router(), "/hello").await,
+            (StatusCode::OK, b"GET /hello".to_vec())
+        );
+
+        deployment
+            .deploy(deploy(
+                signed("library", "2", "/library"),
+                "library",
+                2,
+                Some(1),
+                "/library",
+                vec![],
+                Some(generation_two.clone()),
+                "wasm-library-two",
+            ))
+            .unwrap();
+        let (status, body) = get(deployment.router(), "/platform/modules/hello").await;
+        assert_eq!(status, StatusCode::OK);
+        let consumer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            consumer["dependencyGenerations"],
+            serde_json::json!([generation_two])
+        );
+        assert_eq!(
+            get(deployment.router(), "/hello").await,
+            (StatusCode::OK, b"GET /hello".to_vec())
+        );
+
+        let consumer_status = |router: axum::Router| async move {
+            let (status, body) = get(router, "/platform/modules/hello").await;
+            assert_eq!(status, StatusCode::OK);
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+        };
+        let before_failure = consumer_status(deployment.router()).await;
+        let artifact_digest = before_failure["artifactDigest"].as_str().unwrap();
+        let stored_artifact = directory
+            .0
+            .join("artifacts/artifacts")
+            .join(format!("{artifact_digest}.json"));
+        let artifact_bytes = std::fs::read(&stored_artifact).unwrap();
+        std::fs::write(&stored_artifact, b"corrupt signed artifact fixture").unwrap();
+        deployment
+            .deploy(deploy(
+                signed("library", "3", "/library"),
+                "library",
+                3,
+                Some(2),
+                "/library",
+                vec![],
+                Some(generation_three),
+                "wasm-library-three",
+            ))
+            .unwrap();
+        let sticky = consumer_status(deployment.router()).await;
+        assert_eq!(
+            sticky["dependencyGenerations"],
+            serde_json::json!([generation_two])
+        );
+        assert!(sticky["stickyReason"].as_str().is_some());
+        assert_eq!(
+            get(deployment.router(), "/hello").await,
+            (StatusCode::OK, b"GET /hello".to_vec())
+        );
+        std::fs::write(stored_artifact, artifact_bytes).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn signed_worker_deployment_composes_ready_endpoint_into_host_route_and_drains() {
+    let directory = TestDirectory::new();
+    let sockets = SocketDirectory(std::env::temp_dir().join(format!(
+        "pw-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    )));
+    let key = SigningKey::from_bytes(&[41; 32]);
+    let worker_program = PathBuf::from(env!("CARGO_BIN_EXE_protrus-worker"));
+    let worker_config = WorkerProcessBootstrapConfig {
+        state_root: directory.0.join("state"),
+        artifact_root: directory.0.join("artifacts"),
+        control_socket_root: sockets.0.clone(),
+        worker_program,
+        worker_args: Vec::new(),
+        allowed_capabilities: BTreeSet::new(),
+        trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(&key))]),
+        database_provisioning: None,
+        identity: None,
+    };
+    let deployment = WorkerProcessDeployment::from_config(worker_config.clone()).unwrap();
+    let signed = artifact(&key, "1", &[]);
+    let digest = signed.bundle.digest().unwrap().0;
+    deployment
+        .service
+        .deploy(DeployRequest {
+            idempotency_key: "worker-route-1".into(),
+            expected_revision: None,
+            record: ModuleRecord {
+                module_id: ModuleId::parse("hello").unwrap(),
+                revision: Revision(1),
+                scope: None,
+                artifact_digest: digest,
+                dependency_generations: Vec::new(),
+                provided_generation: None,
+                observed_binding: None,
+                sticky_reason: None,
+                routes: Vec::new(),
+                pending_cleanup: Vec::new(),
+                desired_state: DesiredState::Active,
+                observed_state: ObservedState::Absent,
+            },
+            routes: vec![RouteKey::parse("GET", "/hello").unwrap()],
+            signed_artifact: Some(signed),
+        })
+        .unwrap();
+
+    let response = deployment
+        .application()
+        .oneshot(Request::get("/hello").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        "GET /hello"
+    );
+
+    drop(deployment);
+    let deployment = WorkerProcessDeployment::from_config(worker_config).unwrap();
+    deployment.reconcile_stored().unwrap();
+    assert_eq!(
+        get(deployment.application(), "/hello").await,
+        (StatusCode::OK, b"GET /hello".to_vec())
+    );
+    let reported = deployment
+        .service
+        .module_record(&ModuleId::parse("hello").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(reported.observed_state, ObservedState::Active);
+    assert_eq!(
+        reported.observed_binding.as_ref().unwrap().artifact_digest,
+        reported.artifact_digest
+    );
+    let source: std::sync::Arc<dyn protrus_web::ControlPlaneSource> = deployment.service.clone();
+    assert!(source.runtime_id(&reported).is_some());
+    assert_status_equivalence(source, deployment.application(), &reported).await;
+
+    deployment
+        .service
+        .uninstall(&ModuleId::parse("hello").unwrap())
+        .unwrap();
+    let response = deployment
+        .application()
+        .oneshot(Request::get("/hello").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn signed_worker_dependency_update_keeps_old_route_on_failed_consumer() {
+    let directory = TestDirectory::new();
+    let sockets = SocketDirectory(PathBuf::from(format!(
+        "/tmp/pd-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            % 1_000_000
+    )));
+    let key = SigningKey::from_bytes(&[51; 32]);
+    let deployment = WorkerProcessDeployment::from_config(WorkerProcessBootstrapConfig {
+        state_root: directory.0.join("state"),
+        artifact_root: directory.0.join("artifacts"),
+        control_socket_root: sockets.0.clone(),
+        worker_program: PathBuf::from(env!("CARGO_BIN_EXE_protrus-worker")),
+        worker_args: vec![],
+        allowed_capabilities: BTreeSet::new(),
+        trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(&key))]),
+        database_provisioning: None,
+        identity: None,
+    })
+    .unwrap();
+    let signed = |id: &str, version: &str, path: &str, broken: bool| {
+        SignedArtifact::sign(
+            ArtifactBundle {
+                manifest: ManifestV1 {
+                    api_version: "protrus/v1".into(),
+                    kind: "module".into(),
+                    id: ModuleId::parse(id).unwrap(),
+                    version: version.into(),
+                    component_abi_version: 1,
+                    scope: None,
+                    routes: vec![Route {
+                        method: "GET".into(),
+                        path: path.into(),
+                    }],
+                    capabilities: vec![],
+                },
+                files: BTreeMap::from([(
+                    "component.wasm".into(),
+                    if broken {
+                        b"broken component".to_vec()
+                    } else {
+                        fixture().clone()
+                    },
+                )]),
+            },
+            "host-test",
+            &key,
+        )
+        .unwrap()
+    };
+    let request = |artifact: SignedArtifact,
+                   id: &str,
+                   revision: u64,
+                   expected: Option<u64>,
+                   path: &str,
+                   dependencies: Vec<GenerationId>,
+                   provided: Option<GenerationId>,
+                   key: &str| {
+        let digest = artifact.bundle.digest().unwrap().0;
+        DeployRequest {
+            idempotency_key: key.into(),
+            expected_revision: expected.map(Revision),
+            record: ModuleRecord {
+                module_id: ModuleId::parse(id).unwrap(),
+                revision: Revision(revision),
+                scope: None,
+                artifact_digest: digest,
+                dependency_generations: dependencies,
+                provided_generation: provided,
+                observed_binding: None,
+                sticky_reason: None,
+                routes: vec![],
+                pending_cleanup: vec![],
+                desired_state: DesiredState::Active,
+                observed_state: ObservedState::Absent,
+            },
+            routes: vec![RouteKey::parse("GET", path).unwrap()],
+            signed_artifact: Some(artifact),
+        }
+    };
+    let first = GenerationId("sha256:library-v1".into());
+    let second = GenerationId("sha256:library-v2".into());
+    let third = GenerationId("sha256:library-v3".into());
+    deployment.service.dependencies().publish(first.clone());
+    deployment
+        .service
+        .deploy(request(
+            signed("library", "1", "/library", false),
+            "library",
+            1,
+            None,
+            "/library",
+            vec![],
+            Some(first.clone()),
+            "library-first",
+        ))
+        .unwrap();
+    deployment
+        .service
+        .deploy(request(
+            signed("hello", "1", "/hello", false),
+            "hello",
+            1,
+            None,
+            "/hello",
+            vec![first.clone()],
+            None,
+            "consumer-first",
+        ))
+        .unwrap();
+    assert_eq!(
+        get(deployment.application(), "/hello").await,
+        (StatusCode::OK, b"GET /hello".to_vec())
+    );
+
+    deployment.service.dependencies().publish(second.clone());
+    deployment
+        .service
+        .deploy(request(
+            signed("library", "2", "/library", false),
+            "library",
+            2,
+            Some(1),
+            "/library",
+            vec![],
+            Some(second.clone()),
+            "library-second",
+        ))
+        .unwrap();
+    let propagated = deployment
+        .service
+        .module_record(&ModuleId::parse("hello").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(propagated.revision, Revision(2));
+    assert_eq!(
+        propagated.observed_binding.unwrap().dependency_generations,
+        vec![second.clone()]
+    );
+    assert_eq!(
+        get(deployment.application(), "/hello").await,
+        (StatusCode::OK, b"GET /hello".to_vec())
+    );
+    let consumer_digest = deployment
+        .service
+        .module_record(&ModuleId::parse("hello").unwrap())
+        .unwrap()
+        .unwrap()
+        .artifact_digest;
+    let stored_artifact = directory
+        .0
+        .join("state/artifacts")
+        .join(format!("{consumer_digest}.json"));
+    let artifact_bytes = std::fs::read(&stored_artifact).unwrap();
+    std::fs::write(&stored_artifact, b"corrupt signed artifact fixture").unwrap();
+    deployment
+        .service
+        .deploy(request(
+            signed("library", "3", "/library", false),
+            "library",
+            3,
+            Some(2),
+            "/library",
+            vec![],
+            Some(third.clone()),
+            "library-third",
+        ))
+        .unwrap();
+    let sticky = deployment
+        .service
+        .module_record(&ModuleId::parse("hello").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(sticky.revision, Revision(2));
+    assert_eq!(sticky.dependency_generations, vec![second.clone()]);
+    assert!(sticky.sticky_reason.is_some());
+    assert_eq!(
+        get(deployment.application(), "/hello").await,
+        (StatusCode::OK, b"GET /hello".to_vec())
+    );
+    std::fs::write(&stored_artifact, artifact_bytes).unwrap();
+    assert!(
+        deployment
+            .service
+            .deploy(request(
+                signed("hello", "3-broken", "/hello", true),
+                "hello",
+                3,
+                Some(2),
+                "/hello",
+                vec![third.clone()],
+                None,
+                "consumer-broken",
+            ))
+            .is_err()
+    );
+    let old = deployment
+        .service
+        .module_record(&ModuleId::parse("hello").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.revision, Revision(2));
+    assert_eq!(
+        old.observed_binding.unwrap().dependency_generations,
+        vec![second.clone()]
+    );
+    assert!(old.sticky_reason.is_some());
+    assert_eq!(
+        get(deployment.application(), "/hello").await,
+        (StatusCode::OK, b"GET /hello".to_vec())
+    );
+
+    deployment
+        .service
+        .deploy(request(
+            signed("hello", "3", "/hello", false),
+            "hello",
+            3,
+            Some(2),
+            "/hello",
+            vec![third.clone()],
+            None,
+            "consumer-second",
+        ))
+        .unwrap();
+    let active = deployment
+        .service
+        .module_record(&ModuleId::parse("hello").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        active.observed_binding.unwrap().dependency_generations,
+        vec![third]
+    );
+    assert_eq!(
+        get(deployment.application(), "/hello").await,
+        (StatusCode::OK, b"GET /hello".to_vec())
+    );
+    deployment
+        .service
+        .uninstall(&ModuleId::parse("hello").unwrap())
+        .unwrap();
+    deployment
+        .service
+        .uninstall(&ModuleId::parse("library").unwrap())
+        .unwrap();
+}
+
+#[tokio::test]
+async fn signed_worker_stream_component_reads_registered_host_service() {
+    use protrus_runtime_wasm::{
+        async_component_host::{AsyncStreamBridgeService, StreamProducerFuture},
+        stream::{StreamFailure, StreamProducer},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Producer {
+        remaining: Vec<u8>,
+        closed: Arc<AtomicUsize>,
+    }
+    impl StreamProducer for Producer {
+        fn read(&mut self, credit: usize) -> Result<Option<Vec<u8>>, StreamFailure> {
+            if self.remaining.is_empty() {
+                return Ok(None);
+            }
+            let len = credit.min(self.remaining.len());
+            Ok(Some(self.remaining.drain(..len).collect()))
+        }
+        fn close(&mut self) -> Result<(), StreamFailure> {
+            self.closed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    struct Service(Arc<AtomicUsize>);
+    impl AsyncStreamBridgeService for Service {
+        fn open(&self, service: &str, version: &str, input: &[u8]) -> StreamProducerFuture<'_> {
+            assert_eq!(
+                (service, version, input),
+                ("fixture-stream", "1", b"stream-input".as_slice())
+            );
+            let closed = self.0.clone();
+            Box::pin(async move {
+                Ok(Box::new(Producer {
+                    remaining: b"stream-over-worker-uds".to_vec(),
+                    closed,
+                }) as Box<dyn StreamProducer>)
+            })
+        }
+    }
+
+    let directory = TestDirectory::new();
+    let sockets = SocketDirectory(PathBuf::from(format!(
+        "/tmp/ps-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            % 1_000_000
+    )));
+    let key = SigningKey::from_bytes(&[49; 32]);
+    let deployment = WorkerProcessDeployment::from_config(WorkerProcessBootstrapConfig {
+        state_root: directory.0.join("state"),
+        artifact_root: directory.0.join("artifacts"),
+        control_socket_root: sockets.0.clone(),
+        worker_program: PathBuf::from(env!("CARGO_BIN_EXE_protrus-worker")),
+        worker_args: vec![],
+        allowed_capabilities: BTreeSet::from(["stream".into()]),
+        trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(&key))]),
+        database_provisioning: None,
+        identity: None,
+    })
+    .unwrap();
+    let closed = Arc::new(AtomicUsize::new(0));
+    deployment
+        .stream_bridges
+        .register("fixture-stream", "1", Arc::new(Service(closed.clone())))
+        .unwrap();
+    let direct_host = deployment
+        .stream_bridges
+        .invocation_host(
+            protrus_runtime_wasm::component_host::CancellationToken::default(),
+            std::time::Instant::now() + Duration::from_secs(30),
+            protrus_runtime_wasm::stream::DEFAULT_STREAM_TOTAL_BYTES,
+        )
+        .unwrap();
+    let direct = protrus_runtime_wasm::async_component_host::invoke_component_http_stream_async(
+        stream_fixture(),
+        protrus_runtime_wasm::component_host::HttpRequest {
+            method: "GET".into(),
+            path: "/stream".into(),
+            headers: vec![],
+            body: vec![],
+        },
+        protrus_runtime_wasm::component_host::HttpLimits {
+            max_request_body: 64 * 1024,
+            max_response_body: 64 * 1024,
+        },
+        100_000_000,
+        direct_host,
+    )
+    .await
+    .expect("direct ABI 2 invocation");
+    assert_eq!(
+        direct.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&direct.body)
+    );
+    assert_eq!(direct.body, b"/stream:stream-over-worker-uds");
+    assert_eq!(closed.load(Ordering::SeqCst), 1);
+    let signed = SignedArtifact::sign(
+        ArtifactBundle {
+            manifest: ManifestV1 {
+                api_version: "protrus/v1".into(),
+                kind: "module".into(),
+                id: ModuleId::parse("hello").unwrap(),
+                version: "2".into(),
+                component_abi_version: 2,
+                scope: None,
+                routes: vec![Route {
+                    method: "GET".into(),
+                    path: "/stream".into(),
+                }],
+                capabilities: vec!["stream".into()],
+            },
+            files: BTreeMap::from([("component.wasm".into(), stream_fixture().clone())]),
+        },
+        "host-test",
+        &key,
+    )
+    .unwrap();
+    let digest = signed.bundle.digest().unwrap().0;
+    deployment
+        .service
+        .deploy(DeployRequest {
+            idempotency_key: "worker-stream-route".into(),
+            expected_revision: None,
+            record: ModuleRecord {
+                module_id: ModuleId::parse("hello").unwrap(),
+                revision: Revision(1),
+                scope: None,
+                artifact_digest: digest,
+                dependency_generations: vec![],
+                provided_generation: None,
+                observed_binding: None,
+                sticky_reason: None,
+                routes: vec![],
+                pending_cleanup: vec![],
+                desired_state: DesiredState::Active,
+                observed_state: ObservedState::Absent,
+            },
+            routes: vec![RouteKey::parse("GET", "/stream").unwrap()],
+            signed_artifact: Some(signed),
+        })
+        .unwrap();
+    let response = deployment
+        .application()
+        .oneshot(Request::get("/stream").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body, b"/stream:stream-over-worker-uds".as_slice());
+    assert_eq!(closed.load(Ordering::SeqCst), 2);
+    deployment
+        .service
+        .uninstall(&ModuleId::parse("hello").unwrap())
+        .unwrap();
+}
+
+#[test]
+fn signed_worker_postgres_scope_routes_and_reuses_data_after_host_restart() {
+    let docker = Command::new("docker")
+        .args(["info", "--format", "{{.ServerVersion}}"])
+        .output()
+        .expect("Docker CLI is installed");
+    assert!(
+        docker.status.success(),
+        "Docker daemon is required for this integration fixture"
+    );
+
+    let directory = TestDirectory::new();
+    let sockets = SocketDirectory(std::env::temp_dir().join(format!(
+        "pw-pg-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    )));
+    let container_name = format!("protrus-worker-pg-{}", std::process::id());
+    let container = Command::new("docker")
+        .args([
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            &container_name,
+            "-e",
+            "POSTGRES_PASSWORD=protrus-test-admin",
+            "-p",
+            "127.0.0.1::5432",
+            "postgres:16-alpine",
+        ])
+        .output()
+        .expect("start PostgreSQL container");
+    assert!(
+        container.status.success(),
+        "could not start PostgreSQL: {}",
+        String::from_utf8_lossy(&container.stderr)
+    );
+    let container_id = String::from_utf8_lossy(&container.stdout).trim().to_owned();
+    struct Container(String);
+    impl Drop for Container {
+        fn drop(&mut self) {
+            let _ = Command::new("docker").args(["rm", "-f", &self.0]).output();
+        }
+    }
+    let _container = Container(container_id);
+    let inspect = Command::new("docker")
+        .args([
+            "inspect",
+            "--format",
+            "{{(index (index .NetworkSettings.Ports \"5432/tcp\") 0).HostPort}}",
+            &container_name,
+        ])
+        .output()
+        .expect("inspect PostgreSQL port");
+    assert!(inspect.status.success());
+    let port = String::from_utf8_lossy(&inspect.stdout).trim().to_owned();
+    let database_url = format!("postgres://127.0.0.1:{port}/postgres");
+    let password_file = directory.0.join("postgres-admin-password");
+    std::fs::write(&password_file, "protrus-test-admin\n").unwrap();
+    let key = SigningKey::from_bytes(&[43; 32]);
+    let config = WorkerProcessBootstrapConfig {
+        state_root: directory.0.join("state"),
+        artifact_root: directory.0.join("artifacts"),
+        control_socket_root: sockets.0.clone(),
+        worker_program: PathBuf::from(env!("CARGO_BIN_EXE_protrus-worker")),
+        worker_args: Vec::new(),
+        allowed_capabilities: BTreeSet::from(["db".into()]),
+        trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(&key))]),
+        database_provisioning: Some(DatabaseProvisioningBootstrapConfig {
+            database_url: database_url.clone(),
+            admin_user: "postgres".into(),
+            admin_password_file: password_file,
+            secret_directory: directory.0.join("scope-secrets"),
+            allowed_scopes: BTreeSet::from(["test".into()]),
+            container_db_host: "host.docker.internal".into(),
+        }),
+        identity: None,
+    };
+
+    let mut admin = None;
+    for _ in 0..40 {
+        match postgres::Client::connect(
+            &format!(
+                "host=127.0.0.1 port={port} user=postgres password=protrus-test-admin dbname=postgres"
+            ),
+            postgres::NoTls,
+        ) {
+            Ok(client) => {
+                admin = Some(client);
+                break;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(250)),
+        }
+    }
+    let admin = admin.expect("PostgreSQL became ready");
+    drop(admin);
+
+    let deployment = WorkerProcessDeployment::from_config(config.clone()).unwrap();
+    let generation_one = GenerationId("sha256:worker-pg-library-one".into());
+    let generation_two = GenerationId("sha256:worker-pg-library-two".into());
+    let generation_three = GenerationId("sha256:worker-pg-library-three".into());
+    let library = dependency_worker_artifact(&key, "1");
+    deployment
+        .service
+        .deploy(DeployRequest {
+            idempotency_key: "worker-pg-library-one".into(),
+            expected_revision: None,
+            record: ModuleRecord {
+                module_id: ModuleId::parse("library").unwrap(),
+                revision: Revision(1),
+                scope: Some("test".into()),
+                artifact_digest: library.bundle.digest().unwrap().0,
+                dependency_generations: vec![],
+                provided_generation: Some(generation_one.clone()),
+                observed_binding: None,
+                sticky_reason: None,
+                routes: vec![],
+                pending_cleanup: vec![],
+                desired_state: DesiredState::Active,
+                observed_state: ObservedState::Absent,
+            },
+            routes: vec![RouteKey::parse("GET", "/library").unwrap()],
+            signed_artifact: Some(library),
+        })
+        .unwrap();
+    let signed = scoped_worker_artifact(&key, &ModuleId::parse("hello").unwrap());
+    let digest = signed.bundle.digest().unwrap().0;
+    deployment
+        .service
+        .deploy(DeployRequest {
+            idempotency_key: "worker-postgres-route-1".into(),
+            expected_revision: None,
+            record: ModuleRecord {
+                module_id: ModuleId::parse("hello").unwrap(),
+                revision: Revision(1),
+                scope: Some("test".into()),
+                artifact_digest: digest,
+                dependency_generations: vec![generation_one.clone()],
+                provided_generation: None,
+                observed_binding: None,
+                sticky_reason: None,
+                routes: Vec::new(),
+                pending_cleanup: Vec::new(),
+                desired_state: DesiredState::Active,
+                observed_state: ObservedState::Absent,
+            },
+            routes: vec![RouteKey::parse("GET", "/db").unwrap()],
+            signed_artifact: Some(signed),
+        })
+        .unwrap();
+
+    let library = dependency_worker_artifact(&key, "2");
+    deployment
+        .service
+        .deploy(DeployRequest {
+            idempotency_key: "worker-pg-library-two".into(),
+            expected_revision: Some(Revision(1)),
+            record: ModuleRecord {
+                module_id: ModuleId::parse("library").unwrap(),
+                revision: Revision(2),
+                scope: Some("test".into()),
+                artifact_digest: library.bundle.digest().unwrap().0,
+                dependency_generations: vec![],
+                provided_generation: Some(generation_two.clone()),
+                observed_binding: None,
+                sticky_reason: None,
+                routes: vec![],
+                pending_cleanup: vec![],
+                desired_state: DesiredState::Active,
+                observed_state: ObservedState::Absent,
+            },
+            routes: vec![RouteKey::parse("GET", "/library").unwrap()],
+            signed_artifact: Some(library),
+        })
+        .unwrap();
+    let propagated = deployment
+        .service
+        .module_record(&ModuleId::parse("hello").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(propagated.revision, Revision(2));
+    assert_eq!(
+        propagated.dependency_generations,
+        vec![generation_two.clone()]
+    );
+
+    let credential_file = directory.0.join("scope-secrets/scope-test.json");
+    let credentials: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(credential_file).unwrap()).unwrap();
+    let first_password = credentials["password"].as_str().unwrap().to_owned();
+    let processes = Command::new("ps").args(["eww", "-A"]).output().unwrap();
+    assert!(processes.status.success());
+    let process_dump = String::from_utf8_lossy(&processes.stdout);
+    assert!(
+        !process_dump.contains(&first_password),
+        "database password appeared in process argv/environment"
+    );
+    let mut scoped: postgres::Config = credentials["url"].as_str().unwrap().parse().unwrap();
+    scoped
+        .user(credentials["username"].as_str().unwrap())
+        .password(credentials["password"].as_str().unwrap());
+    scoped
+        .connect(postgres::NoTls)
+        .unwrap()
+        .batch_execute(
+            "CREATE TABLE records (id integer primary key, payload bytea not null);\
+             INSERT INTO records VALUES (1, 'worker-db-ok'::bytea)",
+        )
+        .unwrap();
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let response = runtime
+        .block_on(
+            deployment
+                .application()
+                .oneshot(Request::get("/db").body(Body::empty()).unwrap()),
+        )
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        runtime
+            .block_on(response.into_body().collect())
+            .unwrap()
+            .to_bytes(),
+        b"worker-db-ok".as_slice()
+    );
+
+    drop(deployment);
+    let restarted = WorkerProcessDeployment::from_config(config).unwrap();
+    restarted.reconcile_stored().unwrap();
+    let credentials: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(directory.0.join("scope-secrets/scope-test.json")).unwrap(),
+    )
+    .unwrap();
+    assert_ne!(credentials["password"].as_str().unwrap(), first_password);
+    let response = runtime
+        .block_on(
+            restarted
+                .application()
+                .oneshot(Request::get("/db").body(Body::empty()).unwrap()),
+        )
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        runtime
+            .block_on(response.into_body().collect())
+            .unwrap()
+            .to_bytes(),
+        b"worker-db-ok".as_slice()
+    );
+
+    let reported = restarted
+        .service
+        .module_record(&ModuleId::parse("hello").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(reported.observed_state, ObservedState::Active);
+    assert_eq!(reported.scope.as_deref(), Some("test"));
+    assert_eq!(
+        reported.observed_binding.as_ref().unwrap().artifact_digest,
+        reported.artifact_digest
+    );
+    let source: std::sync::Arc<dyn protrus_web::ControlPlaneSource> = restarted.service.clone();
+    assert!(source.runtime_id(&reported).is_some());
+    runtime.block_on(assert_status_equivalence(
+        source,
+        restarted.application(),
+        &reported,
+    ));
+
+    // Status and trace surfaces are part of the credential disclosure scan,
+    // alongside the process argv/environment check above.
+    let (status, body) = runtime.block_on(async {
+        let response = restarted
+            .application()
+            .oneshot(Request::get("/platform/modules/hello").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, body)
+    });
+    assert_eq!(status, StatusCode::OK);
+    let status_body = String::from_utf8_lossy(&body);
+    assert!(
+        !status_body.contains(&first_password),
+        "database password appeared in module status"
+    );
+
+    let stored_artifact = directory
+        .0
+        .join("state/artifacts")
+        .join(format!("{}.json", reported.artifact_digest));
+    let artifact_bytes = std::fs::read(&stored_artifact).unwrap();
+    std::fs::write(&stored_artifact, b"corrupt signed artifact fixture").unwrap();
+    let library = dependency_worker_artifact(&key, "3");
+    restarted
+        .service
+        .deploy(DeployRequest {
+            idempotency_key: "worker-pg-library-three".into(),
+            expected_revision: Some(Revision(2)),
+            record: ModuleRecord {
+                module_id: ModuleId::parse("library").unwrap(),
+                revision: Revision(3),
+                scope: Some("test".into()),
+                artifact_digest: library.bundle.digest().unwrap().0,
+                dependency_generations: vec![],
+                provided_generation: Some(generation_three),
+                observed_binding: None,
+                sticky_reason: None,
+                routes: vec![],
+                pending_cleanup: vec![],
+                desired_state: DesiredState::Active,
+                observed_state: ObservedState::Absent,
+            },
+            routes: vec![RouteKey::parse("GET", "/library").unwrap()],
+            signed_artifact: Some(library),
+        })
+        .unwrap();
+    let sticky = restarted
+        .service
+        .module_record(&reported.module_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(sticky.revision, Revision(2));
+    assert_eq!(sticky.dependency_generations, vec![generation_two]);
+    assert!(sticky.sticky_reason.is_some());
+    let response = runtime
+        .block_on(
+            restarted
+                .application()
+                .oneshot(Request::get("/db").body(Body::empty()).unwrap()),
+        )
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        runtime
+            .block_on(response.into_body().collect())
+            .unwrap()
+            .to_bytes(),
+        b"worker-db-ok".as_slice()
+    );
+    std::fs::write(stored_artifact, artifact_bytes).unwrap();
+
+    restarted.detach_database_scope("test").unwrap();
+    assert!(!directory.0.join("scope-secrets/scope-test.json").exists());
+    let missing = runtime
+        .block_on(
+            restarted
+                .application()
+                .oneshot(Request::get("/db").body(Body::empty()).unwrap()),
+        )
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    restarted.open_database_scope("test").unwrap();
+    let renewed = restarted
+        .database_credentials
+        .as_ref()
+        .unwrap()
+        .ensure("test")
+        .unwrap();
+    let renewed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(renewed.path).unwrap()).unwrap();
+    let mut reopened: postgres::Config = renewed["url"].as_str().unwrap().parse().unwrap();
+    reopened
+        .user("test")
+        .password(renewed["password"].as_str().unwrap());
+    let row = reopened
+        .connect(postgres::NoTls)
+        .unwrap()
+        .query_one("SELECT payload FROM records WHERE id = 1", &[])
+        .unwrap();
+    assert_eq!(row.get::<_, Vec<u8>>(0), b"worker-db-ok");
+
+    restarted.destroy_database_scope("test").unwrap();
+}
+
+#[test]
+#[ignore = "builds production Linux worker image and requires Docker PostgreSQL"]
+fn signed_oci_postgres_scope_routes_and_reuses_data_after_host_restart() {
+    use std::{os::unix::fs::PermissionsExt, sync::Arc};
+
+    let directory = TestDirectory::new();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let nonce = format!(
+        "{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    );
+    let module_id = ModuleId::parse(format!("ocidb-{nonce}")).unwrap();
+    let worker_container = format!("protrus-{module_id}-1");
+    let gateway_container = format!("{worker_container}-gateway");
+    let worker_tag = format!("protrus-runtime-worker:{nonce}");
+    let gateway_tag = format!("protrus-runtime-gateway:{nonce}");
+    for (tag, dockerfile, context) in [
+        (
+            &worker_tag,
+            root.join("poc/worker-container-fixture/Dockerfile.runtime"),
+            root.clone(),
+        ),
+        (
+            &gateway_tag,
+            root.join("poc/worker-container-fixture/Dockerfile"),
+            root.join("poc/worker-container-fixture"),
+        ),
+    ] {
+        if tag == &worker_tag && std::env::var_os("PROTRUS_OCI_WORKER_IMAGE").is_some() {
+            continue;
+        }
+        assert!(
+            Command::new("docker")
+                .args(["build", "-q", "-t", tag, "-f"])
+                .arg(dockerfile)
+                .arg(context)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let image_id = |tag: &str| -> String {
+        let output = Command::new("docker")
+            .args(["image", "inspect", tag, "--format", "{{.Id}}"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let worker_image = image_id(&std::env::var("PROTRUS_OCI_WORKER_IMAGE").unwrap_or(worker_tag));
+    let gateway_image = image_id(&gateway_tag);
+    let network = format!("protrus-db-{nonce}");
+    assert!(
+        Command::new("docker")
+            .args(["network", "create", "--internal", &network])
+            .status()
+            .unwrap()
+            .success()
+    );
+    struct DockerCleanup {
+        network: String,
+        postgres: String,
+        worker: String,
+        gateway: String,
+    }
+    impl Drop for DockerCleanup {
+        fn drop(&mut self) {
+            let _ = Command::new("docker")
+                .args(["rm", "-f", &self.postgres, &self.worker, &self.gateway])
+                .output();
+            let _ = Command::new("docker")
+                .args(["network", "rm", &self.network])
+                .output();
+        }
+    }
+    let pg_name = format!("protrus-pg-{nonce}");
+    let _cleanup = DockerCleanup {
+        network: network.clone(),
+        postgres: pg_name.clone(),
+        worker: worker_container.clone(),
+        gateway: gateway_container,
+    };
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = reservation.local_addr().unwrap().port().to_string();
+    drop(reservation);
+    let published_port = format!("127.0.0.1:{port}:{port}");
+    let postgres_port = format!("port={port}");
+    let pg = Command::new("docker")
+        .args([
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            &pg_name,
+            "-e",
+            "POSTGRES_PASSWORD=protrus-test-admin",
+            "-p",
+            &published_port,
+            "postgres:16-alpine",
+            "postgres",
+            "-c",
+            &postgres_port,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pg.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pg.stderr)
+    );
+    assert!(
+        Command::new("docker")
+            .args(["network", "connect", "--alias", "pg", &network, &pg_name])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let database_url = format!("postgres://127.0.0.1:{port}/postgres");
+    for attempt in 0..40 {
+        if postgres::Client::connect(&format!("host=127.0.0.1 port={port} user=postgres password=protrus-test-admin dbname=postgres"), postgres::NoTls).is_ok() { break; }
+        assert!(attempt < 39, "PostgreSQL did not become ready");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    let key = SigningKey::from_bytes(&[47; 32]);
+    let repository = FsArtifactRepository::new(directory.0.join("state"));
+    let profile = SignedArtifact::sign(
+        ArtifactBundle {
+            manifest: ManifestV1 {
+                api_version: "protrus/v1".into(),
+                kind: "gateway-profile".into(),
+                id: ModuleId::parse("gateway-profile").unwrap(),
+                version: "1".into(),
+                component_abi_version: 1,
+                scope: None,
+                routes: vec![],
+                capabilities: vec![],
+            },
+            files: BTreeMap::from([(
+                "gateway-image.digest".into(),
+                gateway_image.as_bytes().to_vec(),
+            )]),
+        },
+        "host-test",
+        &key,
+    )
+    .unwrap();
+    let profile_digest = repository.publish(&profile).unwrap();
+    let password_file = directory.0.join("postgres-admin-password");
+    std::fs::write(&password_file, "protrus-test-admin\n").unwrap();
+    let control_guard = SocketDirectory(PathBuf::from(format!(
+        "/tmp/pc-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            % 1_000_000
+    )));
+    let control_root = control_guard.0.clone();
+    std::fs::create_dir_all(&control_root).unwrap();
+    std::fs::set_permissions(&control_root, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let control_secret_file = control_root.join("secret");
+    std::fs::write(&control_secret_file, "fixture-control-secret").unwrap();
+    std::fs::set_permissions(&control_secret_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let config = HostBootstrapConfig {
+        state_root: directory.0.join("state"),
+        artifact_root: directory.0.join("artifacts"),
+        control_socket_root: control_root,
+        control_secret_file,
+        worker_image_digest: worker_image,
+        gateway_image_digest: gateway_image,
+        gateway_profile_artifact_digest: profile_digest.0,
+        worker_network: network,
+        worker_command: vec![],
+        gateway_command: vec!["node".into(), "/fixture/gateway.js".into()],
+        allowed_capabilities: BTreeSet::from(["db".into()]),
+        container_auto_restart: false,
+        pair_watch_interval_ms: 1_000,
+        trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(&key))]),
+        database_provisioning: Some(DatabaseProvisioningBootstrapConfig {
+            database_url,
+            admin_user: "postgres".into(),
+            admin_password_file: password_file,
+            secret_directory: directory.0.join("scope-secrets"),
+            allowed_scopes: BTreeSet::from(["test".into()]),
+            container_db_host: "pg".into(),
+        }),
+        identity: None,
+    };
+    let make_deployment = || {
+        DockerOciBootstrap::from_config(
+            config.clone(),
+            Arc::new(|| Ok(b"fixture-control-secret".to_vec())),
+            BTreeSet::from(["db".into()]),
+        )
+        .unwrap()
+        .into_deployment(64 * 1024)
+    };
+    let deployment = make_deployment();
+    let generation_one = GenerationId("sha256:oci-library-one".into());
+    let generation_two = GenerationId("sha256:oci-library-two".into());
+    let generation_three = GenerationId("sha256:oci-library-three".into());
+    let library = dependency_worker_artifact(&key, "1");
+    deployment
+        .service
+        .deploy(DeployRequest {
+            idempotency_key: "oci-library-one".into(),
+            expected_revision: None,
+            record: ModuleRecord {
+                module_id: ModuleId::parse("library").unwrap(),
+                revision: Revision(1),
+                scope: Some("test".into()),
+                artifact_digest: library.bundle.digest().unwrap().0,
+                dependency_generations: vec![],
+                provided_generation: Some(generation_one.clone()),
+                observed_binding: None,
+                sticky_reason: None,
+                routes: vec![],
+                pending_cleanup: vec![],
+                desired_state: DesiredState::Active,
+                observed_state: ObservedState::Absent,
+            },
+            routes: vec![RouteKey::parse("GET", "/library").unwrap()],
+            signed_artifact: Some(library),
+        })
+        .unwrap();
+    let signed = scoped_worker_artifact(&key, &module_id);
+    let digest = signed.bundle.digest().unwrap().0;
+    let record = ModuleRecord {
+        module_id: module_id.clone(),
+        revision: Revision(1),
+        scope: Some("test".into()),
+        artifact_digest: digest,
+        dependency_generations: vec![generation_one.clone()],
+        provided_generation: None,
+        observed_binding: None,
+        sticky_reason: None,
+        routes: vec![],
+        pending_cleanup: vec![],
+        desired_state: DesiredState::Active,
+        observed_state: ObservedState::Absent,
+    };
+    deployment
+        .service
+        .deploy(DeployRequest {
+            idempotency_key: "oci-db-first".into(),
+            expected_revision: None,
+            record: record.clone(),
+            routes: vec![RouteKey::parse("GET", "/db").unwrap()],
+            signed_artifact: Some(signed),
+        })
+        .unwrap();
+    let library = dependency_worker_artifact(&key, "2");
+    deployment
+        .service
+        .deploy(DeployRequest {
+            idempotency_key: "oci-library-two".into(),
+            expected_revision: Some(Revision(1)),
+            record: ModuleRecord {
+                module_id: ModuleId::parse("library").unwrap(),
+                revision: Revision(2),
+                scope: Some("test".into()),
+                artifact_digest: library.bundle.digest().unwrap().0,
+                dependency_generations: vec![],
+                provided_generation: Some(generation_two.clone()),
+                observed_binding: None,
+                sticky_reason: None,
+                routes: vec![],
+                pending_cleanup: vec![],
+                desired_state: DesiredState::Active,
+                observed_state: ObservedState::Absent,
+            },
+            routes: vec![RouteKey::parse("GET", "/library").unwrap()],
+            signed_artifact: Some(library),
+        })
+        .unwrap();
+    let propagated = deployment
+        .service
+        .module_record(&record.module_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(propagated.revision, Revision(2));
+    assert_eq!(
+        propagated.dependency_generations,
+        vec![generation_two.clone()]
+    );
+    let propagated_worker = format!("protrus-{module_id}-2");
+    let propagated_gateway = format!("{propagated_worker}-gateway");
+    struct PropagatedPairCleanup(String, String);
+    impl Drop for PropagatedPairCleanup {
+        fn drop(&mut self) {
+            let _ = Command::new("docker")
+                .args(["rm", "-f", &self.0, &self.1])
+                .output();
+        }
+    }
+    let _propagated_pair_cleanup =
+        PropagatedPairCleanup(propagated_worker.clone(), propagated_gateway.clone());
+    let host_credentials: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(directory.0.join("scope-secrets/scope-test.json")).unwrap(),
+    )
+    .unwrap();
+    let first_password = host_credentials["password"].as_str().unwrap().to_owned();
+    let oci_credentials: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(directory.0.join("scope-secrets/oci-scope-test.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        oci_credentials["url"],
+        format!("postgres://pg:{port}/postgres")
+    );
+    let inspect = Command::new("docker")
+        .args(["inspect", &propagated_worker])
+        .output()
+        .unwrap();
+    assert!(inspect.status.success());
+    assert!(
+        !inspect
+            .stdout
+            .windows(first_password.len())
+            .any(|window| window == first_password.as_bytes())
+    );
+    assert!(Command::new("docker").args(["exec", &propagated_worker, "sh", "-c", "test -r /run/protrus/db-credentials.json && test ! -w /run/protrus/db-credentials.json"]).status().unwrap().success());
+    let mut scoped: postgres::Config = host_credentials["url"].as_str().unwrap().parse().unwrap();
+    scoped.user("test").password(&first_password);
+    scoped.connect(postgres::NoTls).unwrap().batch_execute(
+        "CREATE TABLE records (id integer primary key, payload bytea not null); INSERT INTO records VALUES (1, 'worker-db-ok'::bytea)",
+    ).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let request = || Request::get("/db").body(Body::empty()).unwrap();
+    let route = |deployment: &protrus_host::DockerOciDeployment| {
+        let source: Arc<dyn protrus_web::ControlPlaneSource> = deployment.service.clone();
+        protrus_web::router_with_worker_dispatch(
+            source,
+            deployment.router.clone(),
+            deployment.worker_proxy.clone(),
+        )
+    };
+    let response = runtime
+        .block_on(route(&deployment).oneshot(request()))
+        .unwrap();
+    let status = response.status();
+    let body = runtime
+        .block_on(response.into_body().collect())
+        .unwrap()
+        .to_bytes();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"worker-db-ok".as_slice());
+    drop(deployment);
+    let restarted = make_deployment();
+    let outcomes = restarted.service.reconcile_stored().unwrap();
+    assert!(outcomes.into_iter().all(|outcome| outcome.is_ok()));
+    let rotated: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(directory.0.join("scope-secrets/scope-test.json")).unwrap(),
+    )
+    .unwrap();
+    assert_ne!(rotated["password"].as_str().unwrap(), first_password);
+    let response = runtime
+        .block_on(route(&restarted).oneshot(request()))
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        runtime
+            .block_on(response.into_body().collect())
+            .unwrap()
+            .to_bytes(),
+        b"worker-db-ok".as_slice()
+    );
+    let reported = restarted
+        .service
+        .module_record(&record.module_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reported.observed_state, ObservedState::Active);
+    assert_eq!(reported.scope.as_deref(), Some("test"));
+    assert_eq!(
+        reported.observed_binding.as_ref().unwrap().artifact_digest,
+        reported.artifact_digest
+    );
+    let source: Arc<dyn protrus_web::ControlPlaneSource> = restarted.service.clone();
+    assert!(source.runtime_id(&reported).is_some());
+    runtime.block_on(assert_status_equivalence(
+        source,
+        route(&restarted),
+        &reported,
+    ));
+
+    let stored_artifact = directory
+        .0
+        .join("state/artifacts")
+        .join(format!("{}.json", reported.artifact_digest));
+    let artifact_bytes = std::fs::read(&stored_artifact).unwrap();
+    std::fs::write(&stored_artifact, b"corrupt signed artifact fixture").unwrap();
+    let library = dependency_worker_artifact(&key, "3");
+    restarted
+        .service
+        .deploy(DeployRequest {
+            idempotency_key: "oci-library-three".into(),
+            expected_revision: Some(Revision(2)),
+            record: ModuleRecord {
+                module_id: ModuleId::parse("library").unwrap(),
+                revision: Revision(3),
+                scope: Some("test".into()),
+                artifact_digest: library.bundle.digest().unwrap().0,
+                dependency_generations: vec![],
+                provided_generation: Some(generation_three),
+                observed_binding: None,
+                sticky_reason: None,
+                routes: vec![],
+                pending_cleanup: vec![],
+                desired_state: DesiredState::Active,
+                observed_state: ObservedState::Absent,
+            },
+            routes: vec![RouteKey::parse("GET", "/library").unwrap()],
+            signed_artifact: Some(library),
+        })
+        .unwrap();
+    let sticky = restarted
+        .service
+        .module_record(&reported.module_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(sticky.revision, Revision(2));
+    assert_eq!(sticky.dependency_generations, vec![generation_two]);
+    assert!(sticky.sticky_reason.is_some());
+    let response = runtime
+        .block_on(route(&restarted).oneshot(request()))
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        runtime
+            .block_on(response.into_body().collect())
+            .unwrap()
+            .to_bytes(),
+        b"worker-db-ok".as_slice()
+    );
+    std::fs::write(stored_artifact, artifact_bytes).unwrap();
+
+    restarted.detach_database_scope("test").unwrap();
+    assert!(!directory.0.join("scope-secrets/scope-test.json").exists());
+    assert!(
+        !directory
+            .0
+            .join("scope-secrets/oci-scope-test.json")
+            .exists()
+    );
+    let missing = runtime
+        .block_on(route(&restarted).oneshot(request()))
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    restarted.open_database_scope("test").unwrap();
+    let renewed = restarted
+        .database_credentials
+        .as_ref()
+        .unwrap()
+        .ensure("test")
+        .unwrap();
+    let renewed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(renewed.path).unwrap()).unwrap();
+    let mut reopened: postgres::Config = renewed["url"].as_str().unwrap().parse().unwrap();
+    reopened
+        .user("test")
+        .password(renewed["password"].as_str().unwrap());
+    let row = reopened
+        .connect(postgres::NoTls)
+        .unwrap()
+        .query_one("SELECT payload FROM records WHERE id = 1", &[])
+        .unwrap();
+    assert_eq!(row.get::<_, Vec<u8>>(0), b"worker-db-ok");
+    restarted.destroy_database_scope("test").unwrap();
+
+    let mut off_config = config.clone();
+    off_config.state_root = directory.0.join("off-state");
+    off_config.artifact_root = directory.0.join("off-artifacts");
+    off_config.control_socket_root = directory.0.join("off-control");
+    off_config.database_provisioning = None;
+    std::fs::create_dir_all(&off_config.control_socket_root).unwrap();
+    std::fs::set_permissions(
+        &off_config.control_socket_root,
+        std::fs::Permissions::from_mode(0o777),
+    )
+    .unwrap();
+    let off_repository = FsArtifactRepository::new(&off_config.state_root);
+    let off_profile_digest = off_repository.publish(&profile).unwrap();
+    off_config.gateway_profile_artifact_digest = off_profile_digest.0;
+    let off_deployment = DockerOciBootstrap::from_config(
+        off_config.clone(),
+        Arc::new(|| Ok(b"fixture-control-secret".to_vec())),
+        BTreeSet::from(["db".into()]),
+    )
+    .unwrap()
+    .into_deployment(64 * 1024);
+    let off_library_id = ModuleId::parse(format!("liboff-{nonce}")).unwrap();
+    let off_consumer_id = ModuleId::parse(format!("ocoff-{nonce}")).unwrap();
+    let off_generation_one = GenerationId(format!("sha256:oci-off-{nonce}-one"));
+    let off_generation_two = GenerationId(format!("sha256:oci-off-{nonce}-two"));
+    let off_worker = format!("protrus-{off_consumer_id}-1");
+    let off_library_one = format!("protrus-{off_library_id}-1");
+    let off_library_two = format!("protrus-{off_library_id}-2");
+    struct OffPairCleanup(Vec<String>);
+    impl Drop for OffPairCleanup {
+        fn drop(&mut self) {
+            let mut args = vec!["rm".to_owned(), "-f".to_owned()];
+            args.extend(self.0.iter().cloned());
+            let _ = Command::new("docker").args(args).output();
+        }
+    }
+    let _off_pair_cleanup = OffPairCleanup(
+        [
+            off_worker.clone(),
+            format!("{off_worker}-gateway"),
+            off_library_one.clone(),
+            format!("{off_library_one}-gateway"),
+            off_library_two.clone(),
+            format!("{off_library_two}-gateway"),
+        ]
+        .into(),
+    );
+    let off_signed = |id: &ModuleId, version: &str, path: &str| {
+        let mut bundle = dependency_worker_artifact(&key, version).bundle;
+        bundle.manifest.id = id.clone();
+        bundle.manifest.scope = None;
+        bundle.manifest.routes = vec![Route {
+            method: "GET".into(),
+            path: path.into(),
+        }];
+        bundle.manifest.capabilities.clear();
+        SignedArtifact::sign(bundle, "host-test", &key).unwrap()
+    };
+    let deploy_off = |artifact: SignedArtifact,
+                      id: &ModuleId,
+                      revision: u64,
+                      expected: Option<u64>,
+                      path: &str,
+                      dependencies: Vec<GenerationId>,
+                      provided: Option<GenerationId>,
+                      request_key: &str| {
+        let digest = artifact.bundle.digest().unwrap().0;
+        off_deployment.service.deploy(DeployRequest {
+            idempotency_key: request_key.into(),
+            expected_revision: expected.map(Revision),
+            record: ModuleRecord {
+                module_id: id.clone(),
+                revision: Revision(revision),
+                scope: None,
+                artifact_digest: digest,
+                dependency_generations: dependencies,
+                provided_generation: provided,
+                observed_binding: None,
+                sticky_reason: None,
+                routes: vec![],
+                pending_cleanup: vec![],
+                desired_state: DesiredState::Active,
+                observed_state: ObservedState::Absent,
+            },
+            routes: vec![RouteKey::parse("GET", path).unwrap()],
+            signed_artifact: Some(artifact),
+        })
+    };
+    deploy_off(
+        off_signed(&off_library_id, "1", "/off-library"),
+        &off_library_id,
+        1,
+        None,
+        "/off-library",
+        vec![],
+        Some(off_generation_one.clone()),
+        "oci-off-library-one",
+    )
+    .unwrap();
+    let off_consumer_artifact = off_signed(&off_consumer_id, "1", "/off");
+    deploy_off(
+        off_consumer_artifact.clone(),
+        &off_consumer_id,
+        1,
+        None,
+        "/off",
+        vec![off_generation_one.clone()],
+        None,
+        "oci-off-consumer-one",
+    )
+    .unwrap();
+    let off_digest = off_consumer_artifact.bundle.digest().unwrap().0;
+    let off_artifact_path = off_config
+        .state_root
+        .join("artifacts")
+        .join(format!("{off_digest}.json"));
+    let off_artifact_bytes = std::fs::read(&off_artifact_path).unwrap();
+    std::fs::write(&off_artifact_path, b"corrupt signed artifact fixture").unwrap();
+    deploy_off(
+        off_signed(&off_library_id, "2", "/off-library"),
+        &off_library_id,
+        2,
+        Some(1),
+        "/off-library",
+        vec![],
+        Some(off_generation_two),
+        "oci-off-library-two",
+    )
+    .unwrap();
+    let off_sticky = off_deployment
+        .service
+        .module_record(&off_consumer_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(off_sticky.revision, Revision(1));
+    assert_eq!(off_sticky.dependency_generations, vec![off_generation_one]);
+    assert!(off_sticky.sticky_reason.is_some());
+    let off_source: Arc<dyn protrus_web::ControlPlaneSource> = off_deployment.service.clone();
+    let off_router = || {
+        protrus_web::router_with_worker_dispatch(
+            off_source.clone(),
+            off_deployment.router.clone(),
+            off_deployment.worker_proxy.clone(),
+        )
+    };
+    let response = runtime
+        .block_on(off_router().oneshot(Request::get("/off").body(Body::empty()).unwrap()))
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        runtime
+            .block_on(response.into_body().collect())
+            .unwrap()
+            .to_bytes(),
+        b"GET /off".as_slice()
+    );
+    std::fs::write(off_artifact_path, off_artifact_bytes).unwrap();
+}
+
+#[tokio::test]
+async fn database_grants_reject_unassigned_modules_and_unknown_scopes_and_shutdown_rolls_back() {
+    let directory = TestDirectory::new();
+    let key = SigningKey::from_bytes(&[31; 32]);
+    let database_path = directory.0.join("scope.sqlite");
+    let database_url = format!("sqlite://{}?mode=rwc", database_path.display());
+    let pool = sqlx::SqlitePool::connect(&database_url).await.unwrap();
+    sqlx::query("CREATE TABLE records (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO records (id, payload) VALUES (1, 'guest-db')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let mut no_grant = config(&directory, &key);
+    no_grant
+        .sqlite_scopes
+        .insert("test".into(), database_url.clone());
+    let denied = AsyncWasmDeployment::from_config(no_grant).unwrap();
+    assert!(
+        denied
+            .deploy(deploy_request(
+                artifact(&key, "1", &["db"]),
+                1,
+                None,
+                "no-grant"
+            ))
+            .is_err()
+    );
+    assert!(
+        denied
+            .invocations
+            .resolve(&ModuleId::parse("hello").unwrap(), &Revision(1))
+            .is_none()
+    );
+
+    let mut granted = config(&directory, &key);
+    granted
+        .sqlite_scopes
+        .insert("test".into(), database_url.clone());
+    granted
+        .module_db_scopes
+        .insert("hello".into(), BTreeSet::from(["test".into()]));
+    let deployment = AsyncWasmDeployment::from_config(granted).unwrap();
+    deployment
+        .deploy(deploy_request(
+            artifact(&key, "1", &["db"]),
+            1,
+            None,
+            "granted",
+        ))
+        .unwrap();
+    let (status, body) = get(deployment.router(), "/db").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "DB route response body: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(body, b"guest-db");
+    let (status, _) = get(deployment.router(), "/db-unknown").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, deployment.router())
+            .with_graceful_shutdown(async {
+                let _ = stop_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+    let request = tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(b"GET /db-deadline HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        let _ = stop_tx.send(());
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        response
+    });
+    let response = tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        response.starts_with(b"HTTP/1.1 "),
+        "request did not finish during graceful shutdown"
+    );
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let pool = sqlx::SqlitePool::connect(&database_url).await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM records WHERE id = 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        count, 1,
+        "guest DELETE must roll back after fuel interruption during shutdown"
+    );
+}
+
+#[test]
+fn bootstrap_rejects_module_scope_grants_without_a_registered_pool() {
+    let directory = TestDirectory::new();
+    let key = SigningKey::from_bytes(&[41; 32]);
+    let mut config = config(&directory, &key);
+    config
+        .module_db_scopes
+        .insert("hello".into(), BTreeSet::from(["missing".into()]));
+    assert!(AsyncWasmDeployment::from_config(config).is_err());
+}

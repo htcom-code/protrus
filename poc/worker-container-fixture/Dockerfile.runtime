@@ -1,0 +1,10 @@
+FROM rust:1.97-bookworm AS build
+WORKDIR /workspace
+COPY . .
+RUN cargo build --release --locked -p protrus-host --bin protrus-worker
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libgcc-s1 libstdc++6 && rm -rf /var/lib/apt/lists/*
+COPY --from=build /workspace/target/release/protrus-worker /usr/local/bin/protrus-worker
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/protrus-worker"]

@@ -1,0 +1,12 @@
+[package]
+name = "protrus-store-fs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+fs2.workspace = true
+protrus-core = { path = "../protrus-core" }
+serde_json.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,139 @@
+//! End-to-end coverage for production host startup modes.
+
+use ed25519_dalek::SigningKey;
+use protrus_artifact::{
+    ArtifactBundle, ArtifactRepository, FsArtifactRepository, ManifestV1, SignedArtifact,
+};
+use protrus_core::ModuleId;
+use serde_json::json;
+use std::{
+    collections::BTreeMap,
+    io::{Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+struct TestDirectory(std::path::PathBuf);
+
+impl TestDirectory {
+    fn new() -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("protrus-host-e2e-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("create test directory");
+        Self(path)
+    }
+}
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn host_binary_defaults_to_oci_and_binds_its_listener_without_launching_a_worker() {
+    let directory = TestDirectory::new();
+    let key = SigningKey::from_bytes(&[12; 32]);
+    let image_digest = "sha256:gateway-image";
+    let profile = SignedArtifact::sign(
+        ArtifactBundle {
+            manifest: ManifestV1 {
+                api_version: "protrus/v1".into(),
+                kind: "gateway-profile".into(),
+                id: ModuleId::parse("gateway-profile").unwrap(),
+                version: "1".into(),
+                component_abi_version: 1,
+                scope: None,
+                routes: vec![],
+                capabilities: vec![],
+            },
+            files: BTreeMap::from([(
+                "gateway-image.digest".into(),
+                image_digest.as_bytes().to_vec(),
+            )]),
+        },
+        "e2e-signer",
+        &key,
+    )
+    .unwrap();
+    let repository = FsArtifactRepository::new(directory.0.join("state"));
+    let profile_digest = repository.publish(&profile).unwrap();
+    let secret_path = directory.0.join("control-secret");
+    std::fs::write(&secret_path, b"test-control-secret").unwrap();
+    let public_key = key
+        .verifying_key()
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let config_path = directory.0.join("bootstrap.json");
+    let config = json!({
+        "state_root": directory.0.join("state"),
+        "artifact_root": directory.0.join("materialized"),
+        "control_socket_root": directory.0.join("control"),
+        "control_secret_file": secret_path,
+        "worker_image_digest": "sha256:worker-image",
+        "gateway_image_digest": image_digest,
+        "gateway_profile_artifact_digest": profile_digest.0,
+        "worker_network": "protrus-e2e-internal",
+        "trusted_signers_hex": { "e2e-signer": public_key }
+    });
+    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address: SocketAddr = reservation.local_addr().unwrap();
+    drop(reservation);
+    let binary = env!("CARGO_BIN_EXE_protrus-host");
+    let child = Command::new(binary)
+        .arg(&config_path)
+        .arg(address.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start production host binary");
+    let mut child = ChildGuard(child);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.0.try_wait().expect("poll host process") {
+            panic!("host process exited during startup: {status}");
+        }
+        if let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(100)) {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream
+                .write_all(b"GET /platform/modules HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(
+                response.starts_with("HTTP/1.1 200"),
+                "unexpected host response: {response}"
+            );
+            assert!(
+                response
+                    .to_ascii_lowercase()
+                    .contains("content-type: application/json")
+            );
+            return;
+        }
+        assert!(Instant::now() < deadline, "host listener did not start");
+        thread::sleep(Duration::from_millis(50));
+    }
+}

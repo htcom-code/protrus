@@ -1,0 +1,3 @@
+target/
+/poc/component-echo/src/bindings.rs
+/poc/module-component/src/bindings.rs

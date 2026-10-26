@@ -1,0 +1,84 @@
+# 17 — MCP Session과 Extension 계약
+
+## 1. Console SSE와 분리
+
+MCP Streamable HTTP session은 Console SSE와 다른 protocol surface다. Console stream은 best-effort live
+observability이고 replay id를 쓰지 않는다. MCP session은 client-specific state와 server→client request를
+가질 수 있으므로 session-scoped event id/replay를 제공한다.
+
+Protean source/test parity의 최소 transport 근거는 `POST /platform/mcp` JSON-RPC와 protocol version
+`2025-11-25` initialize 응답이다. `protean.mcp.enabled` 기본값은 off이며, 비활성 상태에서는 dispatcher
+bean과 endpoint를 함께 노출하지 않는다. 따라서 Protrus도 `/platform/mcp` 외 namespace나 활성화 기본값을
+임의로 추가하지 않는다. 현재 adapter slice는 이 transport boundary, stateless POST, single read-only tool,
+resources/prompts catalog까지만 다룬다. Rust에서는 `router_with_mcp(source, true)`로만 opt-in하며, 기존
+`router(source)`는 endpoint를 등록하지 않는다. 이 slice는 session 발급/검증, GET SSE replay, DELETE 종료까지
+지원하며, read-only resources/prompts 기본 catalog도 제공한다. stdio, authorization metadata,
+subscriptions, progress/cancel은 아직 노출하지 않는다. 명시된
+`MCP-Protocol-Version` header는
+`2025-11-25`만 허용하고, 다른 값은 HTTP 400 `application/problem+json`으로 거부한다.
+
+## 2. session lifecycle
+
+1. compatible `initialize`는 optional session을 만들고 `Mcp-Session-Id`를 반환한다.
+2. session-bound POST/GET는 존재하는 id여야 하며 unknown id는 404, missing required session id는 400이다.
+3. stateless POST는 session 없이도 지원할 수 있지만 server push/replay/subscription을 약속하지 않는다.
+4. GET stream은 `Last-Event-ID` 뒤의 buffered event를 순서대로 먼저 replay하고 그 뒤 live event를 받는다.
+5. event id는 session-local monotonic이며 buffer eviction 이전 구간만 replay한다. evicted gap은 client가
+   `tools/list`·`resources/list/read` re-sync로 복구한다.
+6. 15초 heartbeat comment와 idle timeout sweep은 proxy liveness/session reclaim을 위한 것이며 tool progress
+   event를 대체하지 않는다.
+
+session stream attach, replay, live delivery는 한 session lock에서 순서 보장한다. send failure는 stream만
+detach하고 buffer/session은 남겨 reconnect replay를 허용한다. terminate/shutdown은 stream과 pending
+server-request future를 모두 complete한다.
+
+## 3. server/client requests
+
+server→client request는 `srv:<monotonic-id>` correlation id, pending future, timeout을 가진다. client POST가
+그 id의 JSON-RPC response이면 dispatcher가 아니라 pending future로 전달한다. client capabilities는 initialize
+때 session에 저장하고 sampling/roots/elicitation 같은 server request는 capability가 advertized된 session에만
+보낸다.
+
+## 4. extension surface
+
+| surface | Protrus contract |
+| --- | --- |
+| tools | paginated list, input/output schema, title/annotations, runtime list-changed notification |
+| resources | modules/traces static URI, module source/version/route templates, read snapshot |
+| subscriptions | session별 subscribed URI만 resources/updated notification 수신 |
+| prompts | create-module prompt catalog/get |
+| completion | module id template argument prefix completion, bounded result |
+| progress/cancel/meta | operation stage progress, cooperative cancellation registry, request/result metadata propagation |
+| logging | negotiated level과 server notification; secret redaction |
+
+현재 resources slice는 Java `McpResources`의 static `protean://modules`와 durable
+`protean://modules/{id}/versions`, `protean://modules/{id}/routes` templates를 이식한다. Java source
+resource는 server-side Java source file map을 반환하지만 Protrus artifact의 `component.wasm`는 source로
+역변환할 수 없고 그 의미를 갖지 않는다. 따라서 `.../source`는 **non-parity**로 공개하지 않는다. Trace
+resource도 MCP source에 `TraceStore` snapshot authority가 주입되는 시점까지 공개하지 않는다. 사용자 영향은
+MCP client가 source/traces 대신 기존 `/platform` diagnostics surface를 사용해야 한다는 점이며, 이후 노출은
+source authority·snapshot size limit·authorization 검증을 포함한 별도 contract test를 전제로 한다.
+
+`create-module` prompt는 Java controller/source input이 아니라 complete signed artifact deployment envelope을
+안내한다. 이는 Protrus가 서버 컴파일이나 서버 서명을 제공하지 않는 [12 parity 결정](12-protean-parity-matrix.md)의
+의도된 non-parity다.
+
+MCP adapter는 current SDK 기능을 그대로 노출하지 않는다. `McpCompatibilityPolicy`가 protocol version, session
+mode, enabled extensions, maximum replay buffer/message size를 고정한다. capability/extension이 미협상일 때
+server는 notification/request를 조용히 보내지 않고 deterministic protocol error 또는 no-op semantics를 쓴다.
+
+## 5. debug
+
+Protean의 JDI `debug.*` tools는 JVM code redefine까지 제공한다. Protrus는 같은 tool name/semantic parity를
+약속하지 않는다. 대신 MCP debug extension은 default off이며, WASM trap/source-map/stack, worker status,
+bounded diagnostic snapshot만 P8에서 설계한다. code evaluation, arbitrary memory read, live redefine은 별도
+threat-model/PoC 없이 노출하지 않는다. tool exposure와 execution enable은 별도 config gate다.
+
+## 6. acceptance tests
+
+1. initialize/session header, stateless POST, missing/unknown session, unsupported version을 구분한다.
+2. disconnect 후 Last-Event-ID replay가 ordered/no duplicate이며 buffer eviction은 explicit re-sync를 요구한다.
+3. subscription 없는 session에는 resource update가 전달되지 않는다.
+4. progress/cancel/meta, pagination malformed cursor, schema violation, output schema violation이 stable error를 낸다.
+5. server→client request timeout/shutdown이 pending future를 leak하지 않는다.
+6. debug tool이 exposed-but-disabled일 때 execution을 허용하지 않고 secret/runtime internals를 반환하지 않는다.

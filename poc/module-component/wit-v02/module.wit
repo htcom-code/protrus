@@ -1,0 +1,106 @@
+package protrus:module@0.2.0;
+
+interface types {
+  record request {
+    method: string,
+    path: string,
+    headers: list<tuple<string, string>>,
+    body: list<u8>,
+  }
+  record response {
+    status: u16,
+    headers: list<tuple<string, string>>,
+    body: list<u8>,
+  }
+  variant module-error { bad-request(string), forbidden(string), internal(string), timeout }
+}
+
+interface config {
+  get: func(key: string) -> option<string>;
+}
+
+interface observe {
+  enum level { trace, debug, info, warn, error }
+  log: func(level: level, message: string);
+  event: func(name: string, attributes: list<tuple<string, string>>);
+}
+
+interface control {
+  cancelled: func() -> bool;
+}
+
+/// A host-owned, explicitly registered integration.  This is deliberately not a
+/// Java interface or bean proxy: a component can only name a service/version
+/// that the deployment host has registered for its policy domain.
+interface bridge {
+  use streams.{reader};
+  record failure {
+    code: string,
+    message: string,
+  }
+  call: func(service: string, version: string, input: list<u8>) -> result<list<u8>, failure>;
+  call-stream: func(service: string, version: string, input: list<u8>) -> result<reader, failure>;
+}
+
+/// Host-owned, request-bound database access. A transaction cannot reveal a connection, DSN,
+/// credential, or cursor. Its resource lifetime is bounded by both guest drop and request end.
+interface db {
+  record failure {
+    code: string,
+    message: string,
+  }
+  resource transaction {
+    query: func(statement: string, parameters: list<u8>) -> result<list<u8>, failure>;
+    commit: func() -> result<_, failure>;
+    rollback: func() -> result<_, failure>;
+  }
+  begin: func(scope: string) -> result<transaction, failure>;
+}
+
+
+/// Versioned pull-stream ABI. Credits bound each read and the host enforces total bytes/deadline.
+interface streams {
+  record chunk {
+    sequence: u64,
+    bytes: list<u8>,
+    eof: bool,
+  }
+  record failure {
+    code: string,
+    message: string,
+  }
+  resource reader {
+    read: func(credit: u32) -> result<chunk, failure>;
+    close: func() -> result<_, failure>;
+  }
+}
+
+world module {
+  import config;
+  import observe;
+  import control;
+  import bridge;
+  import db;
+  import streams;
+  use types.{request, response, module-error};
+  export handle: func(request: request) -> result<response, module-error>;
+}
+
+/// Minimal world used to validate the v0.2 streaming imports independently of the
+/// legacy HTTP component world. Production modules can adopt the same imports in a
+/// later world migration once the worker transport is connected.
+world stream-module {
+  import bridge;
+  import streams;
+  use bridge.{failure};
+  export consume: func(service: string, version: string, input: list<u8>) -> result<list<u8>, failure>;
+}
+
+/// Production HTTP world for ABI 2. It preserves the request/response export while adding only
+/// the versioned stream bridge imports; the original v0.1 module world remains unchanged.
+world http-stream-module {
+  import bridge;
+  import streams;
+  use types.{request, response, module-error};
+  export handle: func(request: request) -> result<response, module-error>;
+}

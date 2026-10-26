@@ -1,0 +1,27 @@
+[package]
+name = "protrus-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+async-stream = "0.3"
+futures-core = "0.3"
+protrus-core = { path = "../protrus-core" }
+protrus-artifact = { path = "../protrus-artifact" }
+protrus-gate = { path = "../protrus-gate" }
+protrus-observe = { path = "../protrus-observe" }
+protrus-router = { path = "../protrus-router" }
+protrus-runtime-wasm = { path = "../protrus-runtime-wasm" }
+protrus-runtime-worker = { path = "../protrus-runtime-worker" }
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml = "0.9"
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt"] }
+tower = { version = "0.5", features = ["util"] }

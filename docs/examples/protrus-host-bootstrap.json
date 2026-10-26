@@ -1,0 +1,18 @@
+{
+  "state_root": "/var/lib/protrus",
+  "artifact_root": "/var/lib/protrus/materialized-artifacts",
+  "control_socket_root": "/run/protrus/control",
+  "control_secret_file": "/etc/protrus/control-secret",
+  "worker_image_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "gateway_image_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+  "gateway_profile_artifact_digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+  "worker_network": "protrus-worker-internal",
+  "worker_command": [],
+  "gateway_command": [],
+  "allowed_capabilities": ["observe"],
+  "container_auto_restart": false,
+  "pair_watch_interval_ms": 1000,
+  "trusted_signers_hex": {
+    "release-2026": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+}

@@ -1,0 +1,29 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: protrus_admin_test
+      POSTGRES_DB: protrus_test
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - ./tests/fixtures/postgres-init.sql:/docker-entrypoint-initdb.d/001-protrus.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d protrus_test"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: protrus_admin_test
+      MYSQL_DATABASE: protrus_test
+    ports:
+      - "127.0.0.1:53306:3306"
+    volumes:
+      - ./tests/fixtures/mysql-init.sql:/docker-entrypoint-initdb.d/001-protrus.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-pprotrus_admin_test"]
+      interval: 3s
+      timeout: 3s
+      retries: 40

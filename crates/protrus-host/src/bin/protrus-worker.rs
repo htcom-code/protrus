@@ -1,0 +1,773 @@
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    extract::State,
+    http::{
+        HeaderMap, Request, StatusCode,
+        header::{HeaderName, HeaderValue},
+    },
+    response::Response,
+    routing::{any, get, post},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use hmac::{Hmac, Mac, digest::KeyInit};
+use protrus_core::{GenerationId, ModuleId, ObservedBinding, ObservedState, Revision};
+use protrus_runtime_wasm::{
+    async_component_host::{
+        AsyncDatabaseCapability, AsyncStreamBridgeRegistry, AsyncStreamBridgeService,
+        StreamProducerFuture, invoke_component_http_async, invoke_component_http_stream_async,
+    },
+    component_host::{BridgeFailure, HttpLimits, HttpRequest},
+    request_db::DbPolicy,
+    stream::{DEFAULT_STREAM_TOTAL_BYTES, StreamFailure, StreamProducer},
+};
+use protrus_runtime_worker::{
+    Hello, MutationCommand, MutationKind, MutationReply, PROTOCOL_VERSION, WorkerAgent,
+    WorkerIdentity, WorkerStreamChunkFrame, WorkerStreamCloseFrame, WorkerStreamCloseReply,
+    WorkerStreamFrameReceiver, WorkerStreamOpenFrame, WorkerStreamOpenReply, WorkerStreamReadFrame,
+    WorkerStreamReadReply, WorkerStreamSessionAccept, WorkerStreamSessionHello, transport,
+};
+use protrus_store_sqlx::PostgresExecutor;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    net::TcpListener,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
+
+struct RemoteStreamBridge {
+    socket: Arc<Mutex<std::os::unix::net::UnixStream>>,
+    module_id: ModuleId,
+    revision: Revision,
+    artifact_digest: String,
+}
+
+impl AsyncStreamBridgeService for RemoteStreamBridge {
+    fn open(&self, service: &str, version: &str, input: &[u8]) -> StreamProducerFuture<'_> {
+        let socket = self.socket.clone();
+        let module_id = self.module_id.clone();
+        let revision = self.revision.clone();
+        let artifact_digest = self.artifact_digest.clone();
+        let service = service.to_owned();
+        let version = version.to_owned();
+        let input = input.to_vec();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let mut random = [0_u8; 16];
+                getrandom::fill(&mut random).map_err(|error| BridgeFailure {
+                    code: "random_failed".into(),
+                    message: error.to_string(),
+                })?;
+                let stream_id = hex(&random);
+                let mut guard = socket.lock().map_err(|_| BridgeFailure {
+                    code: "stream_lock".into(),
+                    message: "stream socket lock poisoned".into(),
+                })?;
+                transport::write_frame(
+                    &mut *guard,
+                    &WorkerStreamOpenFrame {
+                        stream_id: stream_id.clone(),
+                        module_id,
+                        revision,
+                        artifact_digest,
+                        service,
+                        version,
+                        input,
+                    },
+                )
+                .map_err(|error| BridgeFailure {
+                    code: "stream_transport".into(),
+                    message: error.to_string(),
+                })?;
+                let reply: WorkerStreamOpenReply =
+                    transport::read_frame(&mut *guard).map_err(|error| BridgeFailure {
+                        code: "stream_transport".into(),
+                        message: error.to_string(),
+                    })?;
+                if reply.stream_id != stream_id || !reply.accepted {
+                    return Err(BridgeFailure {
+                        code: reply.error_code.unwrap_or_else(|| "stream_rejected".into()),
+                        message: reply
+                            .error_message
+                            .unwrap_or_else(|| "host rejected stream".into()),
+                    });
+                }
+                let receiver =
+                    WorkerStreamFrameReceiver::new(stream_id.clone(), DEFAULT_STREAM_TOTAL_BYTES)
+                        .map_err(|error| BridgeFailure {
+                        code: "stream_protocol".into(),
+                        message: error.to_string(),
+                    })?;
+                drop(guard);
+                Ok(Box::new(RemoteStreamProducer {
+                    socket,
+                    stream_id,
+                    receiver,
+                    closed: false,
+                }) as Box<dyn StreamProducer>)
+            })
+            .await
+            .map_err(|error| BridgeFailure {
+                code: "stream_task".into(),
+                message: error.to_string(),
+            })?
+        })
+    }
+}
+
+struct RemoteStreamProducer {
+    socket: Arc<Mutex<std::os::unix::net::UnixStream>>,
+    stream_id: String,
+    receiver: WorkerStreamFrameReceiver,
+    closed: bool,
+}
+
+impl StreamProducer for RemoteStreamProducer {
+    fn read(&mut self, credit: usize) -> Result<Option<Vec<u8>>, StreamFailure> {
+        let credit = u32::try_from(credit).map_err(|_| StreamFailure {
+            code: "invalid_credit",
+            message: "stream credit exceeds protocol limit".into(),
+        })?;
+        let mut socket = self.socket.lock().map_err(|_| StreamFailure {
+            code: "stream_lock",
+            message: "stream socket lock poisoned".into(),
+        })?;
+        transport::write_frame(
+            &mut *socket,
+            &WorkerStreamReadFrame {
+                stream_id: self.stream_id.clone(),
+                credit,
+            },
+        )
+        .map_err(|error| StreamFailure {
+            code: "stream_transport",
+            message: error.to_string(),
+        })?;
+        let reply: WorkerStreamReadReply =
+            transport::read_frame(&mut *socket).map_err(|error| StreamFailure {
+                code: "stream_transport",
+                message: error.to_string(),
+            })?;
+        if reply.stream_id != self.stream_id {
+            return Err(StreamFailure {
+                code: "stream_protocol",
+                message: "stream identity mismatch".into(),
+            });
+        }
+        if reply.error_code.is_some() || reply.error_message.is_some() {
+            return Err(StreamFailure {
+                code: "remote_error",
+                message: reply
+                    .error_message
+                    .unwrap_or_else(|| "host reported a stream error".into()),
+            });
+        }
+        let frame = WorkerStreamChunkFrame {
+            stream_id: reply.stream_id,
+            sequence: reply.sequence,
+            bytes: reply.bytes,
+            eof: reply.eof,
+        };
+        let eof = self
+            .receiver
+            .accept(credit, frame.clone())
+            .map_err(|error| StreamFailure {
+                code: "stream_protocol",
+                message: error.to_string(),
+            })?;
+        if eof { Ok(None) } else { Ok(Some(frame.bytes)) }
+    }
+
+    fn close(&mut self) -> Result<(), StreamFailure> {
+        if self.closed {
+            return Ok(());
+        }
+        let mut socket = self.socket.lock().map_err(|_| StreamFailure {
+            code: "stream_lock",
+            message: "stream socket lock poisoned".into(),
+        })?;
+        transport::write_frame(
+            &mut *socket,
+            &WorkerStreamCloseFrame {
+                stream_id: self.stream_id.clone(),
+            },
+        )
+        .map_err(|error| StreamFailure {
+            code: "stream_transport",
+            message: error.to_string(),
+        })?;
+        let reply: WorkerStreamCloseReply =
+            transport::read_frame(&mut *socket).map_err(|error| StreamFailure {
+                code: "stream_transport",
+                message: error.to_string(),
+            })?;
+        if reply.stream_id != self.stream_id || !reply.closed {
+            return Err(StreamFailure {
+                code: "stream_protocol",
+                message: "host did not close stream".into(),
+            });
+        }
+        self.closed = true;
+        Ok(())
+    }
+}
+
+const MAX_HTTP_BODY: usize = 1024 * 1024;
+const MAX_ADMIN_BODY: usize = 64 * 1024;
+const STATE_ABSENT: u8 = 0;
+const STATE_PREPARING: u8 = 1;
+const STATE_ACTIVE: u8 = 2;
+
+#[derive(Deserialize)]
+struct WorkerDatabaseCredentials {
+    scope: String,
+    url: String,
+    username: String,
+    password: String,
+}
+
+#[derive(Clone)]
+struct WorkerHttpState {
+    component: Arc<[u8]>,
+    component_abi_version: u32,
+    active: Arc<AtomicBool>,
+    database: Option<AsyncDatabaseCapability>,
+    stream_bridges: AsyncStreamBridgeRegistry,
+    admin: Option<Arc<WorkerAdminState>>,
+}
+
+struct WorkerAdminState {
+    secret: Vec<u8>,
+    module_id: ModuleId,
+    revision: Revision,
+    lifecycle: Arc<AtomicU8>,
+    active: Arc<AtomicBool>,
+    nonces: std::sync::Mutex<BTreeMap<String, u64>>,
+}
+
+impl WorkerAdminState {
+    fn verify(&self, headers: &HeaderMap, body: &[u8]) -> bool {
+        let Some(timestamp) = headers
+            .get("X-Protean-Bridge-Ts")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+        else {
+            return false;
+        };
+        let Some(nonce) = headers
+            .get("X-Protean-Bridge-Nonce")
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty() && value.len() <= 128)
+        else {
+            return false;
+        };
+        let Some(signature) = headers
+            .get("X-Protean-Bridge-Sig")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| STANDARD.decode(value).ok())
+        else {
+            return false;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis() as u64);
+        if now.abs_diff(timestamp) > 30_000 {
+            return false;
+        }
+        let mut mac = match Hmac::<sha2::Sha256>::new_from_slice(&self.secret) {
+            Ok(mac) => mac,
+            Err(_) => return false,
+        };
+        mac.update(format!("{timestamp}\n{nonce}\n").as_bytes());
+        mac.update(body);
+        if mac.verify_slice(&signature).is_err() {
+            return false;
+        }
+        let Ok(mut nonces) = self.nonces.lock() else {
+            return false;
+        };
+        nonces.retain(|_, expiry| *expiry >= now);
+        if nonces.contains_key(nonce) {
+            return false;
+        }
+        nonces.insert(nonce.to_owned(), now.saturating_add(30_000));
+        true
+    }
+
+    fn mutate(&self, command: MutationCommand) -> MutationReply {
+        let (observed_state, outcome) =
+            if command.module_id != self.module_id || command.revision != self.revision {
+                (ObservedState::Degraded, "worker identity mismatch")
+            } else {
+                match command.kind {
+                    MutationKind::Prepare => {
+                        self.lifecycle.store(STATE_PREPARING, Ordering::Release);
+                        self.active.store(false, Ordering::Release);
+                        (ObservedState::Preparing, "prepared")
+                    }
+                    MutationKind::Verify
+                        if self.lifecycle.load(Ordering::Acquire) == STATE_PREPARING =>
+                    {
+                        (ObservedState::Preparing, "verified")
+                    }
+                    MutationKind::Activate
+                        if self.lifecycle.load(Ordering::Acquire) == STATE_PREPARING =>
+                    {
+                        self.lifecycle.store(STATE_ACTIVE, Ordering::Release);
+                        self.active.store(true, Ordering::Release);
+                        (ObservedState::Active, "active")
+                    }
+                    MutationKind::Drain => {
+                        self.lifecycle.store(STATE_PREPARING, Ordering::Release);
+                        self.active.store(false, Ordering::Release);
+                        (ObservedState::Draining, "draining")
+                    }
+                    MutationKind::Stop => {
+                        self.lifecycle.store(STATE_ABSENT, Ordering::Release);
+                        self.active.store(false, Ordering::Release);
+                        (ObservedState::Absent, "stopped")
+                    }
+                    _ => (ObservedState::Degraded, "invalid lifecycle order"),
+                }
+            };
+        MutationReply {
+            operation_id: command.operation_id,
+            observed_state,
+            retryable: false,
+            outcome: outcome.into(),
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let control_socket = env_path("PROTRUS_WORKER_CONTROL_SOCKET")?;
+    let artifact_directory = env_path("PROTRUS_WORKER_ARTIFACT_DIRECTORY")?;
+    let module_id = ModuleId::parse(env_required("PROTRUS_WORKER_MODULE_ID")?)?;
+    let revision = Revision(env_required("PROTRUS_WORKER_REVISION")?.parse()?);
+    let artifact_digest = env_required("PROTRUS_WORKER_ARTIFACT_DIGEST")?;
+    let expected_component_digest = env_required("PROTRUS_WORKER_COMPONENT_DIGEST")?;
+    let component_abi_version: u32 =
+        env_required("PROTRUS_WORKER_COMPONENT_ABI_VERSION")?.parse()?;
+    let granted_capabilities: BTreeSet<String> =
+        serde_json::from_str(&env_required("PROTRUS_WORKER_GRANTED_CAPABILITIES")?)?;
+    let dependency_generations: Vec<GenerationId> =
+        serde_json::from_str(&env_required("PROTRUS_WORKER_DEPENDENCY_GENERATIONS")?)?;
+    let http_port = env::var("PROTRUS_WORKER_HTTP_PORT")
+        .ok()
+        .map(|value| value.parse::<u16>())
+        .transpose()?;
+    let admin_secret = match std::fs::read("/etc/protrus/control-secret") {
+        Ok(secret) if !secret.is_empty() => Some(secret),
+        Ok(_) => return Err("worker control secret file is empty".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && http_port.is_none() => None,
+        Err(error) => return Err(error.into()),
+    };
+    let database_credentials = match env::var_os("PROTRUS_WORKER_DATABASE_CREDENTIAL_FILE") {
+        Some(path) => {
+            let credentials: WorkerDatabaseCredentials =
+                serde_json::from_slice(&std::fs::read(path)?)?;
+            if Some(credentials.scope.as_str())
+                != env::var("PROTRUS_WORKER_DATABASE_SCOPE").ok().as_deref()
+                || credentials.url.is_empty()
+                || credentials.username.is_empty()
+                || credentials.username != credentials.scope
+                || credentials.password.is_empty()
+            {
+                return Err("worker database credential scope or fields are invalid".into());
+            }
+            Some(credentials)
+        }
+        None => None,
+    };
+    let has_db_capability = granted_capabilities.contains("db");
+    if has_db_capability && database_credentials.is_none() {
+        return Err("worker db capability requires a scoped credential document".into());
+    }
+    let database = if has_db_capability {
+        let credentials =
+            database_credentials.expect("db capability credential presence was checked above");
+        let mut options: PgConnectOptions = credentials.url.parse()?;
+        options = options
+            .username(&credentials.username)
+            .password(&credentials.password);
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect_lazy_with(options);
+        let executor = Arc::new(PostgresExecutor::new(BTreeMap::from([(
+            credentials.scope.clone(),
+            pool,
+        )])));
+        Some(AsyncDatabaseCapability::new(
+            executor,
+            DbPolicy {
+                allowed_scopes: BTreeSet::from([credentials.scope]),
+                ..DbPolicy::default()
+            },
+        ))
+    } else {
+        None
+    };
+    let component_bytes = std::fs::read(artifact_directory.join("component.wasm"))?;
+    let actual_component_digest = format!("sha256:{}", hex(&Sha256::digest(&component_bytes)));
+    if actual_component_digest != expected_component_digest {
+        return Err("materialized component digest does not match the signed artifact".into());
+    }
+    let component: Arc<[u8]> = component_bytes.into();
+    match component_abi_version {
+        1 => protrus_runtime_wasm::async_component_host::preflight_async_component(&component),
+        2 => {
+            protrus_runtime_wasm::async_component_host::preflight_http_stream_component(&component)
+        }
+        other => Err(format!("unsupported component ABI version {other}")),
+    }
+    .map_err(|error| format!("worker component preflight failed: {error}"))?;
+    let stream_bridges = if component_abi_version == 2 {
+        let socket_path = env_path("PROTRUS_WORKER_STREAM_SOCKET")?;
+        let mut socket = std::os::unix::net::UnixStream::connect(socket_path)?;
+        socket.set_read_timeout(Some(Duration::from_secs(32)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+        transport::write_frame(
+            &mut socket,
+            &WorkerStreamSessionHello {
+                module_id: module_id.clone(),
+                revision: revision.clone(),
+                artifact_digest: artifact_digest.clone(),
+            },
+        )?;
+        let accepted: WorkerStreamSessionAccept = transport::read_frame(&mut socket)?;
+        if !accepted.accepted {
+            return Err(accepted
+                .error_message
+                .unwrap_or_else(|| "host rejected stream session".into())
+                .into());
+        }
+        let registry = AsyncStreamBridgeRegistry::default();
+        registry
+            .register_forwarder(Arc::new(RemoteStreamBridge {
+                socket: Arc::new(Mutex::new(socket)),
+                module_id: module_id.clone(),
+                revision: revision.clone(),
+                artifact_digest: artifact_digest.clone(),
+            }))
+            .map_err(|error| error.to_string())?;
+        registry
+    } else {
+        AsyncStreamBridgeRegistry::default()
+    };
+
+    let bind_address = match http_port {
+        Some(port) => std::net::SocketAddr::from(([0, 0, 0, 0], port)),
+        None => std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+    };
+    let http_listener = TcpListener::bind(bind_address)?;
+    http_listener.set_nonblocking(true)?;
+    let endpoint = http_listener.local_addr()?;
+    let endpoint_text = endpoint.to_string();
+    let control_listener = if http_port.is_none() {
+        Some(bind_control_socket(&control_socket)?)
+    } else {
+        None
+    };
+    let mut nonce = [0_u8; 32];
+    getrandom::fill(&mut nonce)?;
+    let runtime_id = format!("worker-{}-{}", std::process::id(), hex(&nonce[..8]));
+    let identity = WorkerIdentity {
+        hello: Hello {
+            protocol_version: PROTOCOL_VERSION,
+            worker_build_digest: format!("protrus-runtime-worker/{}", env!("CARGO_PKG_VERSION")),
+            runtime_id,
+            supported_component_abi_versions: BTreeSet::from([component_abi_version]),
+            supported_capabilities: granted_capabilities,
+            artifact_digest: artifact_digest.clone(),
+            resolved_dependency_generations: dependency_generations.clone(),
+            nonce: nonce.to_vec(),
+        },
+        observed_binding: ObservedBinding {
+            artifact_digest: artifact_digest.clone(),
+            dependency_generations,
+        },
+        listening_endpoint: endpoint_text,
+    };
+    let agent = WorkerAgent::new(identity);
+    let lifecycle = Arc::new(AtomicU8::new(STATE_ABSENT));
+    let worker_lifecycle = lifecycle.clone();
+    let worker_active = Arc::new(AtomicBool::new(false));
+    let control_active = worker_active.clone();
+    let admin = admin_secret.map(|secret| {
+        Arc::new(WorkerAdminState {
+            secret,
+            module_id: module_id.clone(),
+            revision: revision.clone(),
+            lifecycle: lifecycle.clone(),
+            active: worker_active.clone(),
+            nonces: std::sync::Mutex::new(BTreeMap::new()),
+        })
+    });
+    let worker_module_id = module_id.clone();
+    let worker_revision = revision.clone();
+    let (control_done_tx, control_done_rx) = mpsc::channel();
+    if let Some(control_listener) = control_listener {
+        std::thread::spawn(move || {
+            let result = control_listener
+                .accept()
+                .map_err(|error| error.to_string())
+                .and_then(|(mut stream, _)| {
+                    let execute = move |command: MutationCommand| {
+                        let (state, outcome) = if command.module_id != worker_module_id
+                            || command.revision != worker_revision
+                        {
+                            (ObservedState::Degraded, "worker identity mismatch")
+                        } else {
+                            match command.kind {
+                                MutationKind::Prepare => {
+                                    worker_lifecycle.store(STATE_PREPARING, Ordering::Release);
+                                    (ObservedState::Preparing, "prepared")
+                                }
+                                MutationKind::Verify
+                                    if worker_lifecycle.load(Ordering::Acquire)
+                                        == STATE_PREPARING =>
+                                {
+                                    (ObservedState::Preparing, "verified")
+                                }
+                                MutationKind::Activate
+                                    if worker_lifecycle.load(Ordering::Acquire)
+                                        == STATE_PREPARING =>
+                                {
+                                    worker_lifecycle.store(STATE_ACTIVE, Ordering::Release);
+                                    control_active.store(true, Ordering::Release);
+                                    (ObservedState::Active, "active")
+                                }
+                                MutationKind::Drain => {
+                                    worker_lifecycle.store(STATE_PREPARING, Ordering::Release);
+                                    control_active.store(false, Ordering::Release);
+                                    (ObservedState::Draining, "draining")
+                                }
+                                MutationKind::Stop => {
+                                    worker_lifecycle.store(STATE_ABSENT, Ordering::Release);
+                                    control_active.store(false, Ordering::Release);
+                                    (ObservedState::Absent, "stopped")
+                                }
+                                _ => (ObservedState::Degraded, "invalid lifecycle order"),
+                            }
+                        };
+                        MutationReply {
+                            operation_id: command.operation_id,
+                            observed_state: state,
+                            retryable: false,
+                            outcome: outcome.into(),
+                        }
+                    };
+                    agent
+                        .serve(&mut stream, execute)
+                        .map_err(|error| error.to_string())
+                });
+            let _ = control_done_tx.send(result);
+        });
+    }
+
+    let app = Router::new()
+        .route("/__admin/health", get(handle_admin_health))
+        .route("/__admin/mutation", post(handle_admin_mutation))
+        .fallback(any(handle_http))
+        .with_state(WorkerHttpState {
+            component,
+            component_abi_version,
+            active: worker_active.clone(),
+            database,
+            stream_bridges,
+            admin,
+        });
+    let bound = tokio::net::TcpListener::from_std(http_listener)?;
+    let server = axum::serve(bound, app);
+    if http_port.is_some() {
+        tokio::select! {
+            result = server => result?,
+            _ = tokio::signal::ctrl_c() => {},
+        }
+    } else {
+        tokio::select! {
+            result = server => result?,
+            _ = tokio::signal::ctrl_c() => {},
+            result = tokio::task::spawn_blocking(move || control_done_rx.recv()) => {
+                match result? {
+                    Ok(Ok(())) => {},
+                    Ok(Err(error)) => return Err(error.into()),
+                    Err(_) => return Err("worker control session ended unexpectedly".into()),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn handle_http(State(state): State<WorkerHttpState>, request: Request<Body>) -> Response {
+    if !state.active.load(Ordering::Acquire) {
+        return response(StatusCode::SERVICE_UNAVAILABLE, Vec::new(), Vec::new());
+    }
+    let method = request.method().as_str().to_owned();
+    let (parts, body) = request.into_parts();
+    let body = match to_bytes(body, MAX_HTTP_BODY).await {
+        Ok(body) => body.to_vec(),
+        Err(_) => return response(StatusCode::PAYLOAD_TOO_LARGE, Vec::new(), Vec::new()),
+    };
+    let headers = header_pairs(&parts.headers);
+    let http_request = HttpRequest {
+        method,
+        path: parts.uri.path().to_owned(),
+        headers,
+        body,
+    };
+    let result = if state.component_abi_version == 2 {
+        let host = match state.stream_bridges.invocation_host(
+            protrus_runtime_wasm::component_host::CancellationToken::default(),
+            std::time::Instant::now() + Duration::from_secs(30),
+            DEFAULT_STREAM_TOTAL_BYTES,
+        ) {
+            Ok(host) => host,
+            Err(_) => return response(StatusCode::INTERNAL_SERVER_ERROR, Vec::new(), Vec::new()),
+        };
+        invoke_component_http_stream_async(
+            &state.component,
+            http_request,
+            HttpLimits {
+                max_request_body: MAX_HTTP_BODY,
+                max_response_body: MAX_HTTP_BODY,
+            },
+            10_000_000,
+            host,
+        )
+        .await
+    } else {
+        invoke_component_http_async(
+            &state.component,
+            http_request,
+            HttpLimits {
+                max_request_body: MAX_HTTP_BODY,
+                max_response_body: MAX_HTTP_BODY,
+            },
+            10_000_000,
+            Some(Duration::from_secs(30)),
+            protrus_runtime_wasm::component_host::CancellationToken::default(),
+            state.database.as_ref(),
+            None,
+        )
+        .await
+    };
+    match result {
+        Ok(output) => response(
+            StatusCode::from_u16(output.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            output.headers,
+            output.body,
+        ),
+        Err(_) => response(StatusCode::INTERNAL_SERVER_ERROR, Vec::new(), Vec::new()),
+    }
+}
+
+async fn handle_admin_health() -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/plain; charset=utf-8")
+        .header("content-length", "2")
+        .body(Body::from("ok"))
+        .expect("static health response is valid")
+}
+
+async fn handle_admin_mutation(
+    State(state): State<WorkerHttpState>,
+    request: Request<Body>,
+) -> Response {
+    let Some(admin) = state.admin else {
+        return response(StatusCode::NOT_FOUND, Vec::new(), Vec::new());
+    };
+    let (parts, body) = request.into_parts();
+    let body = match to_bytes(body, MAX_ADMIN_BODY).await {
+        Ok(body) => body,
+        Err(_) => return response(StatusCode::PAYLOAD_TOO_LARGE, Vec::new(), Vec::new()),
+    };
+    if !admin.verify(&parts.headers, &body) {
+        return response(StatusCode::UNAUTHORIZED, Vec::new(), Vec::new());
+    }
+    let command: MutationCommand = match serde_json::from_slice(&body) {
+        Ok(command) => command,
+        Err(_) => return response(StatusCode::BAD_REQUEST, Vec::new(), Vec::new()),
+    };
+    let reply = admin.mutate(command);
+    let encoded = match serde_json::to_vec(&reply) {
+        Ok(encoded) => encoded,
+        Err(_) => return response(StatusCode::INTERNAL_SERVER_ERROR, Vec::new(), Vec::new()),
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .header("content-length", encoded.len())
+        .body(Body::from(encoded))
+        .expect("serialized mutation response is valid")
+}
+
+fn response(status: StatusCode, headers: Vec<(String, String)>, body: Vec<u8>) -> Response {
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = status;
+    for (name, value) in headers {
+        if let (Ok(name), Ok(value)) = (HeaderName::try_from(name), HeaderValue::try_from(value)) {
+            response.headers_mut().append(name, value);
+        }
+    }
+    response
+}
+
+fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.as_str().to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+fn bind_control_socket(
+    path: &PathBuf,
+) -> Result<std::os::unix::net::UnixListener, Box<dyn std::error::Error>> {
+    if path.exists() {
+        return Err(format!(
+            "worker control socket path already exists: {}",
+            path.display()
+        )
+        .into());
+    }
+    let listener = std::os::unix::net::UnixListener::bind(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(listener)
+}
+
+fn env_required(name: &str) -> Result<String, Box<dyn std::error::Error>> {
+    env::var(name).map_err(|_| format!("required worker setting {name} is missing").into())
+}
+
+fn env_path(name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let path = PathBuf::from(env_required(name)?);
+    if !path.is_absolute() {
+        return Err(format!("worker path {name} must be absolute").into());
+    }
+    Ok(path)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}

@@ -1,0 +1,5 @@
+package protrus:p2-echo@0.1.0;
+
+world echo {
+  export version: func() -> u32;
+}

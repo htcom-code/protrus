@@ -1,0 +1,38 @@
+[workspace]
+members = [
+  "crates/protrus-core",
+  "crates/protrus-artifact",
+  "crates/protrus-store-fs",
+  "crates/protrus-store-sqlx",
+  "crates/protrus-router",
+  "crates/protrus-gate",
+  "crates/protrus-testkit",
+  "crates/protrus-runtime-wasm",
+  "crates/protrus-runtime-worker",
+  "crates/protrus-runtime-oci",
+  "crates/protrus-host",
+  "crates/protrus-observe",
+  "crates/protrus-web",
+]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.97"
+license = "MPL-2.0"
+version = "0.1.0"
+
+[workspace.dependencies]
+arc-swap = "1.9.2"
+ed25519-dalek = "3.0.0"
+fs2 = "0.4.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+hmac = "0.13"
+base64 = "0.22"
+getrandom = "0.4"
+thiserror = "2.0"
+axum = "0.8.9"
+wasmtime = "38.0.4"
+wat = "1.243.0"

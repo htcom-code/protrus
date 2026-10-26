@@ -1,0 +1,65 @@
+# 25 — Module HTTP dispatch boundary
+
+## 1. source evidence
+
+Protean production source의 module request 경계는 다음과 같다.
+
+| Java source | confirmed behavior |
+| --- | --- |
+| `proxy/ReverseProxy.java` | registered exact module path만 dispatcher에 등록하고, request method·query·headers·body를 worker로 전달한다. response status·filtered headers·body를 되돌리며 worker failure는 502다. |
+| `dynamic/DynamicEndpointRegistrar.java` | in-process handler mapping의 module ownership과 hot-swap/unregister lifecycle을 관리한다. |
+| `runtime/RequestTraceFilter.java` | selected mapping pattern에서 module id를 찾고, status/latency/error/trace id를 `TraceStore`와 metrics에 기록한다. |
+
+Rust source의 현재 근거는 다음과 같다.
+
+| Rust source | confirmed behavior |
+| --- | --- |
+| `protrus-router::RouteRegistry` | `(method, exact path)` → immutable `RouteTarget` snapshot이며 `/platform`은 예약된다. |
+| `protrus-runtime-wasm::component_host` | bounded P2 `HttpRequest`/`HttpResponse`, header filtering, deadline/cancellation, trace adapter를 제공한다. |
+| `protrus-web` | `/platform` control-plane routes만 제공하며 module-serving fallback은 없다. |
+
+## 2. P2 dispatch contract
+
+P2 in-process component dispatch는 `RouteRegistry` snapshot에서 exact `(method, path)`를 resolve한다.
+일치하지 않으면 module runtime을 acquire하거나 trace를 만들지 않고 404를 반환한다. `RouteTarget`을 얻은 뒤에만
+해당 revision의 invocation handle을 acquire한다. 이 순서는 hot-swap에서 한 요청이 old 또는 new revision 하나만
+보게 하는 기존 ArcSwap invariant를 유지한다.
+
+request metadata는 method, URI path, repeated headers, bounded owned body, trace id, deadline으로 구성된다.
+query string은 Java proxy가 path에 보존하지만 P2 WIT request에는 field가 없다. 따라서 P2에서는 query를 path에
+합치지 않으며, query-aware WIT field가 versioned ABI로 도입될 때까지 guest에 전달하지 않는다. 이는 명시적
+non-parity다.
+
+## 3. response and error mapping
+
+| boundary result | HTTP result | trace reason |
+| --- | --- | --- |
+| route miss | 404 | none |
+| invocation deadline | 504 | `deadline` |
+| cancellation, queue, drain, fuel | 503 | corresponding stable phase |
+| component trap / ABI error | 500 | `invoke` |
+| request body/header policy error | 400 | `http` |
+
+response headers use the component host filtering policy. P2 body is bounded `Vec<u8>` ownership; Java's streamed
+proxy body behavior is deferred to the P7 stream resource contract, not silently emulated by buffering unbounded data.
+
+## 4. implementation order
+
+1. `ComponentInvocation` owns component bytes, `ModuleRecord`, HTTP/deadline policy and trace store. It uses
+   `invoke_component_http_traced`; each call receives a new cancellation group. `ComponentInvocationRegistry`
+   resolves only an exact `(module id, revision)` immutable target. This step is implemented.
+2. `component_dispatch_router` resolves immutable `RouteRegistry` before acquiring the exact revision invocation.
+   `router_with_component_dispatch` merges it beneath `/platform` control-plane routes. It bounds owned request
+   bodies and maps component errors to the status table above.
+3. `DeploymentService`의 opt-in `DataPlaneActivation`은 runtime activate 뒤·route publish 전에 새
+   revision target을 등록하고, old target은 drain 성공 뒤에만 제거한다. `ComponentDataPlaneActivation`은
+   signed artifact의 digest/module ID/revision binding으로 이를 구현한다. revision-keyed registry가
+   old/new target을 함께 보존하므로 요청은 route snapshot이 선택한 revision만 acquire한다. host가 service
+   construction 때 이 activation을 연결해야 한다. deployment→route→fallback replacement test는
+   revision fencing을 검증한다.
+4. Add request disconnect cancellation and P7 streaming only with versioned WIT and explicit ownership tests.
+
+The runtime has steps 1–2 and an ordered activation/drain hook. `ComponentDispatch` is the host composition helper:
+its `activation()` is attached to `DeploymentService`, and `router_for_service()` uses that same registry and the
+service's `RouteRegistry`. A production release still requires a real signed WIT component hot-swap integration
+test rather than the deterministic policy-rejection fixture.

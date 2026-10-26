@@ -194,9 +194,10 @@
         },
         {
           "name": "secrets",
-          "verdict": "partial",
-          "evidence": [],
-          "reason": "launcher clears inherited environment; running-process argv/env/error/trace scan absent"
+          "verdict": "pass",
+          "evidence": [
+            "signed_worker_deployment_composes_ready_endpoint_into_host_route_and_drains: the running worker's environment carries no host variables (launcher env_clear); this topology holds no other secret"
+          ]
         },
         {
           "name": "reconcile",
@@ -255,13 +256,12 @@
         },
         {
           "name": "secrets",
-          "verdict": "partial",
+          "verdict": "pass",
           "evidence": [
-            "owner-only credential file and password rotation",
-            "running host process argv/environment scan excludes provisioned password",
-            "REST module status response excludes the provisioned password"
-          ],
-          "reason": "config/error/trace channels and full runtime secret matrix remain unverified"
+            "signed_worker_postgres_scope_routes_and_reuses_data_after_host_restart: SecretScan: process argv/environment, every file under the state and artifact roots, and REST/MCP module listings exclude the scope password before and after rotation and the admin password; worker environment is cleared",
+            "failed_provisioning_does_not_echo_the_role_password: provisioning errors keep the SQLSTATE but drop the PL/pgSQL statement that carries the role password (real PostgreSQL, admin without CREATEROLE)",
+            "owner-only credential file; password rotation on host restart"
+          ]
         },
         {
           "name": "reconcile",
@@ -320,11 +320,11 @@
         },
         {
           "name": "secrets",
-          "verdict": "partial",
+          "verdict": "pass",
           "evidence": [
-            "Docker fixture checks args/env"
-          ],
-          "reason": "signed provisioning-off complete secret matrix absent"
+            "signed_oci_provisioning_off_keeps_sticky_route_and_reports_status: SecretScan: process argv/environment, every file under the state and artifact roots, and REST/MCP module listings, plus docker inspect and logs of host-launched containers, exclude the control secret",
+            "docker_fixture_completes_control_handshake_and_lifecycle: container args and environment carry no secret"
+          ]
         },
         {
           "name": "reconcile",
@@ -391,11 +391,11 @@
         },
         {
           "name": "secrets",
-          "verdict": "partial",
+          "verdict": "pass",
           "evidence": [
-            "secret absent from docker inspect, non-root read-only credential mount"
-          ],
-          "reason": "config/error/trace secret scan absent"
+            "signed_oci_postgres_scope_routes_and_reuses_data_after_host_restart: SecretScan: process argv/environment, every file under the state and artifact roots, and REST/MCP module listings, plus docker inspect and logs of host-launched containers, exclude the control secret, the admin password, and the scope password before and after rotation",
+            "scope credential is mounted read-only for a non-root worker; provisioning error redaction is shared with worker/on"
+          ]
         },
         {
           "name": "reconcile",

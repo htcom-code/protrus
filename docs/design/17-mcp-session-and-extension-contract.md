@@ -11,7 +11,9 @@ Protean source/test parity의 최소 transport 근거는 `POST /platform/mcp` JS
 bean과 endpoint를 함께 노출하지 않는다. 따라서 Protrus도 `/platform/mcp` 외 namespace나 활성화 기본값을
 임의로 추가하지 않는다. 현재 adapter slice는 이 transport boundary, stateless POST, single read-only tool,
 resources/prompts catalog까지만 다룬다. Rust에서는 `router_with_mcp(source, true)`로만 opt-in하며, 기존
-`router(source)`는 endpoint를 등록하지 않는다. 이 slice는 session 발급/검증, GET SSE replay, DELETE 종료까지
+`router(source)`는 endpoint를 등록하지 않는다. host 바이너리는 모든 `execution_mode`에서 부트스트랩
+`mcp_enabled`/`mcp_stdio`(Protean `mcp.enabled`/`mcp.stdio`, 기본 off)로 이를 켠다. tool 이름은 Protean과 같은
+`protean.*`이다. 이 slice는 session 발급/검증, GET SSE replay, DELETE 종료까지
 지원하며, read-only resources/prompts 기본 catalog도 제공한다. stdio, authorization metadata,
 subscriptions, progress/cancel은 아직 노출하지 않는다. 명시된
 `MCP-Protocol-Version` header는

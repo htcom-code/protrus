@@ -137,3 +137,84 @@ fn host_binary_defaults_to_oci_and_binds_its_listener_without_launching_a_worker
         thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// Starts the host binary on a free port and waits until it answers `GET /platform/modules`.
+fn start_host(directory: &TestDirectory, config: serde_json::Value) -> (ChildGuard, SocketAddr) {
+    let config_path = directory.0.join("bootstrap.json");
+    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address: SocketAddr = reservation.local_addr().unwrap();
+    drop(reservation);
+    let child = Command::new(env!("CARGO_BIN_EXE_protrus-host"))
+        .arg(&config_path)
+        .arg(address.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start production host binary");
+    let mut child = ChildGuard(child);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.0.try_wait().expect("poll host process") {
+            panic!("host process exited during startup: {status}");
+        }
+        if TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
+            return (child, address);
+        }
+        assert!(Instant::now() < deadline, "host listener did not start");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn post_mcp(address: SocketAddr, body: &str) -> String {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        stream,
+        "POST /platform/mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
+}
+
+fn async_wasm_config(directory: &TestDirectory, mcp_enabled: bool) -> serde_json::Value {
+    json!({
+        "execution_mode": "async-wasm",
+        "state_root": directory.0.join("state"),
+        "artifact_root": directory.0.join("artifacts"),
+        "trusted_signers_hex": {},
+        "mcp_enabled": mcp_enabled
+    })
+}
+
+#[test]
+fn mcp_is_off_by_default_and_mounted_with_protean_tool_names_when_enabled() {
+    const TOOLS_LIST: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+
+    let disabled = TestDirectory::new();
+    let (_host, address) = start_host(&disabled, async_wasm_config(&disabled, false));
+    let response = post_mcp(address, TOOLS_LIST);
+    assert!(
+        response.starts_with("HTTP/1.1 404"),
+        "MCP must stay unmounted unless mcp_enabled: {response}"
+    );
+
+    let enabled = TestDirectory::new();
+    let (_host, address) = start_host(&enabled, async_wasm_config(&enabled, true));
+    let response = post_mcp(address, TOOLS_LIST);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    for tool in [
+        "protean.list_modules",
+        "protean.deploy_module",
+        "protean.uninstall_module",
+    ] {
+        assert!(response.contains(tool), "tools/list lacks {tool}: {response}");
+    }
+    assert!(!response.contains("protrus."), "{response}");
+}

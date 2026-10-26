@@ -67,6 +67,14 @@ redeploy modules to create pairs under the new profile.
 host decides this, not the deploy request. Updates of an already active module
 are not parked, as in Protean.
 
+## MCP
+
+MCP is off by default in every `execution_mode`, as Protean's
+`protean.mcp.enabled` is. Set `mcp_enabled: true` to mount `POST
+/platform/mcp`; add `mcp_stdio: true` to also serve MCP on stdio (ignored unless
+`mcp_enabled` is on, matching `protean.mcp.stdio`). Both need a restart. Tool
+names are Protean's: `protean.list_modules`, `protean.deploy_module`, ….
+
 ## Crash and telemetry response
 
 `container_auto_restart` defaults to `false`, matching Protean's container

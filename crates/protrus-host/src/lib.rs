@@ -267,6 +267,16 @@ impl protrus_gate::DataPlaneActivation for AsyncWasmActivation {
             )?,
             version => return Err(format!("unsupported component ABI version {version}")),
         }
+        if let Some(scope) = artifact.bundle.manifest.scope.as_deref() {
+            // Java `InProcessIsolation.checkScope` rejects a scoped in-process module only under
+            // auto-provision. This topology never provisions, so the scope is inert: warn and
+            // keep serving, as Java does with auto-provision off.
+            eprintln!(
+                "{{\"event\":\"protrus_wasm_scope_ignored\",\"module_id\":{},\"scope\":{}}}",
+                json_string(record.module_id.as_str()),
+                json_string(scope)
+            );
+        }
         let requests_database = artifact
             .bundle
             .manifest

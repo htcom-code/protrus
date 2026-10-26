@@ -78,8 +78,8 @@
     {
       "backend": "wasm",
       "provisioning": "on",
-      "verdict": "blocked",
-      "source_revision": "e4c77fb",
+      "verdict": "partial",
+      "source_revision": "8be0c7a",
       "criteria": [
         {
           "name": "route",
@@ -107,16 +107,19 @@
         },
         {
           "name": "reconcile",
-          "verdict": "partial",
-          "reason": "explicit SQLite grant behavior is covered; Protean AP-on no-scope semantics are not"
+          "verdict": "pass",
+          "evidence": [
+            "explicit SQLite grant behavior is covered by database_grants_reject_unassigned_modules_and_unknown_scopes_and_shutdown_rolls_back",
+            "signed_scope_is_inert_on_the_wasm_topology: a signed scope deploys, serves, grants no database access, and emits protrus_wasm_scope_ignored (Java AP-off branch)"
+          ]
         },
         {
           "name": "legacy_scenario",
-          "verdict": "blocked",
-          "reason": "Rust explicit grants are not a verified equivalent of Protean in-process AP-on"
+          "verdict": "not_applicable",
+          "reason": "Java in-process AP-on routing cannot be configured: a Protrus host runs one execution_mode and async-wasm has no auto-provision mode (design 29 non-parity)"
         }
       ],
-      "reason": "Protean in-process AP-on binds no scope; Rust explicit SQLite grants do not establish that contract."
+      "reason": "Protean in-process AP-on is unreachable on the async-wasm topology (design 29 non-parity); REST/MCP/runtime reporting comparison remains"
     },
     {
       "backend": "worker",

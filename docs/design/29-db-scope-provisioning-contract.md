@@ -20,6 +20,16 @@ Both deployment compositions now expose library lifecycle operations: `open_data
 
 The PostgreSQL provisioner is exercised against a real Docker PostgreSQL 16 instance: schema-local create/read succeeds, `public` schema writes are denied, detach disables login, reprovision rotates the password while retaining data, and destroy removes access. Worker startup maps the credential document to a single-scope SQLx PostgreSQL pool and injects the request-bound `AsyncDatabaseCapability` only when the signed worker grant contains `db`. A Docker PostgreSQL integration now deploys a signed scoped worker, reads a row through its production HTTP route, reconstructs the host, confirms credential rotation, and reads the preserved row again. The OCI non-root Docker fixture reads the mounted scope credential, confirms the mount is read-only, and inspects that the secret is absent from args/env. A PostgreSQL-backed signed OCI route and restart fixture remain open.
 
+## Non-parity: in-process WASM never runs under auto-provision
+
+Java `InProcessIsolation.checkScope` rejects a module that declares a `scope` but is routed to in-process isolation, and only when `worker.db.auto-provision` is on. With auto-provision off it logs a warning and ignores the scope (`InProcessScopeGuardTest`). That check exists because one Java platform mixes isolation modes per module, so an AP-on platform can route a scoped module in-process.
+
+Protrus selects exactly one topology per host process (`execution_mode`: `oci`, `worker` or `async-wasm`). Only the worker and OCI topologies accept `database_provisioning`; `AsyncWasmBootstrapConfig` has no auto-provision mode. An AP-on host therefore never routes a module in-process, so the Java reject branch cannot be reached. The async-wasm topology follows the Java AP-off branch: activation accepts a signed `scope`, writes a `protrus_wasm_scope_ignored` structured event to stderr, and grants nothing from it. The module's database access still comes only from the host's `module_db_scopes` SQLite grants.
+
+- **User impact:** a scoped artifact deploys on async-wasm with the scope ignored, as on a Java AP-off platform. A single Protrus host cannot mix WASM modules with auto-provisioned worker/container modules; run separate hosts instead.
+- **Migration:** none for existing artifacts. Operators who relied on Java routing a module in-process and other modules to workers under one platform must split them across hosts.
+- **Verification:** `signed_scope_is_inert_on_the_wasm_topology` deploys a scoped artifact on async-wasm, serves its route, and confirms that the scope grants no database access. The backend matrix records WASM × AP-on as `not_applicable` for the Java in-process AP-on legacy scenario, because the topology cannot be configured that way.
+
 ## User impact and migration
 
 Existing manifests remain valid and have no scope. AP-off behavior is unchanged. AP-on worker/container deployments must add a signed `scope` and configure host PostgreSQL admin credentials and a private secret directory. Re-sign artifacts after adding the field. Existing preconfigured SQLite grants do not count as provisioned scopes. AP-on stays default-off, and in-process WASM does not adopt this behavior.

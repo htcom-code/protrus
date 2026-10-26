@@ -58,6 +58,15 @@ restart the host. Do not combine a new image digest with an old profile
 artifact. Existing workers remain pinned to their launch configuration;
 redeploy modules to create pairs under the new profile.
 
+## Approval gate
+
+`gate_approval_required` (default `false`) maps Protean's
+`protean.gate.approval.required`. When it is on, every install is stored as
+`pending_approval` and is not served until `POST
+/platform/modules/{id}/approve?approver=` promotes it; reject removes it. The
+host decides this, not the deploy request. Updates of an already active module
+are not parked, as in Protean.
+
 ## Crash and telemetry response
 
 `container_auto_restart` defaults to `false`, matching Protean's container

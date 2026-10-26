@@ -80,6 +80,9 @@ pub struct HostBootstrapConfig {
     pub trusted_signers_hex: BTreeMap<String, String>,
     #[serde(default)]
     pub database_provisioning: Option<DatabaseProvisioningBootstrapConfig>,
+    /// Protean `gate.approval.required`: installs wait as pending until approved. Default off.
+    #[serde(default)]
+    pub gate_approval_required: bool,
     #[serde(default)]
     pub identity: Option<HostIdentityBootstrapConfig>,
 }
@@ -191,6 +194,9 @@ pub struct AsyncWasmBootstrapConfig {
     /// Exact module ID to scopes granted to that module's revisions.
     #[serde(default)]
     pub module_db_scopes: BTreeMap<String, BTreeSet<String>>,
+    /// Protean `gate.approval.required`: installs wait as pending until approved. Default off.
+    #[serde(default)]
+    pub gate_approval_required: bool,
     #[serde(default)]
     pub identity: Option<HostIdentityBootstrapConfig>,
 }
@@ -402,6 +408,7 @@ impl AsyncWasmDeployment {
             )
             .with_data_plane_activation(activation),
         );
+        service.set_approval_required(config.gate_approval_required);
         let outcomes = service
             .reconcile_stored()
             .map_err(|error| format!("async Wasm startup reconcile failed: {error}"))?;
@@ -782,6 +789,7 @@ pub struct DockerOciBootstrap {
     pub resolver: VerifiedOciLaunchPolicy,
     trusted_signers: BTreeMap<String, VerifyingKey>,
     allowed_capabilities: BTreeSet<String>,
+    gate_approval_required: bool,
 }
 
 impl DockerOciBootstrap {
@@ -850,6 +858,7 @@ impl DockerOciBootstrap {
             resolver,
             trusted_signers,
             allowed_capabilities,
+            gate_approval_required: config.gate_approval_required,
         })
     }
 
@@ -877,6 +886,7 @@ impl DockerOciBootstrap {
             Arc::new(DependencyRegistry::default()),
             self.artifacts,
         ));
+        service.set_approval_required(self.gate_approval_required);
         DockerOciDeployment {
             service,
             factory,
@@ -979,6 +989,9 @@ pub struct WorkerProcessBootstrapConfig {
     pub trusted_signers_hex: BTreeMap<String, String>,
     #[serde(default)]
     pub database_provisioning: Option<DatabaseProvisioningBootstrapConfig>,
+    /// Protean `gate.approval.required`: installs wait as pending until approved. Default off.
+    #[serde(default)]
+    pub gate_approval_required: bool,
     #[serde(default)]
     pub identity: Option<HostIdentityBootstrapConfig>,
 }
@@ -1294,6 +1307,7 @@ impl WorkerProcessDeployment {
             Arc::new(DependencyRegistry::default()),
             artifacts,
         ));
+        service.set_approval_required(config.gate_approval_required);
         Ok(Self {
             service,
             factory,
@@ -2612,6 +2626,7 @@ mod tests {
             pair_watch_interval_ms: 1_000,
             trusted_signers_hex: BTreeMap::from([("test".into(), "zz".into())]),
             database_provisioning: None,
+            gate_approval_required: false,
             identity: None,
         };
         assert!(config.validate().unwrap_err().contains("absolute"));
@@ -2704,6 +2719,7 @@ mod tests {
                     .collect(),
             )]),
             database_provisioning: None,
+            gate_approval_required: false,
             identity: None,
         };
 

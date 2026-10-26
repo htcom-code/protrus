@@ -346,6 +346,25 @@ async fn signed_activation_failure_rolls_back_and_successful_revision_drains_old
 }
 
 #[tokio::test]
+async fn signed_scope_is_inert_on_the_wasm_topology() {
+    let directory = TestDirectory::new();
+    let key = SigningKey::from_bytes(&[29; 32]);
+    let deployment = AsyncWasmDeployment::from_config(config(&directory, &key)).unwrap();
+    let mut bundle = artifact(&key, "1", &[]).bundle;
+    bundle.manifest.scope = Some("tenant-a".into());
+    let scoped = SignedArtifact::sign(bundle, "host-test", &key).unwrap();
+    let mut request = deploy_request(scoped, 1, None, "scoped");
+    request.record.scope = Some("tenant-a".into());
+
+    deployment.deploy(request).unwrap();
+    let id = ModuleId::parse("hello").unwrap();
+    assert!(deployment.invocations.resolve(&id, &Revision(1)).is_some());
+    assert_eq!(get(deployment.router(), "/hello").await.0, StatusCode::OK);
+    // The scope grants nothing: the database route still has no host grant.
+    assert_ne!(get(deployment.router(), "/db").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn signed_wasm_provider_update_rebinds_dependent_route_automatically() {
     let key = SigningKey::from_bytes(&[24; 32]);
     for provisioning_on in [false, true] {

@@ -8,7 +8,7 @@ generation 자동 재결합과 재결합 실패 시 기존 binding·route 유지
 
 | Backend | Provisioning off | Provisioning on |
 | --- | --- | --- |
-| WASM | **partial** — propagation 통과; reporting, legacy scenario 미완료 | **partial** — propagation·reconcile 통과; in-process AP-on은 async-wasm topology에서 구성 불가라 legacy는 not_applicable(설계 29 non-parity); reporting 미완료 |
+| WASM | **partial** — propagation 통과; reporting, legacy scenario 미완료 | **skipped** — propagation·reconcile 통과; in-process AP-on은 async-wasm topology에서 구성 불가라 legacy는 not_applicable(설계 29 non-parity); reporting 미완료 |
 | Worker | **partial** — route·propagation·runtimeId reporting 통과; secret·legacy gate 미완료 | **partial** — PostgreSQL scope lifecycle·propagation·runtimeId reporting 통과; secret·legacy gate 미완료 |
 | OCI | **partial** — signed route와 sticky propagation 통과; OCI-off reporting·secret·legacy gate 미완료 | **partial** — PostgreSQL scope lifecycle·propagation·container runtimeId reporting 통과; secret·legacy gate 미완료 |
 

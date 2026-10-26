@@ -78,7 +78,7 @@
     {
       "backend": "wasm",
       "provisioning": "on",
-      "verdict": "partial",
+      "verdict": "skipped",
       "source_revision": "8be0c7a",
       "criteria": [
         {

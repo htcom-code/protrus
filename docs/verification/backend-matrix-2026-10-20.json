@@ -33,8 +33,8 @@
     {
       "backend": "wasm",
       "provisioning": "off",
-      "verdict": "partial",
-      "source_revision": "e4c77fb",
+      "verdict": "skipped",
+      "source_revision": "969a869",
       "criteria": [
         {
           "name": "route",
@@ -52,8 +52,10 @@
         },
         {
           "name": "reporting",
-          "verdict": "partial",
-          "reason": "active binding is persisted; REST/MCP/runtime cross-surface status was not compared"
+          "verdict": "pass",
+          "evidence": [
+            "async_wasm_status_reports_the_main_runtime_on_rest_and_mcp: REST /platform/modules/{id} and MCP protrus.list_modules return identical active artifact, dependency status, and in-process runtimeId main"
+          ]
         },
         {
           "name": "secrets",
@@ -78,8 +80,8 @@
     {
       "backend": "wasm",
       "provisioning": "on",
-      "verdict": "skipped",
-      "source_revision": "8be0c7a",
+      "verdict": "pass",
+      "source_revision": "969a869",
       "criteria": [
         {
           "name": "route",
@@ -97,8 +99,10 @@
         },
         {
           "name": "reporting",
-          "verdict": "skipped",
-          "reason": "no REST/MCP/runtime comparison"
+          "verdict": "pass",
+          "evidence": [
+            "async_wasm_status_reports_the_main_runtime_on_rest_and_mcp (granted SQLite db capability variant): REST and MCP return identical projections with runtimeId main"
+          ]
         },
         {
           "name": "secrets",
@@ -119,7 +123,7 @@
           "reason": "Java in-process AP-on routing cannot be configured: a Protrus host runs one execution_mode and async-wasm has no auto-provision mode (design 29 non-parity)"
         }
       ],
-      "reason": "Protean in-process AP-on is unreachable on the async-wasm topology (design 29 non-parity); REST/MCP/runtime reporting comparison remains"
+      "reason": "All criteria pass or are not applicable: secrets (no spawned process credentials) and legacy_scenario (Java in-process AP-on routing cannot be configured, design 29 non-parity)"
     },
     {
       "backend": "worker",
@@ -226,7 +230,7 @@
       "backend": "oci",
       "provisioning": "off",
       "verdict": "partial",
-      "source_revision": "e4c77fb",
+      "source_revision": "969a869",
       "criteria": [
         {
           "name": "route",
@@ -244,11 +248,11 @@
         },
         {
           "name": "reporting",
-          "verdict": "partial",
+          "verdict": "pass",
           "evidence": [
+            "signed_oci_postgres_scope_routes_and_reuses_data_after_host_restart: sticky OCI-off consumer reports a container runtimeId and identical REST/MCP projections",
             "signed worker control handshake and revision binding"
-          ],
-          "reason": "REST/MCP/runtime cross-surface comparison absent"
+          ]
         },
         {
           "name": "secrets",

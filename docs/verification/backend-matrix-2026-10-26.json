@@ -1,46 +1,46 @@
 {
   "schema_version": 1,
-  "source_revision": "89ea939",
-  "recorded_at_utc": "2026-10-26T04:14:17Z",
+  "source_revision": "9a83122",
+  "recorded_at_utc": "2026-10-26T05:42:45Z",
   "environment": "macos aarch64; rustc 1.97.1 (8bab26f4f 2026-07-14); Docker 29.8.2 linux/arm64",
   "fixture_digests": {
     "http_abi1": "sha256:ce66b83e48f8d247a0547f7be6499dea8d7533195b92e0b8132ea3ffc6a07164",
     "http_stream_abi2": "sha256:321eae877b13b849a92fba10625c7e20d86f00f46b6c5295e8b2ab2ac8260565"
   },
   "release_verdict": "blocked",
-  "release_reason": "Criteria from backend-matrix-2026-10-20.json; every cell re-ran its own tests. Not passing: Wasm/Off Skipped, Worker/Off Partial, Worker/On Partial, Oci/Off Partial, Oci/On Partial.",
+  "release_reason": "Criteria from backend-matrix-2026-10-26.json; every cell re-ran its own tests. Not passing: Wasm/Off Skipped, Worker/Off Skipped, Worker/On Skipped, Oci/Off Skipped, Oci/On Skipped.",
   "commands": [
     {
       "command": "cargo test --workspace --no-run",
       "result": "pass",
       "summary": "test targets built",
-      "started_at_utc": "2026-10-26T04:11:56Z",
-      "finished_at_utc": "2026-10-26T04:11:56Z",
-      "duration_ms": 601
+      "started_at_utc": "2026-10-26T05:42:01Z",
+      "finished_at_utc": "2026-10-26T05:42:05Z",
+      "duration_ms": 3257
     },
     {
       "command": "docker build -q -f poc/worker-container-fixture/Dockerfile.runtime .",
       "result": "pass",
       "summary": "worker image layers cached",
-      "started_at_utc": "2026-10-26T04:11:56Z",
-      "finished_at_utc": "2026-10-26T04:13:41Z",
-      "duration_ms": 104968
+      "started_at_utc": "2026-10-26T05:42:05Z",
+      "finished_at_utc": "2026-10-26T05:42:06Z",
+      "duration_ms": 1837
     },
     {
       "command": "docker build -q -f poc/worker-container-fixture/Dockerfile poc/worker-container-fixture",
       "result": "pass",
       "summary": "gateway image layers cached",
-      "started_at_utc": "2026-10-26T04:13:41Z",
-      "finished_at_utc": "2026-10-26T04:13:42Z",
-      "duration_ms": 995
+      "started_at_utc": "2026-10-26T05:42:06Z",
+      "finished_at_utc": "2026-10-26T05:42:08Z",
+      "duration_ms": 1244
     },
     {
       "command": "docker ps -a --format {{.Names}}",
       "result": "pass",
       "summary": "no fixture containers remained after the matrix run",
-      "started_at_utc": "2026-10-26T04:14:17Z",
-      "finished_at_utc": "2026-10-26T04:14:17Z",
-      "duration_ms": 24
+      "started_at_utc": "2026-10-26T05:42:45Z",
+      "finished_at_utc": "2026-10-26T05:42:45Z",
+      "duration_ms": 20
     }
   ],
   "cells": [
@@ -91,16 +91,16 @@
         }
       ],
       "reason": "Route and restart are proven; generation, cross-surface reporting and legacy scenario remain.",
-      "started_at_utc": "2026-10-26T04:13:42Z",
-      "finished_at_utc": "2026-10-26T04:13:46Z",
+      "started_at_utc": "2026-10-26T05:42:08Z",
+      "finished_at_utc": "2026-10-26T05:42:12Z",
       "commands": [
         {
           "command": "cargo test -p protrus-host --test async_host_composition -- --exact --include-ignored --test-threads=1 signed_activation_failure_rolls_back_and_successful_revision_drains_old_target signed_wasm_provider_update_rebinds_dependent_route_automatically_provisioning_off async_wasm_status_reports_the_main_runtime_on_rest_and_mcp_provisioning_off",
           "result": "pass",
           "summary": "3/3 named tests ran; all passed",
-          "started_at_utc": "2026-10-26T04:13:42Z",
-          "finished_at_utc": "2026-10-26T04:13:46Z",
-          "duration_ms": 3917
+          "started_at_utc": "2026-10-26T05:42:08Z",
+          "finished_at_utc": "2026-10-26T05:42:12Z",
+          "duration_ms": 4821
         }
       ]
     },
@@ -152,23 +152,23 @@
         }
       ],
       "reason": "All criteria pass or are not applicable: secrets (no spawned process credentials) and legacy_scenario (Java in-process AP-on routing cannot be configured, design 29 non-parity)",
-      "started_at_utc": "2026-10-26T04:13:46Z",
-      "finished_at_utc": "2026-10-26T04:13:50Z",
+      "started_at_utc": "2026-10-26T05:42:12Z",
+      "finished_at_utc": "2026-10-26T05:42:16Z",
       "commands": [
         {
           "command": "cargo test -p protrus-host --test async_host_composition -- --exact --include-ignored --test-threads=1 signed_scope_is_inert_on_the_wasm_topology database_grants_reject_unassigned_modules_and_unknown_scopes_and_shutdown_rolls_back bootstrap_rejects_module_scope_grants_without_a_registered_pool signed_wasm_provider_update_rebinds_dependent_route_automatically_provisioning_on async_wasm_status_reports_the_main_runtime_on_rest_and_mcp_provisioning_on",
           "result": "pass",
           "summary": "5/5 named tests ran; all passed",
-          "started_at_utc": "2026-10-26T04:13:46Z",
-          "finished_at_utc": "2026-10-26T04:13:50Z",
-          "duration_ms": 3470
+          "started_at_utc": "2026-10-26T05:42:12Z",
+          "finished_at_utc": "2026-10-26T05:42:16Z",
+          "duration_ms": 3420
         }
       ]
     },
     {
       "backend": "worker",
       "provisioning": "off",
-      "verdict": "partial",
+      "verdict": "skipped",
       "criteria": [
         {
           "name": "route",
@@ -214,23 +214,23 @@
         }
       ],
       "reason": "Signed route, generation fallback and restart pass; cross-surface reporting, full secrets and legacy consumer scenario remain.",
-      "started_at_utc": "2026-10-26T04:13:50Z",
-      "finished_at_utc": "2026-10-26T04:13:55Z",
+      "started_at_utc": "2026-10-26T05:42:16Z",
+      "finished_at_utc": "2026-10-26T05:42:22Z",
       "commands": [
         {
           "command": "cargo test -p protrus-host --test async_host_composition -- --exact --include-ignored --test-threads=1 signed_worker_deployment_composes_ready_endpoint_into_host_route_and_drains signed_worker_dependency_update_keeps_old_route_on_failed_consumer signed_worker_stream_component_reads_registered_host_service",
           "result": "pass",
           "summary": "3/3 named tests ran; all passed",
-          "started_at_utc": "2026-10-26T04:13:50Z",
-          "finished_at_utc": "2026-10-26T04:13:55Z",
-          "duration_ms": 5720
+          "started_at_utc": "2026-10-26T05:42:16Z",
+          "finished_at_utc": "2026-10-26T05:42:22Z",
+          "duration_ms": 5602
         }
       ]
     },
     {
       "backend": "worker",
       "provisioning": "on",
-      "verdict": "partial",
+      "verdict": "skipped",
       "criteria": [
         {
           "name": "route",
@@ -278,23 +278,31 @@
         }
       ],
       "reason": "PostgreSQL route and scope lifecycle pass; propagation, full reporting, secret and legacy criteria remain.",
-      "started_at_utc": "2026-10-26T04:13:55Z",
-      "finished_at_utc": "2026-10-26T04:14:02Z",
+      "started_at_utc": "2026-10-26T05:42:22Z",
+      "finished_at_utc": "2026-10-26T05:42:30Z",
       "commands": [
         {
           "command": "cargo test -p protrus-host --test async_host_composition -- --exact --include-ignored --test-threads=1 signed_worker_postgres_scope_routes_and_reuses_data_after_host_restart",
           "result": "pass",
           "summary": "1/1 named tests ran; all passed",
-          "started_at_utc": "2026-10-26T04:13:55Z",
-          "finished_at_utc": "2026-10-26T04:14:02Z",
-          "duration_ms": 6272
+          "started_at_utc": "2026-10-26T05:42:22Z",
+          "finished_at_utc": "2026-10-26T05:42:28Z",
+          "duration_ms": 6298
+        },
+        {
+          "command": "cargo test -p protrus-host --lib -- --exact --include-ignored --test-threads=1 db_scope::postgres_integration_tests::failed_provisioning_does_not_echo_the_role_password",
+          "result": "pass",
+          "summary": "1/1 named tests ran; all passed",
+          "started_at_utc": "2026-10-26T05:42:28Z",
+          "finished_at_utc": "2026-10-26T05:42:30Z",
+          "duration_ms": 2235
         }
       ]
     },
     {
       "backend": "oci",
       "provisioning": "off",
-      "verdict": "partial",
+      "verdict": "skipped",
       "criteria": [
         {
           "name": "route",
@@ -341,31 +349,31 @@
         }
       ],
       "reason": "Docker fixture covers control and lifecycle but the full signed provisioning-off matrix is incomplete.",
-      "started_at_utc": "2026-10-26T04:14:02Z",
-      "finished_at_utc": "2026-10-26T04:14:10Z",
+      "started_at_utc": "2026-10-26T05:42:30Z",
+      "finished_at_utc": "2026-10-26T05:42:38Z",
       "commands": [
         {
           "command": "cargo test -p protrus-runtime-oci --lib -- --exact --include-ignored --test-threads=1 tests::docker_fixture_completes_control_handshake_and_lifecycle",
           "result": "pass",
           "summary": "1/1 named tests ran; all passed",
-          "started_at_utc": "2026-10-26T04:14:02Z",
-          "finished_at_utc": "2026-10-26T04:14:06Z",
-          "duration_ms": 4799
+          "started_at_utc": "2026-10-26T05:42:30Z",
+          "finished_at_utc": "2026-10-26T05:42:35Z",
+          "duration_ms": 4768
         },
         {
           "command": "cargo test -p protrus-host --test async_host_composition -- --exact --include-ignored --test-threads=1 signed_oci_provisioning_off_keeps_sticky_route_and_reports_status",
           "result": "pass",
           "summary": "1/1 named tests ran; all passed",
-          "started_at_utc": "2026-10-26T04:14:06Z",
-          "finished_at_utc": "2026-10-26T04:14:10Z",
-          "duration_ms": 3805
+          "started_at_utc": "2026-10-26T05:42:35Z",
+          "finished_at_utc": "2026-10-26T05:42:38Z",
+          "duration_ms": 3373
         }
       ]
     },
     {
       "backend": "oci",
       "provisioning": "on",
-      "verdict": "partial",
+      "verdict": "skipped",
       "criteria": [
         {
           "name": "route",
@@ -412,16 +420,16 @@
         }
       ],
       "reason": "Signed PostgreSQL OCI route and scope lifecycle pass; propagation, complete reporting/secrets, and Java consumer scenario remain.",
-      "started_at_utc": "2026-10-26T04:14:10Z",
-      "finished_at_utc": "2026-10-26T04:14:17Z",
+      "started_at_utc": "2026-10-26T05:42:38Z",
+      "finished_at_utc": "2026-10-26T05:42:45Z",
       "commands": [
         {
           "command": "cargo test -p protrus-host --test async_host_composition -- --exact --include-ignored --test-threads=1 signed_oci_postgres_scope_routes_and_reuses_data_after_host_restart",
           "result": "pass",
           "summary": "1/1 named tests ran; all passed",
-          "started_at_utc": "2026-10-26T04:14:10Z",
-          "finished_at_utc": "2026-10-26T04:14:17Z",
-          "duration_ms": 6863
+          "started_at_utc": "2026-10-26T05:42:38Z",
+          "finished_at_utc": "2026-10-26T05:42:45Z",
+          "duration_ms": 7161
         }
       ]
     }

@@ -8,7 +8,7 @@ generation 자동 재결합과 재결합 실패 시 기존 binding·route 유지
 
 | Backend | Provisioning off | Provisioning on |
 | --- | --- | --- |
-| WASM | **partial** — propagation 통과; reporting, legacy scenario 미완료 | **blocked** — propagation 통과; Protean in-process AP-on scope 계약과 다른 release gate 미결 |
+| WASM | **partial** — propagation 통과; reporting, legacy scenario 미완료 | **partial** — propagation·reconcile 통과; in-process AP-on은 async-wasm topology에서 구성 불가라 legacy는 not_applicable(설계 29 non-parity); reporting 미완료 |
 | Worker | **partial** — route·propagation·runtimeId reporting 통과; secret·legacy gate 미완료 | **partial** — PostgreSQL scope lifecycle·propagation·runtimeId reporting 통과; secret·legacy gate 미완료 |
 | OCI | **partial** — signed route와 sticky propagation 통과; OCI-off reporting·secret·legacy gate 미완료 | **partial** — PostgreSQL scope lifecycle·propagation·container runtimeId reporting 통과; secret·legacy gate 미완료 |
 
@@ -27,4 +27,5 @@ observed dependency generation과 실제 route 응답이 유지되는지 확인�
 - `docker ps -a` fixture cleanup scan — 남은 OCI/PostgreSQL 테스트 컨테이너 없음.
 
 전체 release verdict는 아직 **blocked**다. 남은 gate는 WASM·OCI-off reporting coverage, config/error/trace까지 포함한 secret scan,
-Java consumer scenario 이식, WASM provisioning-on의 Protean scope 계약 결정, 셀별 실행 시간 자동 기록이다.
+Java consumer scenario 이식, 셀별 실행 시간 자동 기록이다. WASM provisioning-on의 scope 계약은 `8be0c7a`에서 Java AP-off
+parity(scope 무시 + 구조화 경고)로 결정했다.

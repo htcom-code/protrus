@@ -364,172 +364,179 @@ async fn signed_scope_is_inert_on_the_wasm_topology() {
     assert_ne!(get(deployment.router(), "/db").await.0, StatusCode::OK);
 }
 
-#[tokio::test]
-async fn signed_wasm_provider_update_rebinds_dependent_route_automatically() {
+async fn wasm_provider_update_rebinds_dependent_route(provisioning_on: bool) {
     let key = SigningKey::from_bytes(&[24; 32]);
-    for provisioning_on in [false, true] {
-        let directory = TestDirectory::new();
-        let mut bootstrap = config(&directory, &key);
-        if provisioning_on {
-            bootstrap.sqlite_scopes = BTreeMap::from([(
-                "test".into(),
-                format!("sqlite://{}", directory.0.join("test.sqlite").display()),
-            )]);
-            bootstrap.module_db_scopes =
-                BTreeMap::from([("hello".into(), BTreeSet::from(["test".into()]))]);
-        }
-        let deployment = AsyncWasmDeployment::from_config(bootstrap).unwrap();
-        let generation_one = GenerationId("sha256:wasm-library-one".into());
-        let generation_two = GenerationId("sha256:wasm-library-two".into());
-        let generation_three = GenerationId("sha256:wasm-library-three".into());
-        let signed = |id: &str, version: &str, path: &str| {
-            SignedArtifact::sign(
-                ArtifactBundle {
-                    manifest: ManifestV1 {
-                        api_version: "protrus/v1".into(),
-                        kind: "module".into(),
-                        id: ModuleId::parse(id).unwrap(),
-                        version: version.into(),
-                        component_abi_version: 1,
-                        scope: (provisioning_on && id == "hello").then(|| "test".into()),
-                        routes: vec![Route {
-                            method: "GET".into(),
-                            path: path.into(),
-                        }],
-                        capabilities: if provisioning_on && id == "hello" {
-                            vec!["db".into()]
-                        } else {
-                            vec![]
-                        },
-                    },
-                    files: BTreeMap::from([("component.wasm".into(), fixture().clone())]),
-                },
-                "host-test",
-                &key,
-            )
-            .unwrap()
-        };
-        let deploy = |artifact: SignedArtifact,
-                      id: &str,
-                      revision: u64,
-                      expected: Option<u64>,
-                      path: &str,
-                      dependencies: Vec<GenerationId>,
-                      provided: Option<GenerationId>,
-                      key: &str| {
-            let digest = artifact.bundle.digest().unwrap().0;
-            DeployRequest {
-                idempotency_key: key.into(),
-                expected_revision: expected.map(Revision),
-                record: ModuleRecord {
-                    module_id: ModuleId::parse(id).unwrap(),
-                    revision: Revision(revision),
-                    scope: (provisioning_on && id == "hello").then(|| "test".into()),
-                    artifact_digest: digest,
-                    dependency_generations: dependencies,
-                    provided_generation: provided,
-                    observed_binding: None,
-                    sticky_reason: None,
-                    routes: vec![],
-                    pending_cleanup: vec![],
-                    desired_state: DesiredState::Active,
-                    observed_state: ObservedState::Absent,
-                },
-                routes: vec![RouteKey::parse("GET", path).unwrap()],
-                signed_artifact: Some(artifact),
-            }
-        };
-
-        deployment
-            .deploy(deploy(
-                signed("library", "1", "/library"),
-                "library",
-                1,
-                None,
-                "/library",
-                vec![],
-                Some(generation_one.clone()),
-                "wasm-library-one",
-            ))
-            .unwrap();
-        deployment
-            .deploy(deploy(
-                signed("hello", "1", "/hello"),
-                "hello",
-                1,
-                None,
-                "/hello",
-                vec![generation_one],
-                None,
-                "wasm-consumer-one",
-            ))
-            .unwrap();
-        assert_eq!(
-            get(deployment.router(), "/hello").await,
-            (StatusCode::OK, b"GET /hello".to_vec())
-        );
-
-        deployment
-            .deploy(deploy(
-                signed("library", "2", "/library"),
-                "library",
-                2,
-                Some(1),
-                "/library",
-                vec![],
-                Some(generation_two.clone()),
-                "wasm-library-two",
-            ))
-            .unwrap();
-        let (status, body) = get(deployment.router(), "/platform/modules/hello").await;
-        assert_eq!(status, StatusCode::OK);
-        let consumer: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(
-            consumer["dependencyGenerations"],
-            serde_json::json!([generation_two])
-        );
-        assert_eq!(
-            get(deployment.router(), "/hello").await,
-            (StatusCode::OK, b"GET /hello".to_vec())
-        );
-
-        let consumer_status = |router: axum::Router| async move {
-            let (status, body) = get(router, "/platform/modules/hello").await;
-            assert_eq!(status, StatusCode::OK);
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
-        };
-        let before_failure = consumer_status(deployment.router()).await;
-        let artifact_digest = before_failure["artifactDigest"].as_str().unwrap();
-        let stored_artifact = directory
-            .0
-            .join("artifacts/artifacts")
-            .join(format!("{artifact_digest}.json"));
-        let artifact_bytes = std::fs::read(&stored_artifact).unwrap();
-        std::fs::write(&stored_artifact, b"corrupt signed artifact fixture").unwrap();
-        deployment
-            .deploy(deploy(
-                signed("library", "3", "/library"),
-                "library",
-                3,
-                Some(2),
-                "/library",
-                vec![],
-                Some(generation_three),
-                "wasm-library-three",
-            ))
-            .unwrap();
-        let sticky = consumer_status(deployment.router()).await;
-        assert_eq!(
-            sticky["dependencyGenerations"],
-            serde_json::json!([generation_two])
-        );
-        assert!(sticky["stickyReason"].as_str().is_some());
-        assert_eq!(
-            get(deployment.router(), "/hello").await,
-            (StatusCode::OK, b"GET /hello".to_vec())
-        );
-        std::fs::write(stored_artifact, artifact_bytes).unwrap();
+    let directory = TestDirectory::new();
+    let mut bootstrap = config(&directory, &key);
+    if provisioning_on {
+        bootstrap.sqlite_scopes = BTreeMap::from([(
+            "test".into(),
+            format!("sqlite://{}", directory.0.join("test.sqlite").display()),
+        )]);
+        bootstrap.module_db_scopes =
+            BTreeMap::from([("hello".into(), BTreeSet::from(["test".into()]))]);
     }
+    let deployment = AsyncWasmDeployment::from_config(bootstrap).unwrap();
+    let generation_one = GenerationId("sha256:wasm-library-one".into());
+    let generation_two = GenerationId("sha256:wasm-library-two".into());
+    let generation_three = GenerationId("sha256:wasm-library-three".into());
+    let signed = |id: &str, version: &str, path: &str| {
+        SignedArtifact::sign(
+            ArtifactBundle {
+                manifest: ManifestV1 {
+                    api_version: "protrus/v1".into(),
+                    kind: "module".into(),
+                    id: ModuleId::parse(id).unwrap(),
+                    version: version.into(),
+                    component_abi_version: 1,
+                    scope: (provisioning_on && id == "hello").then(|| "test".into()),
+                    routes: vec![Route {
+                        method: "GET".into(),
+                        path: path.into(),
+                    }],
+                    capabilities: if provisioning_on && id == "hello" {
+                        vec!["db".into()]
+                    } else {
+                        vec![]
+                    },
+                },
+                files: BTreeMap::from([("component.wasm".into(), fixture().clone())]),
+            },
+            "host-test",
+            &key,
+        )
+        .unwrap()
+    };
+    let deploy = |artifact: SignedArtifact,
+                  id: &str,
+                  revision: u64,
+                  expected: Option<u64>,
+                  path: &str,
+                  dependencies: Vec<GenerationId>,
+                  provided: Option<GenerationId>,
+                  key: &str| {
+        let digest = artifact.bundle.digest().unwrap().0;
+        DeployRequest {
+            idempotency_key: key.into(),
+            expected_revision: expected.map(Revision),
+            record: ModuleRecord {
+                module_id: ModuleId::parse(id).unwrap(),
+                revision: Revision(revision),
+                scope: (provisioning_on && id == "hello").then(|| "test".into()),
+                artifact_digest: digest,
+                dependency_generations: dependencies,
+                provided_generation: provided,
+                observed_binding: None,
+                sticky_reason: None,
+                routes: vec![],
+                pending_cleanup: vec![],
+                desired_state: DesiredState::Active,
+                observed_state: ObservedState::Absent,
+            },
+            routes: vec![RouteKey::parse("GET", path).unwrap()],
+            signed_artifact: Some(artifact),
+        }
+    };
+
+    deployment
+        .deploy(deploy(
+            signed("library", "1", "/library"),
+            "library",
+            1,
+            None,
+            "/library",
+            vec![],
+            Some(generation_one.clone()),
+            "wasm-library-one",
+        ))
+        .unwrap();
+    deployment
+        .deploy(deploy(
+            signed("hello", "1", "/hello"),
+            "hello",
+            1,
+            None,
+            "/hello",
+            vec![generation_one],
+            None,
+            "wasm-consumer-one",
+        ))
+        .unwrap();
+    assert_eq!(
+        get(deployment.router(), "/hello").await,
+        (StatusCode::OK, b"GET /hello".to_vec())
+    );
+
+    deployment
+        .deploy(deploy(
+            signed("library", "2", "/library"),
+            "library",
+            2,
+            Some(1),
+            "/library",
+            vec![],
+            Some(generation_two.clone()),
+            "wasm-library-two",
+        ))
+        .unwrap();
+    let (status, body) = get(deployment.router(), "/platform/modules/hello").await;
+    assert_eq!(status, StatusCode::OK);
+    let consumer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        consumer["dependencyGenerations"],
+        serde_json::json!([generation_two])
+    );
+    assert_eq!(
+        get(deployment.router(), "/hello").await,
+        (StatusCode::OK, b"GET /hello".to_vec())
+    );
+
+    let consumer_status = |router: axum::Router| async move {
+        let (status, body) = get(router, "/platform/modules/hello").await;
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+    };
+    let before_failure = consumer_status(deployment.router()).await;
+    let artifact_digest = before_failure["artifactDigest"].as_str().unwrap();
+    let stored_artifact = directory
+        .0
+        .join("artifacts/artifacts")
+        .join(format!("{artifact_digest}.json"));
+    let artifact_bytes = std::fs::read(&stored_artifact).unwrap();
+    std::fs::write(&stored_artifact, b"corrupt signed artifact fixture").unwrap();
+    deployment
+        .deploy(deploy(
+            signed("library", "3", "/library"),
+            "library",
+            3,
+            Some(2),
+            "/library",
+            vec![],
+            Some(generation_three),
+            "wasm-library-three",
+        ))
+        .unwrap();
+    let sticky = consumer_status(deployment.router()).await;
+    assert_eq!(
+        sticky["dependencyGenerations"],
+        serde_json::json!([generation_two])
+    );
+    assert!(sticky["stickyReason"].as_str().is_some());
+    assert_eq!(
+        get(deployment.router(), "/hello").await,
+        (StatusCode::OK, b"GET /hello".to_vec())
+    );
+    std::fs::write(stored_artifact, artifact_bytes).unwrap();
+}
+
+#[tokio::test]
+async fn signed_wasm_provider_update_rebinds_dependent_route_automatically_provisioning_off() {
+    wasm_provider_update_rebinds_dependent_route(false).await;
+}
+
+#[tokio::test]
+async fn signed_wasm_provider_update_rebinds_dependent_route_automatically_provisioning_on() {
+    wasm_provider_update_rebinds_dependent_route(true).await;
 }
 
 #[tokio::test]
@@ -1422,10 +1429,42 @@ fn signed_worker_postgres_scope_routes_and_reuses_data_after_host_restart() {
     restarted.destroy_database_scope("test").unwrap();
 }
 
-#[test]
-#[ignore = "builds production Linux worker image and requires Docker PostgreSQL"]
-fn signed_oci_postgres_scope_routes_and_reuses_data_after_host_restart() {
-    use std::{os::unix::fs::PermissionsExt, sync::Arc};
+struct OciDockerCleanup {
+    network: String,
+    postgres: String,
+    worker: String,
+    gateway: String,
+}
+
+impl Drop for OciDockerCleanup {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["rm", "-f", &self.postgres, &self.worker, &self.gateway])
+            .output();
+        let _ = Command::new("docker")
+            .args(["network", "rm", &self.network])
+            .output();
+    }
+}
+
+/// Shared Docker setup for the two OCI matrix cells: signed worker and gateway images, an
+/// internal network, the gateway profile, and host config. PostgreSQL starts only for the
+/// auto-provisioning cell, so each cell's run time is its own.
+struct OciFixture {
+    directory: TestDirectory,
+    nonce: String,
+    module_id: ModuleId,
+    key: SigningKey,
+    profile: SignedArtifact,
+    config: HostBootstrapConfig,
+    postgres_port: Option<String>,
+    _cleanup: OciDockerCleanup,
+    _control_guard: SocketDirectory,
+}
+
+fn oci_fixture(with_postgres: bool) -> OciFixture {
+    use std::os::unix::fs::PermissionsExt;
+
 
     let directory = TestDirectory::new();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1485,70 +1524,59 @@ fn signed_oci_postgres_scope_routes_and_reuses_data_after_host_restart() {
             .unwrap()
             .success()
     );
-    struct DockerCleanup {
-        network: String,
-        postgres: String,
-        worker: String,
-        gateway: String,
-    }
-    impl Drop for DockerCleanup {
-        fn drop(&mut self) {
-            let _ = Command::new("docker")
-                .args(["rm", "-f", &self.postgres, &self.worker, &self.gateway])
-                .output();
-            let _ = Command::new("docker")
-                .args(["network", "rm", &self.network])
-                .output();
-        }
-    }
     let pg_name = format!("protrus-pg-{nonce}");
-    let _cleanup = DockerCleanup {
+    let cleanup = OciDockerCleanup {
         network: network.clone(),
         postgres: pg_name.clone(),
         worker: worker_container.clone(),
         gateway: gateway_container,
     };
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = reservation.local_addr().unwrap().port().to_string();
-    drop(reservation);
-    let published_port = format!("127.0.0.1:{port}:{port}");
-    let postgres_port = format!("port={port}");
-    let pg = Command::new("docker")
-        .args([
-            "run",
-            "-d",
-            "--rm",
-            "--name",
-            &pg_name,
-            "-e",
-            "POSTGRES_PASSWORD=protrus-test-admin",
-            "-p",
-            &published_port,
-            "postgres:16-alpine",
-            "postgres",
-            "-c",
-            &postgres_port,
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        pg.status.success(),
-        "{}",
-        String::from_utf8_lossy(&pg.stderr)
-    );
-    assert!(
-        Command::new("docker")
-            .args(["network", "connect", "--alias", "pg", &network, &pg_name])
-            .status()
-            .unwrap()
-            .success()
-    );
-    let database_url = format!("postgres://127.0.0.1:{port}/postgres");
-    for attempt in 0..40 {
-        if postgres::Client::connect(&format!("host=127.0.0.1 port={port} user=postgres password=protrus-test-admin dbname=postgres"), postgres::NoTls).is_ok() { break; }
-        assert!(attempt < 39, "PostgreSQL did not become ready");
-        std::thread::sleep(Duration::from_millis(250));
-    }
+    // Only the auto-provisioning cell needs a database; the AP-off cell runs without one.
+    let postgres = with_postgres.then(|| {
+        let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = reservation.local_addr().unwrap().port().to_string();
+        drop(reservation);
+        let published_port = format!("127.0.0.1:{port}:{port}");
+        let postgres_port = format!("port={port}");
+        let pg = Command::new("docker")
+            .args([
+                "run",
+                "-d",
+                "--rm",
+                "--name",
+                &pg_name,
+                "-e",
+                "POSTGRES_PASSWORD=protrus-test-admin",
+                "-p",
+                &published_port,
+                "postgres:16-alpine",
+                "postgres",
+                "-c",
+                &postgres_port,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            pg.status.success(),
+            "{}",
+            String::from_utf8_lossy(&pg.stderr)
+        );
+        assert!(
+            Command::new("docker")
+                .args(["network", "connect", "--alias", "pg", &network, &pg_name])
+                .status()
+                .unwrap()
+                .success()
+        );
+        for attempt in 0..40 {
+            if postgres::Client::connect(&format!("host=127.0.0.1 port={port} user=postgres password=protrus-test-admin dbname=postgres"), postgres::NoTls).is_ok() { break; }
+            assert!(attempt < 39, "PostgreSQL did not become ready");
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        (format!("postgres://127.0.0.1:{port}/postgres"), port)
+    });
+    let postgres_port = postgres.as_ref().map(|(_, port)| port.clone());
+    let database_url = postgres.map(|(url, _)| url);
 
     let key = SigningKey::from_bytes(&[47; 32]);
     let repository = FsArtifactRepository::new(directory.0.join("state"));
@@ -1606,7 +1634,7 @@ fn signed_oci_postgres_scope_routes_and_reuses_data_after_host_restart() {
         container_auto_restart: false,
         pair_watch_interval_ms: 1_000,
         trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(&key))]),
-        database_provisioning: Some(DatabaseProvisioningBootstrapConfig {
+        database_provisioning: database_url.map(|database_url| DatabaseProvisioningBootstrapConfig {
             database_url,
             admin_user: "postgres".into(),
             admin_password_file: password_file,
@@ -1616,6 +1644,35 @@ fn signed_oci_postgres_scope_routes_and_reuses_data_after_host_restart() {
         }),
         identity: None,
     };
+    OciFixture {
+        directory,
+        nonce,
+        module_id,
+        key,
+        profile,
+        config,
+        postgres_port,
+        _cleanup: cleanup,
+        _control_guard: control_guard,
+    }
+}
+
+#[test]
+#[ignore = "builds production Linux worker image and requires Docker PostgreSQL"]
+fn signed_oci_postgres_scope_routes_and_reuses_data_after_host_restart() {
+    use std::sync::Arc;
+
+    let OciFixture {
+        directory,
+        module_id,
+        key,
+        config,
+        postgres_port,
+        _cleanup,
+        _control_guard,
+        ..
+    } = oci_fixture(true);
+    let port = postgres_port.expect("auto-provisioning fixture starts PostgreSQL");
     let make_deployment = || {
         DockerOciBootstrap::from_config(
             config.clone(),
@@ -1897,7 +1954,24 @@ fn signed_oci_postgres_scope_routes_and_reuses_data_after_host_restart() {
         .unwrap();
     assert_eq!(row.get::<_, Vec<u8>>(0), b"worker-db-ok");
     restarted.destroy_database_scope("test").unwrap();
+}
 
+#[test]
+#[ignore = "builds production Linux worker image and runs signed OCI pairs in Docker"]
+fn signed_oci_provisioning_off_keeps_sticky_route_and_reports_status() {
+    use std::{os::unix::fs::PermissionsExt, sync::Arc};
+
+    let OciFixture {
+        directory,
+        nonce,
+        key,
+        profile,
+        config,
+        _cleanup,
+        _control_guard,
+        ..
+    } = oci_fixture(false);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
     let mut off_config = config.clone();
     off_config.state_root = directory.0.join("off-state");
     off_config.artifact_root = directory.0.join("off-artifacts");
@@ -2184,38 +2258,45 @@ async fn database_grants_reject_unassigned_modules_and_unknown_scopes_and_shutdo
     );
 }
 
-#[tokio::test]
-async fn async_wasm_status_reports_the_main_runtime_on_rest_and_mcp() {
-    for provisioning_on in [false, true] {
-        let directory = TestDirectory::new();
-        let key = SigningKey::from_bytes(&[31; 32]);
-        let mut bootstrap = config(&directory, &key);
-        let capabilities: &[&str] = if provisioning_on {
-            let url = format!("sqlite://{}?mode=rwc", directory.0.join("scope.sqlite").display());
-            bootstrap.sqlite_scopes.insert("test".into(), url);
-            bootstrap
-                .module_db_scopes
-                .insert("hello".into(), BTreeSet::from(["test".into()]));
-            &["db"]
-        } else {
-            &[]
-        };
-        let deployment = AsyncWasmDeployment::from_config(bootstrap).unwrap();
-        let signed = artifact(&key, "1", capabilities);
-        let digest = signed.bundle.digest().unwrap().0;
-        deployment
-            .deploy(deploy_request(signed, 1, None, "status"))
-            .unwrap();
+async fn wasm_status_reports_the_main_runtime(provisioning_on: bool) {
+    let directory = TestDirectory::new();
+    let key = SigningKey::from_bytes(&[31; 32]);
+    let mut bootstrap = config(&directory, &key);
+    let capabilities: &[&str] = if provisioning_on {
+        let url = format!("sqlite://{}?mode=rwc", directory.0.join("scope.sqlite").display());
+        bootstrap.sqlite_scopes.insert("test".into(), url);
+        bootstrap
+            .module_db_scopes
+            .insert("hello".into(), BTreeSet::from(["test".into()]));
+        &["db"]
+    } else {
+        &[]
+    };
+    let deployment = AsyncWasmDeployment::from_config(bootstrap).unwrap();
+    let signed = artifact(&key, "1", capabilities);
+    let digest = signed.bundle.digest().unwrap().0;
+    deployment
+        .deploy(deploy_request(signed, 1, None, "status"))
+        .unwrap();
 
-        let source = deployment.control_plane_source();
-        let reported = source
-            .module(&ModuleId::parse("hello").unwrap())
-            .unwrap()
-            .unwrap();
-        assert_eq!(reported.artifact_digest, digest);
-        assert_eq!(source.runtime_id(&reported).as_deref(), Some("main"));
-        assert_status_equivalence(source, deployment.router(), &reported).await;
-    }
+    let source = deployment.control_plane_source();
+    let reported = source
+        .module(&ModuleId::parse("hello").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(reported.artifact_digest, digest);
+    assert_eq!(source.runtime_id(&reported).as_deref(), Some("main"));
+    assert_status_equivalence(source, deployment.router(), &reported).await;
+}
+
+#[tokio::test]
+async fn async_wasm_status_reports_the_main_runtime_on_rest_and_mcp_provisioning_off() {
+    wasm_status_reports_the_main_runtime(false).await;
+}
+
+#[tokio::test]
+async fn async_wasm_status_reports_the_main_runtime_on_rest_and_mcp_provisioning_on() {
+    wasm_status_reports_the_main_runtime(true).await;
 }
 
 #[test]

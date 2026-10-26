@@ -3082,6 +3082,10 @@ mod tests {
     }
     #[test]
     fn async_component_data_plane_installs_and_removes_the_pinned_revision() {
+        // Activation preflights the component against the async linker, so a bare magic header
+        // no longer reaches the registry.
+        let bytes = std::fs::read("../../poc/module-component/target/protrus-async-fixture.wasm")
+            .expect("WASI-free async fixture is built before this test");
         let bundle = protrus_artifact::ArtifactBundle {
             manifest: protrus_artifact::ManifestV1 {
                 api_version: "v1".into(),
@@ -3093,7 +3097,7 @@ mod tests {
                 routes: vec![],
                 capabilities: vec![],
             },
-            files: BTreeMap::from([("component.wasm".into(), vec![0, 97, 115, 109])]),
+            files: BTreeMap::from([("component.wasm".into(), bytes)]),
         };
         let mut record = Source
             .module(&ModuleId::parse("hello").unwrap())

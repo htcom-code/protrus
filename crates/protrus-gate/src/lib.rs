@@ -9,7 +9,10 @@ use protrus_core::{
 use protrus_router::{RouteKey, RouteRegistry, RouterError};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
@@ -246,6 +249,9 @@ pub struct DeploymentService<S: ModuleStore, B: RuntimeBackend> {
     idempotency: Mutex<BTreeMap<String, DeployRequest>>,
     audit: Mutex<Vec<AuditRecord>>,
     audit_sink: Arc<dyn AuditSink>,
+    /// Protean `gate.approval.required` (LIVE, default off). Read on every install so a change
+    /// applies to the next one; updates of an active module are not parked, as in Protean.
+    approval_required: AtomicBool,
 }
 
 impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
@@ -316,7 +322,14 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
             idempotency: Mutex::new(BTreeMap::new()),
             audit: Mutex::new(vec![]),
             audit_sink,
+            approval_required: AtomicBool::new(false),
         }
+    }
+    pub fn approval_required(&self) -> bool {
+        self.approval_required.load(Ordering::SeqCst)
+    }
+    pub fn set_approval_required(&self, required: bool) {
+        self.approval_required.store(required, Ordering::SeqCst);
     }
     pub fn router(&self) -> &Arc<RouteRegistry> {
         &self.router
@@ -628,7 +641,15 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
             .push(event);
     }
 
-    pub fn deploy(&self, mut request: DeployRequest) -> Result<DeploymentOutcome, DeploymentError> {
+    pub fn deploy(&self, request: DeployRequest) -> Result<DeploymentOutcome, DeploymentError> {
+        self.deploy_with_approval(request, false)
+    }
+    /// `approved` is set only by `approve`, whose request already passed the approval gate.
+    fn deploy_with_approval(
+        &self,
+        mut request: DeployRequest,
+        approved: bool,
+    ) -> Result<DeploymentOutcome, DeploymentError> {
         request.record.routes = Self::route_specs(&request.routes);
         request.record.sticky_reason = None;
         let mut keys = self
@@ -662,8 +683,16 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
                 ));
             }
         }
-        if request.record.desired_state == DesiredState::PendingApproval {
+        // The server decides the desired state, as Protean's install does: a caller cannot skip the
+        // approval gate by submitting an active record, nor park a module that needs no approval.
+        let installing = !self
+            .store
+            .load(&request.record.module_id)
+            .map_err(Self::store_error)?
+            .is_some_and(|current| current.desired_state == DesiredState::Active);
+        if installing && !approved && self.approval_required() {
             let mut pending = request.record.clone();
+            pending.desired_state = DesiredState::PendingApproval;
             pending.observed_state = ObservedState::Absent;
             self.store.save(&pending).map_err(Self::store_error)?;
             keys.insert(request.idempotency_key.clone(), request);
@@ -673,11 +702,7 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
                 disposition: DeploymentDisposition::PendingApproval,
             });
         }
-        if request.record.desired_state != DesiredState::Active {
-            return Err(DeploymentError::InvalidState(
-                "deploy requires active or pending_approval desired state".into(),
-            ));
-        }
+        request.record.desired_state = DesiredState::Active;
         let leases = self.resolve_dependency_leases(&request.record)?;
         let old = self
             .store
@@ -853,7 +878,7 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
         }
         active_request.record = pending;
         active_request.record.desired_state = DesiredState::Active;
-        self.deploy(active_request)
+        self.deploy_with_approval(active_request, true)
     }
     pub fn approve_pending(
         &self,
@@ -1686,8 +1711,8 @@ mod tests {
             router.clone(),
             GatePipeline::default(),
         );
-        let mut req = request("once", 1, "/x");
-        req.record.desired_state = DesiredState::PendingApproval;
+        let req = request("once", 1, "/x");
+        service.set_approval_required(true);
         assert_eq!(
             service.deploy(req.clone()).unwrap().disposition,
             DeploymentDisposition::PendingApproval
@@ -1711,7 +1736,7 @@ mod tests {
             registry,
         );
         let mut pending = request("pending-artifact", 1, "/approved");
-        pending.record.desired_state = DesiredState::PendingApproval;
+        service.set_approval_required(true);
         pending.record.dependency_generations = vec![expected_generation];
         let module_id = pending.record.module_id.clone();
         service.deploy(pending.clone()).unwrap();
@@ -1744,8 +1769,8 @@ mod tests {
             Arc::new(RouteRegistry::default()),
             GatePipeline::default(),
         );
-        let mut pending = request("deploy-pending", 1, "/approved");
-        pending.record.desired_state = DesiredState::PendingApproval;
+        let pending = request("deploy-pending", 1, "/approved");
+        service.set_approval_required(true);
         service.deploy(pending.clone()).unwrap();
 
         let mut approval = pending;
@@ -1765,6 +1790,69 @@ mod tests {
                 .unwrap()
                 .revision,
             Revision(1)
+        );
+    }
+    #[test]
+    fn approval_policy_not_the_caller_decides_whether_an_install_waits() {
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            Backend::default(),
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        );
+        // Off by default: a caller asking for approval still gets an active install.
+        let mut asks_for_approval = request("asks", 1, "/asks");
+        asks_for_approval.record.desired_state = DesiredState::PendingApproval;
+        assert_eq!(
+            service.deploy(asks_for_approval).unwrap().disposition,
+            DeploymentDisposition::Activated
+        );
+
+        // On: an install submitted as active is parked and not routed.
+        service.set_approval_required(true);
+        let mut bypass = request("bypass", 1, "/bypass");
+        bypass.record.module_id = ModuleId::parse("bypass").unwrap();
+        let outcome = service.deploy(bypass.clone()).unwrap();
+        assert_eq!(outcome.disposition, DeploymentDisposition::PendingApproval);
+        assert_eq!(outcome.record.desired_state, DesiredState::PendingApproval);
+        assert!(
+            service
+                .router()
+                .resolve(&RouteKey::parse("GET", "/bypass").unwrap())
+                .is_none()
+        );
+    }
+    #[test]
+    fn approval_applies_to_installs_not_updates_of_an_active_module() {
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            Backend::default(),
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        );
+        service.deploy(request("v1", 1, "/updated")).unwrap();
+        service.set_approval_required(true);
+        let mut update = request("v2", 2, "/updated");
+        update.expected_revision = Some(Revision(1));
+        assert_eq!(
+            service.deploy(update).unwrap().disposition,
+            DeploymentDisposition::Activated
+        );
+        assert_eq!(
+            service
+                .router()
+                .resolve(&RouteKey::parse("GET", "/updated").unwrap())
+                .unwrap()
+                .revision,
+            Revision(2)
+        );
+        // Turning the gate off again applies to the next install (LIVE).
+        service.set_approval_required(false);
+        let mut install = request("fresh", 1, "/fresh");
+        install.record.module_id = ModuleId::parse("fresh").unwrap();
+        assert_eq!(
+            service.deploy(install).unwrap().disposition,
+            DeploymentDisposition::Activated
         );
     }
     #[test]
@@ -1795,7 +1883,7 @@ mod tests {
         first.deploy(request("active", 1, "/restore")).unwrap();
         let mut pending = request("pending", 2, "/not-restored");
         pending.record.module_id = ModuleId::parse("pending").unwrap();
-        pending.record.desired_state = DesiredState::PendingApproval;
+        first.set_approval_required(true);
         first.deploy(pending).unwrap();
         drop(first);
 
@@ -2321,8 +2409,8 @@ mod tests {
             Arc::new(RouteRegistry::default()),
             GatePipeline::default(),
         );
-        let mut pending = request("pending", 1, "/pending");
-        pending.record.desired_state = DesiredState::PendingApproval;
+        let pending = request("pending", 1, "/pending");
+        service.set_approval_required(true);
         let module_id = pending.record.module_id.clone();
         service.deploy(pending).unwrap();
 

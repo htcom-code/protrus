@@ -101,6 +101,7 @@ fn config(directory: &TestDirectory, key: &SigningKey) -> AsyncWasmBootstrapConf
         allowed_capabilities: BTreeSet::from(["db".into()]),
         sqlite_scopes: BTreeMap::new(),
         module_db_scopes: BTreeMap::new(),
+        gate_approval_required: false,
         identity: None,
     }
 }
@@ -470,6 +471,34 @@ async fn signed_activation_failure_rolls_back_and_successful_revision_drains_old
 }
 
 #[tokio::test]
+async fn approval_required_host_parks_installs_until_approved() {
+    let directory = TestDirectory::new();
+    let key = SigningKey::from_bytes(&[37; 32]);
+    let mut bootstrap = config(&directory, &key);
+    bootstrap.gate_approval_required = true;
+    let deployment = AsyncWasmDeployment::from_config(bootstrap).unwrap();
+
+    // The request asks for an active install; the host's approval gate decides.
+    let outcome = deployment
+        .deploy(deploy_request(artifact(&key, "1", &[]), 1, None, "parked"))
+        .unwrap();
+    assert_eq!(outcome.record.desired_state, DesiredState::PendingApproval);
+    assert_ne!(get(deployment.router(), "/hello").await.0, StatusCode::OK);
+
+    let response = deployment
+        .router()
+        .oneshot(
+            Request::post("/platform/modules/hello/approve?approver=reviewer")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(get(deployment.router(), "/hello").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn signed_scope_is_inert_on_the_wasm_topology() {
     let directory = TestDirectory::new();
     let key = SigningKey::from_bytes(&[29; 32]);
@@ -682,6 +711,7 @@ async fn signed_worker_deployment_composes_ready_endpoint_into_host_route_and_dr
         allowed_capabilities: BTreeSet::new(),
         trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(&key))]),
         database_provisioning: None,
+        gate_approval_required: false,
         identity: None,
     };
     let deployment = WorkerProcessDeployment::from_config(worker_config.clone()).unwrap();
@@ -778,6 +808,7 @@ async fn signed_worker_dependency_update_keeps_old_route_on_failed_consumer() {
         allowed_capabilities: BTreeSet::new(),
         trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(&key))]),
         database_provisioning: None,
+        gate_approval_required: false,
         identity: None,
     })
     .unwrap();
@@ -1074,6 +1105,7 @@ async fn signed_worker_stream_component_reads_registered_host_service() {
         allowed_capabilities: BTreeSet::from(["stream".into()]),
         trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(&key))]),
         database_provisioning: None,
+        gate_approval_required: false,
         identity: None,
     })
     .unwrap();
@@ -1253,6 +1285,7 @@ fn signed_worker_postgres_scope_routes_and_reuses_data_after_host_restart() {
             allowed_scopes: BTreeSet::from(["test".into()]),
             container_db_host: "host.docker.internal".into(),
         }),
+        gate_approval_required: false,
         identity: None,
     };
 
@@ -1763,6 +1796,7 @@ fn oci_fixture(with_postgres: bool) -> OciFixture {
             allowed_scopes: BTreeSet::from(["test".into()]),
             container_db_host: "pg".into(),
         }),
+        gate_approval_required: false,
         identity: None,
     };
     OciFixture {

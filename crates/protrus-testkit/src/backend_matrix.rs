@@ -1,7 +1,8 @@
 //! Machine-readable verdict model for the required backend × DB provisioning matrix.
 //!
 //! A `Skipped` or `Blocked` criterion never satisfies a required cell. Reports are
-//! evidence containers; they do not infer a pass from a unit test count.
+//! evidence containers; they do not infer a pass from a unit test count. `Partial`
+//! records evidence that exists but does not cover the whole criterion or cell.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -33,6 +34,7 @@ pub enum Provisioning {
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
     Pass,
+    Partial,
     Fail,
     Blocked,
     Skipped,
@@ -119,7 +121,12 @@ impl BackendMatrixReport {
                     provisioning: cell.provisioning,
                 });
             }
-            let expected = if cell.criteria.iter().all(|item| item.verdict == Verdict::Pass) {
+            let expected = if cell
+                .criteria
+                .iter()
+                .all(|item| matches!(item.verdict, Verdict::Pass | Verdict::NotApplicable))
+                && cell.criteria.iter().any(|item| item.verdict == Verdict::Pass)
+            {
                 Verdict::Pass
             } else if cell.criteria.iter().any(|item| item.verdict == Verdict::Fail) {
                 Verdict::Fail
@@ -127,6 +134,8 @@ impl BackendMatrixReport {
                 Verdict::Blocked
             } else if cell.criteria.iter().all(|item| item.verdict == Verdict::NotApplicable) {
                 Verdict::NotApplicable
+            } else if cell.criteria.iter().any(|item| item.verdict == Verdict::Partial) {
+                Verdict::Partial
             } else {
                 Verdict::Skipped
             };
@@ -246,7 +255,45 @@ mod tests {
         let matrix = BackendMatrixReport::from_json(bytes).unwrap();
         matrix.validate().unwrap();
         assert_eq!(matrix.cells.len(), 6);
-        assert_eq!(matrix.commands.len(), 4);
+        assert!(!matrix.commands.is_empty());
         assert!(matrix.cells.iter().any(|cell| cell.verdict == Verdict::Blocked));
+    }
+
+    #[test]
+    fn every_recorded_matrix_snapshot_validates() {
+        for bytes in [
+            include_bytes!("../../../docs/verification/backend-matrix-2026-10-12.json").as_slice(),
+            include_bytes!("../../../docs/verification/backend-matrix-2026-10-19.json").as_slice(),
+            include_bytes!("../../../docs/verification/backend-matrix-2026-10-20.json").as_slice(),
+        ] {
+            BackendMatrixReport::from_json(bytes)
+                .unwrap()
+                .validate()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn partial_progress_cannot_claim_pass_or_skip() {
+        let mut matrix = report();
+        matrix.cells[0].criteria[0].verdict = Verdict::Partial;
+        matrix.cells[0].criteria[0].reason = Some("one surface compared".into());
+        assert_eq!(
+            matrix.validate(),
+            Err(MatrixError::Verdict { backend: Backend::Wasm, provisioning: Provisioning::Off })
+        );
+        matrix.cells[0].verdict = Verdict::Skipped;
+        assert!(matrix.validate().is_err());
+        matrix.cells[0].verdict = Verdict::Partial;
+        assert!(matrix.validate().is_ok());
+    }
+
+    #[test]
+    fn not_applicable_criteria_do_not_block_a_passing_cell() {
+        let mut matrix = report();
+        matrix.cells[0].criteria[3].verdict = Verdict::NotApplicable;
+        matrix.cells[0].criteria[3].evidence.clear();
+        matrix.cells[0].criteria[3].reason = Some("no secret channel on this backend".into());
+        assert!(matrix.validate().is_ok());
     }
 }

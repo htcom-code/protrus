@@ -2186,23 +2186,36 @@ async fn database_grants_reject_unassigned_modules_and_unknown_scopes_and_shutdo
 
 #[tokio::test]
 async fn async_wasm_status_reports_the_main_runtime_on_rest_and_mcp() {
-    let directory = TestDirectory::new();
-    let key = SigningKey::from_bytes(&[31; 32]);
-    let deployment = AsyncWasmDeployment::from_config(config(&directory, &key)).unwrap();
-    let signed = artifact(&key, "1", &[]);
-    let digest = signed.bundle.digest().unwrap().0;
-    deployment
-        .deploy(deploy_request(signed, 1, None, "status"))
-        .unwrap();
+    for provisioning_on in [false, true] {
+        let directory = TestDirectory::new();
+        let key = SigningKey::from_bytes(&[31; 32]);
+        let mut bootstrap = config(&directory, &key);
+        let capabilities: &[&str] = if provisioning_on {
+            let url = format!("sqlite://{}?mode=rwc", directory.0.join("scope.sqlite").display());
+            bootstrap.sqlite_scopes.insert("test".into(), url);
+            bootstrap
+                .module_db_scopes
+                .insert("hello".into(), BTreeSet::from(["test".into()]));
+            &["db"]
+        } else {
+            &[]
+        };
+        let deployment = AsyncWasmDeployment::from_config(bootstrap).unwrap();
+        let signed = artifact(&key, "1", capabilities);
+        let digest = signed.bundle.digest().unwrap().0;
+        deployment
+            .deploy(deploy_request(signed, 1, None, "status"))
+            .unwrap();
 
-    let source = deployment.control_plane_source();
-    let reported = source
-        .module(&ModuleId::parse("hello").unwrap())
-        .unwrap()
-        .unwrap();
-    assert_eq!(reported.artifact_digest, digest);
-    assert_eq!(source.runtime_id(&reported).as_deref(), Some("main"));
-    assert_status_equivalence(source, deployment.router(), &reported).await;
+        let source = deployment.control_plane_source();
+        let reported = source
+            .module(&ModuleId::parse("hello").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(reported.artifact_digest, digest);
+        assert_eq!(source.runtime_id(&reported).as_deref(), Some("main"));
+        assert_status_equivalence(source, deployment.router(), &reported).await;
+    }
 }
 
 #[test]

@@ -8,9 +8,9 @@ generation 자동 재결합과 재결합 실패 시 기존 binding·route 유지
 
 | Backend | Provisioning off | Provisioning on |
 | --- | --- | --- |
-| WASM | **partial** — propagation 통과; reporting, legacy scenario 미완료 | **partial** — propagation·reconcile 통과; in-process AP-on은 async-wasm topology에서 구성 불가라 legacy는 not_applicable(설계 29 non-parity); reporting 미완료 |
+| WASM | **skipped** — route·propagation·reconcile·runtimeId `main` reporting 통과; legacy scenario 미실행 | **pass** — route·propagation·reconcile·reporting 통과; secrets와 legacy는 not_applicable(spawn된 자격증명 없음 · in-process AP-on 구성 불가, 설계 29 non-parity) |
 | Worker | **partial** — route·propagation·runtimeId reporting 통과; secret·legacy gate 미완료 | **partial** — PostgreSQL scope lifecycle·propagation·runtimeId reporting 통과; secret·legacy gate 미완료 |
-| OCI | **partial** — signed route와 sticky propagation 통과; OCI-off reporting·secret·legacy gate 미완료 | **partial** — PostgreSQL scope lifecycle·propagation·container runtimeId reporting 통과; secret·legacy gate 미완료 |
+| OCI | **partial** — signed route·sticky propagation·container runtimeId reporting 통과; secret·legacy gate 미완료 | **partial** — PostgreSQL scope lifecycle·propagation·container runtimeId reporting 통과; secret·legacy gate 미완료 |
 
 실패 경로는 보관 artifact를 fixture 실행 중 손상시켜 자동 재결합의 검증을 실패시키고, 이전 consumer revision의
 observed dependency generation과 실제 route 응답이 유지되는지 확인한다. 원본 artifact를 복구한 뒤 fixture를
@@ -26,6 +26,6 @@ observed dependency generation과 실제 route 응답이 유지되는지 확인�
 - `cargo test -p protrus-web` — 39 passed, 1 failed. 실패한 `async_component_data_plane_installs_and_removes_the_pinned_revision`은 fixture WebAssembly parse error를 냈다.
 - `docker ps -a` fixture cleanup scan — 남은 OCI/PostgreSQL 테스트 컨테이너 없음.
 
-전체 release verdict는 아직 **blocked**다. 남은 gate는 WASM·OCI-off reporting coverage, config/error/trace까지 포함한 secret scan,
+전체 release verdict는 아직 **blocked**다. reporting은 여섯 셀 모두 통과했다(WASM grant 구성 변형은 이 갱신과 함께 추가). 남은 gate는 config/error/trace까지 포함한 secret scan,
 Java consumer scenario 이식, 셀별 실행 시간 자동 기록이다. WASM provisioning-on의 scope 계약은 `8be0c7a`에서 Java AP-off
 parity(scope 무시 + 구조화 경고)로 결정했다.

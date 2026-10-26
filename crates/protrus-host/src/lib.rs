@@ -340,6 +340,10 @@ impl RuntimeBackend for AsyncWasmRuntimeBackend {
     fn drain_and_stop(&self, _record: &ModuleRecord) -> Result<(), RuntimeError> {
         Ok(())
     }
+    /// Components run inside the host process, which Java reports as the `main` runtime.
+    fn runtime_id(&self, _record: &ModuleRecord) -> Option<String> {
+        Some("main".into())
+    }
 }
 
 type AsyncWasmService = DeploymentService<FsModuleStore, AsyncWasmRuntimeBackend>;
@@ -411,8 +415,13 @@ impl AsyncWasmDeployment {
         })
     }
 
+    /// The status source behind `/platform`, shared by the REST and MCP surfaces.
+    pub fn control_plane_source(&self) -> Arc<dyn ControlPlaneSource> {
+        self.service.clone()
+    }
+
     pub fn router(&self) -> axum::Router {
-        let source: Arc<dyn ControlPlaneSource> = self.service.clone();
+        let source = self.control_plane_source();
         protrus_web::router(source).merge(protrus_web::component_dispatch_router_with_async(
             self.service.router().clone(),
             Arc::new(protrus_runtime_wasm::component_host::ComponentInvocationRegistry::default()),

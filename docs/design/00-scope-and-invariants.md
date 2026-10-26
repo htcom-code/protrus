@@ -43,8 +43,9 @@ dependency_pins, exports, uses, signature, signer_key_id
   승인 전에는 data plane에 노출되지 않는다. approval 여부는 Protean `gate.approval.required`(LIVE,
   기본 off)와 같이 **host가 정한다.** deploy 요청의 `desired_state`는 무시하므로 호출자가 active
   record를 보내 승인을 건너뛸 수 없다. Protean `ModulePlatform.install`과 같이 install(현재 active가
-  아닌 module)에만 적용하고, active module의 update는 대기시키지 않는다. 부트스트랩 키는
-  `gate_approval_required`이며, 런타임 설정 레지스트리가 생기면 같은 서비스 setter에 묶인다.
+  아닌 module)에만 적용하고, active module의 update는 대기시키지 않는다. 값은 설정 레지스트리
+  key `gate.approval.required`이며 부트스트랩 `config` map으로 초기화하고 `/platform/config`·`config.set`으로
+  live 변경한다(설계 30).
 - 환경 간 이동은 artifact export/import다. 실행 캐시, compiled blob, worker id, generation id를
   복사하여 승격하지 않는다. 대상 환경에서 다시 검증하고 의존성을 해석한다.
 

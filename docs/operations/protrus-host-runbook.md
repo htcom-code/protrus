@@ -58,9 +58,31 @@ restart the host. Do not combine a new image digest with an old profile
 artifact. Existing workers remain pinned to their launch configuration;
 redeploy modules to create pairs under the new profile.
 
+## Runtime config
+
+Settings that have a Protean config key are set by that key, not by a
+bootstrap field. Put initial values in the bootstrap `config` map, using
+Protean's key names with or without the `protean.` prefix:
+
+```json
+"config": {"gate.approval.required": true, "mcp.enabled": true}
+```
+
+An unknown key, a JVM-only key (such as `worker.jvm-args`), or a value of the
+wrong type stops startup. The removed fields `gate_approval_required`,
+`mcp_enabled`, `mcp_stdio`, and `container_auto_restart` also stop startup with
+the key that replaces them.
+
+At runtime, `GET /platform/config` lists every key with its value, tier, and
+`liveApplicable`; `PATCH /platform/config` (and the MCP `config.set` tool)
+changes LIVE keys immediately. A key whose `liveApplicable` is `false` answers
+`REQUIRES_RESTART`: change it in the bootstrap map and restart. Every applied
+change is written to stderr as a `protrus_config_changed` event with the actor
+(`rest` or `mcp:<principal>`) and the changed keys.
+
 ## Approval gate
 
-`gate_approval_required` (default `false`) maps Protean's
+`gate.approval.required` (LIVE, default `false`) matches Protean's
 `protean.gate.approval.required`. When it is on, every install is stored as
 `pending_approval` and is not served until `POST
 /platform/modules/{id}/approve?approver=` promotes it; reject removes it. The
@@ -70,15 +92,16 @@ are not parked, as in Protean.
 ## MCP
 
 MCP is off by default in every `execution_mode`, as Protean's
-`protean.mcp.enabled` is. Set `mcp_enabled: true` to mount `POST
-/platform/mcp`; add `mcp_stdio: true` to also serve MCP on stdio (ignored unless
-`mcp_enabled` is on, matching `protean.mcp.stdio`). Both need a restart. Tool
-names are Protean's: `protean.list_modules`, `protean.deploy_module`, ….
+`protean.mcp.enabled` is. Set `mcp.enabled: true` in the `config` map to mount
+`POST /platform/mcp`; add `mcp.stdio: true` to also serve MCP on stdio (ignored
+unless `mcp.enabled` is on, as in Protean). Both need a restart. Tool names are
+Protean's: `protean.list_modules`, `protean.deploy_module`, …, and
+`config.list`, `config.get`, `config.set`.
 
 ## Crash and telemetry response
 
-`container_auto_restart` defaults to `false`, matching Protean's container
-policy. When enabled, the watcher requests stored signed-record reconciliation
+`worker.container.auto-restart` (LIVE) defaults to `false`, matching Protean's
+container policy. When enabled, the watcher requests stored signed-record reconciliation
 once per crashed pair; it never launches an unverified replacement itself.
 
 The process emits JSON stderr events named `protrus_pair_watch` for retiring,

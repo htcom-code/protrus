@@ -10,9 +10,11 @@
   "worker_command": [],
   "gateway_command": [],
   "allowed_capabilities": ["observe"],
-  "container_auto_restart": false,
-  "gate_approval_required": false,
   "pair_watch_interval_ms": 1000,
+  "config": {
+    "gate.approval.required": false,
+    "worker.container.auto-restart": false
+  },
   "trusted_signers_hex": {
     "release-2026": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   }

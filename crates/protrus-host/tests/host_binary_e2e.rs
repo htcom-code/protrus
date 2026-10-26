@@ -189,8 +189,23 @@ fn async_wasm_config(directory: &TestDirectory, mcp_enabled: bool) -> serde_json
         "state_root": directory.0.join("state"),
         "artifact_root": directory.0.join("artifacts"),
         "trusted_signers_hex": {},
-        "mcp_enabled": mcp_enabled
+        "config": {"mcp.enabled": mcp_enabled}
     })
+}
+
+fn get_path(address: SocketAddr, path: &str) -> String {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
 }
 
 #[test]
@@ -202,7 +217,7 @@ fn mcp_is_off_by_default_and_mounted_with_protean_tool_names_when_enabled() {
     let response = post_mcp(address, TOOLS_LIST);
     assert!(
         response.starts_with("HTTP/1.1 404"),
-        "MCP must stay unmounted unless mcp_enabled: {response}"
+        "MCP must stay unmounted unless mcp.enabled: {response}"
     );
 
     let enabled = TestDirectory::new();
@@ -213,8 +228,46 @@ fn mcp_is_off_by_default_and_mounted_with_protean_tool_names_when_enabled() {
         "protean.list_modules",
         "protean.deploy_module",
         "protean.uninstall_module",
+        "config.list",
+        "config.get",
+        "config.set",
     ] {
         assert!(response.contains(tool), "tools/list lacks {tool}: {response}");
     }
     assert!(!response.contains("protrus."), "{response}");
+
+    // The registry reports the bootstrap value; mcp.enabled is restart-tier.
+    let response = get_path(address, "/platform/config/mcp.enabled");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        response.contains(r#""value":true"#) && response.contains(r#""liveApplicable":false"#),
+        "{response}"
+    );
+}
+
+#[test]
+fn removed_setting_fields_and_bad_config_values_stop_startup() {
+    for (config, expected) in [
+        (json!({"mcp_enabled": true}), "config key mcp.enabled"),
+        (json!({"config": {"mcp.enabled": "yes"}}), "mcp.enabled: expected a boolean"),
+    ] {
+        let directory = TestDirectory::new();
+        let mut bootstrap = async_wasm_config(&directory, false);
+        bootstrap.as_object_mut().unwrap().remove("config");
+        bootstrap
+            .as_object_mut()
+            .unwrap()
+            .extend(config.as_object().unwrap().clone());
+        let config_path = directory.0.join("bootstrap.json");
+        std::fs::write(&config_path, serde_json::to_vec(&bootstrap).unwrap()).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_protrus-host"))
+            .arg(&config_path)
+            .arg("127.0.0.1:0")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run production host binary");
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+    }
 }

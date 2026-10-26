@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "crates/protrus-core",
+  "crates/protrus-config",
   "crates/protrus-artifact",
   "crates/protrus-store-fs",
   "crates/protrus-store-sqlx",

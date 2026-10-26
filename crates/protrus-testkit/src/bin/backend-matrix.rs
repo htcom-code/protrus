@@ -114,6 +114,20 @@ const PLAN: [CellPlan; 6] = [
     },
 ];
 
+/// Images the OCI cells build: (label, Dockerfile, build context), relative to the workspace root.
+const OCI_IMAGES: [(&str, &str, &str); 2] = [
+    (
+        "worker",
+        "poc/worker-container-fixture/Dockerfile.runtime",
+        ".",
+    ),
+    (
+        "gateway",
+        "poc/worker-container-fixture/Dockerfile",
+        "poc/worker-container-fixture",
+    ),
+];
+
 const FIXTURE_CONTAINER_PREFIXES: [&str; 4] = [
     "protrus-ocidb-",
     "protrus-liboff-",
@@ -153,6 +167,23 @@ fn main() {
         },
     )];
     let build_ok = report_commands[0].result == Verdict::Pass;
+    // The OCI tests build their images under per-run tags. Warm the layer cache first so the
+    // image build does not land on whichever OCI cell happens to run first.
+    for (label, dockerfile, context) in OCI_IMAGES {
+        report_commands.push(run(
+            &root,
+            label,
+            &["docker", "build", "-q", "-f", dockerfile, context],
+            |output, success| {
+                let summary = if success {
+                    format!("{label} image layers cached")
+                } else {
+                    tail(output)
+                };
+                (success, summary)
+            },
+        ));
+    }
 
     let mut cells = Vec::new();
     for plan in &PLAN {

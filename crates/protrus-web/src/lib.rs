@@ -140,6 +140,8 @@ pub enum ControlAction {
     Approve,
     Reject,
     Rollback,
+    /// Changing runtime configuration (Protean's `config.set`, a CUSTOM action).
+    Configure,
 }
 
 pub trait ControlAuthorizer: Send + Sync {
@@ -2265,6 +2267,92 @@ async fn uninstall(
     })
 }
 
+#[derive(Clone)]
+struct ConfigState {
+    service: Arc<protrus_config::ConfigService>,
+    authorizer: Arc<dyn ControlAuthorizer>,
+}
+
+/// Protean's `ConfigAdminController`: list, get, and atomic batch patch of runtime config.
+pub fn config_router(
+    service: Arc<protrus_config::ConfigService>,
+    authorizer: Arc<dyn ControlAuthorizer>,
+) -> Router {
+    Router::new()
+        .route("/platform/config", get(config_list).patch(config_patch))
+        .route("/platform/config/{key}", get(config_get))
+        .with_state(ConfigState {
+            service,
+            authorizer,
+        })
+}
+
+async fn config_list(State(state): State<ConfigState>) -> Json<Vec<protrus_config::ConfigEntry>> {
+    Json(state.service.list())
+}
+
+async fn config_get(State(state): State<ConfigState>, Path(key): Path<String>) -> Response {
+    match state.service.get(&key) {
+        Some(entry) => Json(entry).into_response(),
+        None => invalid_argument_problem(&format!("unknown config key: {key}"), json!({"key": key})),
+    }
+}
+
+async fn config_patch(
+    State(state): State<ConfigState>,
+    principal: Option<axum::Extension<AuthenticatedPrincipal>>,
+    Json(patch): Json<Value>,
+) -> Response {
+    let Some(patch) = patch.as_object() else {
+        return invalid_argument_problem("config patch must be an object of key -> value", json!({}));
+    };
+    if let Err(detail) = state.authorizer.authorize(
+        principal.as_ref().map(|principal| &principal.0),
+        ControlAction::Configure,
+    ) {
+        return problem_response(
+            StatusCode::FORBIDDEN,
+            json!({
+                "type": "urn:protean:error:forbidden",
+                "title": "Forbidden",
+                "status": 403,
+                "code": "FORBIDDEN",
+                "detail": detail
+            }),
+        );
+    }
+    // Java audits REST changes under the fixed actor "rest".
+    let result = state.service.apply(patch, "rest");
+    let status = if result.applied {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (status, Json(result)).into_response()
+}
+
+fn invalid_argument_problem(detail: &str, extra: Value) -> Response {
+    let mut body = json!({
+        "type": "urn:protean:error:invalid-argument",
+        "title": "Invalid argument",
+        "status": 400,
+        "code": "INVALID_ARGUMENT",
+        "detail": detail
+    });
+    if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+        body.extend(extra.clone());
+    }
+    problem_response(StatusCode::BAD_REQUEST, body)
+}
+
+fn problem_response(status: StatusCode, body: Value) -> Response {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/problem+json")
+        .body(Body::from(body.to_string()))
+        .expect("problem response is valid")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3957,6 +4045,118 @@ mod tests {
         assert_eq!(second[0].data["buffered"], 1);
         assert_eq!(second[0].data["capacity"], 6);
         assert_eq!(second[1].data[0]["uri"], "/hello");
+    }
+    fn config_service_with_bound_approval() -> (
+        Arc<protrus_config::ConfigService>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut registry = protrus_config::ConfigRegistry::protean();
+        let flag = Arc::new(AtomicBool::new(false));
+        let (get, set) = (flag.clone(), flag.clone());
+        registry
+            .bind(
+                "gate.approval.required",
+                Arc::new(protrus_config::FnCell {
+                    get: move || json!(get.load(Ordering::SeqCst)),
+                    set: move |value: &Value| {
+                        set.store(value.as_bool().unwrap(), Ordering::SeqCst)
+                    },
+                }),
+            )
+            .unwrap();
+        (Arc::new(protrus_config::ConfigService::new(registry)), flag)
+    }
+    async fn send(router: Router, request: Request<Body>) -> (StatusCode, Value) {
+        let response = router.oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+    fn patch(body: &str) -> Request<Body> {
+        Request::patch("/platform/config")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    }
+    #[tokio::test]
+    async fn config_routes_list_get_and_reject_unknown_keys_like_protean() {
+        let (service, _) = config_service_with_bound_approval();
+        let router = config_router(service, Arc::new(PermissiveControlAuthorizer));
+        let (status, list) = send(
+            router.clone(),
+            Request::get("/platform/config").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list.as_array().unwrap().len(), 64);
+
+        let (status, entry) = send(
+            router.clone(),
+            Request::get("/platform/config/protean.gate.approval.required")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            entry,
+            json!({"key": "gate.approval.required", "value": false, "tier": "LIVE", "liveApplicable": true})
+        );
+
+        let (status, problem) = send(
+            router,
+            Request::get("/platform/config/trace.nope").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(problem["code"], "INVALID_ARGUMENT");
+        assert_eq!(problem["key"], "trace.nope");
+    }
+    #[tokio::test]
+    async fn config_patch_applies_atomically_and_requires_authorization() {
+        struct DenyConfigure;
+        impl ControlAuthorizer for DenyConfigure {
+            fn authorize(
+                &self,
+                _: Option<&AuthenticatedPrincipal>,
+                action: ControlAction,
+            ) -> Result<(), String> {
+                if action == ControlAction::Configure {
+                    Err("config changes need an operator".into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let (service, flag) = config_service_with_bound_approval();
+        let (status, problem) = send(
+            config_router(service.clone(), Arc::new(DenyConfigure)),
+            patch(r#"{"gate.approval.required": true}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(problem["code"], "FORBIDDEN");
+        assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
+
+        let router = config_router(service, Arc::new(PermissiveControlAuthorizer));
+        let (status, result) = send(
+            router.clone(),
+            patch(r#"{"gate.approval.required": true, "trace.nope": 0}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(result["applied"], false);
+        assert_eq!(result["outcomes"][0]["outcome"], "NOT_APPLIED_BATCH_ABORTED");
+        assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
+
+        let (status, result) = send(router, patch(r#"{"gate.approval.required": true}"#)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["outcomes"][0]["outcome"], "APPLIED_LIVE");
+        assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
     }
     #[tokio::test]
     async fn trace_stream_route_is_exposed_at_the_protean_path() {

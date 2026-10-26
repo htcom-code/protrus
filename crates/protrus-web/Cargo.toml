@@ -10,6 +10,7 @@ axum.workspace = true
 async-stream = "0.3"
 futures-core = "0.3"
 protrus-core = { path = "../protrus-core" }
+protrus-config = { path = "../protrus-config" }
 protrus-artifact = { path = "../protrus-artifact" }
 protrus-gate = { path = "../protrus-gate" }
 protrus-observe = { path = "../protrus-observe" }

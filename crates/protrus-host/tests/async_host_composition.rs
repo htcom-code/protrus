@@ -2054,6 +2054,17 @@ fn signed_oci_postgres_scope_routes_and_reuses_data_after_host_restart() {
             .to_bytes(),
         b"GET /off".as_slice()
     );
+    let off_reported = off_deployment
+        .service
+        .module_record(&off_consumer_id)
+        .unwrap()
+        .unwrap();
+    assert!(off_source.runtime_id(&off_reported).is_some());
+    runtime.block_on(assert_status_equivalence(
+        off_source.clone(),
+        off_router(),
+        &off_reported,
+    ));
     std::fs::write(off_artifact_path, off_artifact_bytes).unwrap();
 }
 

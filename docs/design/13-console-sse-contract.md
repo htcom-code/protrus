@@ -32,17 +32,20 @@ Connection: keep-alive
 
 ## 3. event 종류와 payload
 
-v1은 named SSE event 네 개를 보낸다. payload는 JSON이며 event 이름과 top-level shape는 Console
-compatibility 계약이다.
+v1은 연결 ack `ready`와 named SSE data event 네 개를 보낸다. payload는 JSON이며 event 이름과
+top-level shape는 Console compatibility 계약이다.
 
 | event | payload | cadence | 의미 |
 | --- | --- | --- | --- |
+| `ready` | `StreamReady` | 연결마다 한 번, 맨 앞 | 연결 시점의 사실을 알리는 ack. data frame이 아니다 |
 | `trace` | `RequestTrace[]` | initial + 새 trace가 있을 때 | initial은 최근 200개, 이후는 forward seq delta |
 | `metrics` | `ModuleMetricsSnapshot[]` | initial + 매 ticker | 모듈별 point-in-time aggregate snapshot |
 | `modules` | `ModuleStatus[]` | initial + 매 ticker | active/pending/inactive 및 observed binding 상태 |
 | `summary` | `TraceSummary` | initial + 매 ticker | rolling request/error/latency 및 active module 수 |
 
-최초 연결은 `trace → metrics → modules → summary` 순서로 네 event를 모두 보낸다. 새 trace가 없어도
+최초 연결은 `ready → trace → metrics → modules → summary` 순서로 다섯 event를 모두 보낸다. 이 초기
+snapshot과 `ready`는 host 시작 시점이 아니라 **연결마다** 새로 읽는다(Java `TraceStreamService.open()`과
+같다). reconnect한 client는 연결 시점의 사실을 다시 받는다. 새 trace가 없어도
 `metrics`, `modules`, `summary`를 보낸다. 이것은 Console에 freshness heartbeat를 제공하고 proxy가
 half-open connection을 유지하는 문제를 탐지하게 한다.
 
@@ -67,6 +70,29 @@ cursor query 또는 Console IndexedDB history가 담당한다. 정확한 replay�
 durable sequence 정책을 별도 도입한다. 기존 raw-array event에 `id:` 의미를 덧붙여 애매하게 만들지 않는다.
 
 ## 4. payload 상세
+
+### `StreamReady`
+
+Java `org.htcom.protean.web.StreamReady`와 Protean 계약(2026-09-21 확정)을 그대로 따른다.
+
+```text
+event: ready
+data: {"platform":"protrus","platformVersion":"0.1.0","tracesEnabled":true,
+       "metricsEnabled":false,"buffered":0,"tickMs":1000,"capacity":4}
+```
+
+| field | 값 | 규칙 |
+| --- | --- | --- |
+| `platform` | `"protrus"` | 표시·진단용. client는 이 값으로 동작을 분기하지 않는다 |
+| `platformVersion` | `protrus-web` crate version | Rust는 compile time에 버전이 정해지므로 null이 되지 않는다. 필드 타입은 계약대로 `string \| null`이다 |
+| `tracesEnabled` | `ConsoleStreamSettings.traces_enabled` | Protrus에는 아직 `trace.enabled` live key가 없으므로 embedder가 선언한다(기본 `true`) |
+| `metricsEnabled` | `traces_enabled AND metrics_enabled` | 실효값. raw metrics switch를 보내면 계약 위반이다. 기본 `metrics_enabled`는 `false`다. 이 crate의 production path에는 `TraceMetrics.observe()` 호출이 없어서 `true`를 기본으로 두면 오지 않을 행을 약속하게 된다 |
+| `buffered` | 뒤따르는 `trace` frame의 행 수 | ring 보유 수가 아니다. replay 상한은 Java `INITIAL_TRACES`와 같은 200이다 |
+| `tickMs` | `max(tick, 250ms)` | embedder가 요청한 값이 아니라 ticker가 실제로 도는 간격이다. 주기 보장이 아니라 하한이다 |
+| `capacity` | 이 연결 시점의 `TraceStore.capacity()` | 이후의 live 변경은 이미 연결된 client에 전달되지 않는다. reconnect하면 새 값을 받는다 |
+
+client는 모르는 필드를 무시한다. 1초 `heartbeat` SSE comment는 named-event listener를 깨우지 않으므로
+Console watchdog을 먹이지 않는다. watchdog을 먹이는 것은 `metrics`/`modules`/`summary` frame이다.
 
 ### `RequestTrace`
 
@@ -111,7 +137,8 @@ summary window는 live config key이며 최소 1초로 clamp한다. 비교할 �
 
 ## 5. server algorithm과 backpressure
 
-Ticker 주기는 기본 1초, live config로 조정 가능하되 250ms 미만은 거부한다. `TraceStore.after(last_seq)`를
+Ticker 주기는 기본 1초(`CONSOLE_STREAM_DEFAULT_TICK`)다. embedder가 `ConsoleStreamSettings.tick`으로
+바꿀 수 있지만 250ms 미만은 250ms로 올린다. `ready.tickMs`는 이렇게 올린 실효값을 보고한다. `TraceStore.after(last_seq)`를
 한 번 읽어 global cursor를 새 delta의 마지막 seq로 전진시킨다. 연결 client가 0개여도 cursor는 전진한다.
 새 client에는 global cursor 이전의 최근 200개 snapshot을 별도 조회하므로 backlog가 누적되지 않는다.
 
@@ -164,7 +191,7 @@ SSE endpoint의 authz는 `/platform` REST read scope와 같은 policy를 사용�
 
 ## 8. 테스트·완료 조건
 
-1. 새 연결은 네 initial event를 순서대로 받고, trace 없는 tick도 세 snapshot/summary heartbeat를 받는다.
+1. 새 연결은 `ready`와 네 initial event를 순서대로 받고, trace 없는 tick도 세 snapshot/summary heartbeat를 받는다.
 2. N=100 client에서도 trace store delta read는 tick당 한 번이며 slow client가 정상 client/ticker를 막지 않는다.
 3. disconnect/reconnect, duplicate delta, cursor gap에서 Console trace merge가 중복·역순·blank panel을 만들지 않는다.
 4. half-open proxy fixture에서 6초 watchdog이 `disconnected`를 표시하고 reconnect한다.

@@ -1394,9 +1394,84 @@ pub struct ConsoleEvent {
     pub data: Value,
 }
 
+/// Push interval of the Console ticker when the embedder does not choose one. Matches Java's
+/// `TraceStreamService.TICK_MS`; the Console's silence watchdog is sized against this cadence.
+pub const CONSOLE_STREAM_DEFAULT_TICK: Duration = Duration::from_secs(1);
+/// Shortest tick the hub will run, whatever the embedder asks for.
+pub const CONSOLE_STREAM_MIN_TICK: Duration = Duration::from_millis(250);
+/// Trace backlog replayed to a new connection, as Java's `INITIAL_TRACES`.
+const CONSOLE_INITIAL_TRACES: usize = 200;
+const CONSOLE_SUMMARY_WINDOW_MILLIS: u64 = 60_000;
+
+/// Facts the embedder owns and the hub cannot observe for itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConsoleStreamSettings {
+    /// Requested push interval; the hub runs `max(tick, CONSOLE_STREAM_MIN_TICK)`.
+    pub tick: Duration,
+    /// Whether request traces are being recorded into the hub's `TraceStore`.
+    pub traces_enabled: bool,
+    /// Whether the embedder feeds `TraceMetrics` from its request path. Nothing in this crate
+    /// does, so the default is `false` rather than a promise of rows that never arrive.
+    pub metrics_enabled: bool,
+}
+
+impl Default for ConsoleStreamSettings {
+    fn default() -> Self {
+        Self {
+            tick: CONSOLE_STREAM_DEFAULT_TICK,
+            traces_enabled: true,
+            metrics_enabled: false,
+        }
+    }
+}
+
+impl ConsoleStreamSettings {
+    /// The interval the ticker actually runs, which is what `ready.tickMs` must report.
+    pub fn effective_tick(&self) -> Duration {
+        self.tick.max(CONSOLE_STREAM_MIN_TICK)
+    }
+}
+
+/// Connection ack sent as the first `ready` frame, mirroring Java's `StreamReady`. Every value is
+/// read at connect time; a reconnect gets a fresh one.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamReady {
+    /// Implementation identifier for display and diagnostics; clients must not branch on it.
+    pub platform: &'static str,
+    pub platform_version: Option<&'static str>,
+    pub traces_enabled: bool,
+    /// Effective value: `traces_enabled AND metrics_enabled`, never the raw metrics switch.
+    pub metrics_enabled: bool,
+    /// Rows carried by the `trace` frame that follows, not the ring size.
+    pub buffered: usize,
+    /// Push interval as a floor, not a guarantee.
+    pub tick_ms: u64,
+    /// Trace ring capacity as of this connection.
+    pub capacity: usize,
+}
+
+impl StreamReady {
+    fn new(settings: &ConsoleStreamSettings, buffered: usize, capacity: usize) -> Self {
+        Self {
+            platform: "protrus",
+            platform_version: Some(env!("CARGO_PKG_VERSION")),
+            traces_enabled: settings.traces_enabled,
+            metrics_enabled: settings.traces_enabled && settings.metrics_enabled,
+            buffered,
+            tick_ms: settings.effective_tick().as_millis() as u64,
+            capacity,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ConsoleStreamHub {
-    initial: Vec<ConsoleEvent>,
+    traces: Arc<TraceStore>,
+    metrics: Arc<TraceMetrics>,
+    source: Arc<dyn ControlPlaneSource>,
+    now_millis: Arc<dyn Fn() -> u64 + Send + Sync>,
+    settings: ConsoleStreamSettings,
     events: broadcast::Sender<ConsoleEvent>,
 }
 
@@ -1408,20 +1483,21 @@ impl ConsoleStreamHub {
         metrics: Arc<TraceMetrics>,
         source: Arc<dyn ControlPlaneSource>,
         now_millis: impl Fn() -> u64 + Send + Sync + 'static,
-        tick: Duration,
+        settings: ConsoleStreamSettings,
     ) -> Self {
-        let modules = source
-            .active_modules()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|record| module_status(source.as_ref(), record))
-            .collect();
-        let initial = console_initial_events(&traces, &metrics, modules, now_millis(), 60_000);
         let (events, _) = broadcast::channel(16);
-        let sender = events.clone();
-        let now_millis = Arc::new(now_millis);
+        let now_millis: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(now_millis);
+        let hub = Self {
+            traces: traces.clone(),
+            metrics: metrics.clone(),
+            source: source.clone(),
+            now_millis: now_millis.clone(),
+            settings,
+            events: events.clone(),
+        };
+        let sender = events;
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(tick.max(Duration::from_millis(250)));
+            let mut interval = tokio::time::interval(settings.effective_tick());
             interval.tick().await;
             let mut last_seq = traces.after(0).last().map(|trace| trace.seq).unwrap_or(0);
             loop {
@@ -1451,7 +1527,7 @@ impl ConsoleStreamHub {
                 let summary = TraceSummary::from_traces(
                     traces.after(0),
                     now_millis(),
-                    60_000,
+                    CONSOLE_SUMMARY_WINDOW_MILLIS,
                     modules
                         .iter()
                         .filter(|module| module.desired_state == "ACTIVE")
@@ -1470,10 +1546,28 @@ impl ConsoleStreamHub {
                 });
             }
         });
-        Self { initial, events }
+        hub
     }
+    /// Subscribes before reading the snapshot so no tick falls between the two, then reads the
+    /// snapshot and the `ready` ack for this connection, as Java's `open()` does per emitter.
     fn subscribe(&self) -> (Vec<ConsoleEvent>, broadcast::Receiver<ConsoleEvent>) {
-        (self.initial.clone(), self.events.subscribe())
+        let receiver = self.events.subscribe();
+        let modules = self
+            .source
+            .active_modules()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|record| module_status(self.source.as_ref(), record))
+            .collect();
+        let initial = console_initial_events(
+            &self.traces,
+            &self.metrics,
+            modules,
+            (self.now_millis)(),
+            CONSOLE_SUMMARY_WINDOW_MILLIS,
+            &self.settings,
+        );
+        (initial, receiver)
     }
 }
 
@@ -1515,6 +1609,7 @@ pub fn console_initial_events(
     modules: Vec<ModuleStatus>,
     now_millis: u64,
     summary_window_millis: u64,
+    settings: &ConsoleStreamSettings,
 ) -> Vec<ConsoleEvent> {
     let active_modules = modules
         .iter()
@@ -1527,10 +1622,12 @@ pub fn console_initial_events(
             *modes.entry(module.mode.to_owned()).or_insert(0) += 1;
             modes
         });
+    // Read the backlog before the ack so `buffered` reports the rows actually replayed below.
     let trace_snapshot = traces.recent(TraceQuery {
-        limit: 200,
+        limit: CONSOLE_INITIAL_TRACES,
         ..Default::default()
     });
+    let ready = StreamReady::new(settings, trace_snapshot.len(), traces.capacity());
     let summary = TraceSummary::from_traces(
         traces.after(0),
         now_millis,
@@ -1539,6 +1636,10 @@ pub fn console_initial_events(
         modules_by_mode,
     );
     vec![
+        ConsoleEvent {
+            name: "ready",
+            data: serde_json::to_value(ready).expect("stream ready ack serializes"),
+        },
         ConsoleEvent {
             name: "trace",
             data: serde_json::to_value(trace_snapshot).expect("request traces serialize"),
@@ -3757,13 +3858,101 @@ mod tests {
                 .unwrap(),
             None,
         )];
-        let events = console_initial_events(&traces, &metrics, modules, 10_000, 1_000);
+        let events = console_initial_events(
+            &traces,
+            &metrics,
+            modules,
+            10_000,
+            1_000,
+            &ConsoleStreamSettings::default(),
+        );
         assert_eq!(
             events.iter().map(|event| event.name).collect::<Vec<_>>(),
-            ["trace", "metrics", "modules", "summary"]
+            ["ready", "trace", "metrics", "modules", "summary"]
         );
-        assert_eq!(events[2].data[0]["id"], "hello");
-        assert_eq!(events[3].data["activeModules"], 1);
+        assert_eq!(
+            events[0].data,
+            serde_json::json!({
+                "platform": "protrus",
+                "platformVersion": env!("CARGO_PKG_VERSION"),
+                "tracesEnabled": true,
+                "metricsEnabled": false,
+                "buffered": 0,
+                "tickMs": 1000,
+                "capacity": 4,
+            })
+        );
+        assert_eq!(events[3].data[0]["id"], "hello");
+        assert_eq!(events[4].data["activeModules"], 1);
+    }
+    fn record_console_trace(store: &TraceStore, epoch_millis: u64) {
+        store.record(protrus_observe::TraceInput {
+            epoch_millis,
+            method: "GET".into(),
+            uri: "/hello".into(),
+            pattern: None,
+            module_id: Some("hello".into()),
+            status: 200,
+            latency_ms: 1,
+            error: None,
+            trace_id: None,
+        });
+    }
+    #[test]
+    fn console_ready_counts_replayed_rows_not_the_ring() {
+        let traces = TraceStore::new(300);
+        for epoch in 0..250 {
+            record_console_trace(&traces, epoch);
+        }
+        let events = console_initial_events(
+            &traces,
+            &TraceMetrics::new(4, 8),
+            vec![],
+            10_000,
+            1_000,
+            &ConsoleStreamSettings::default(),
+        );
+        assert_eq!(events[0].data["buffered"], 200);
+        assert_eq!(events[1].data.as_array().unwrap().len(), 200);
+        assert_eq!(events[0].data["capacity"], 300);
+    }
+    #[test]
+    fn console_ready_reports_the_effective_tick_and_metrics_flag() {
+        let settings = ConsoleStreamSettings {
+            tick: Duration::from_millis(100),
+            traces_enabled: false,
+            metrics_enabled: true,
+        };
+        let events = console_initial_events(
+            &TraceStore::new(4),
+            &TraceMetrics::new(4, 8),
+            vec![],
+            10_000,
+            1_000,
+            &settings,
+        );
+        assert_eq!(events[0].data["tickMs"], 250);
+        assert_eq!(events[0].data["tracesEnabled"], false);
+        assert_eq!(events[0].data["metricsEnabled"], false);
+    }
+    #[tokio::test]
+    async fn console_stream_reads_a_fresh_snapshot_per_connection() {
+        let traces = Arc::new(TraceStore::new(8));
+        let hub = ConsoleStreamHub::start(
+            traces.clone(),
+            Arc::new(TraceMetrics::new(4, 8)),
+            Arc::new(Source),
+            || 10_000,
+            ConsoleStreamSettings::default(),
+        );
+        let (first, _) = hub.subscribe();
+        assert_eq!(first[0].data["buffered"], 0);
+        record_console_trace(&traces, 9_000);
+        traces.set_capacity(6);
+        let (second, _) = hub.subscribe();
+        assert_eq!(second[0].data["buffered"], 1);
+        assert_eq!(second[0].data["capacity"], 6);
+        assert_eq!(second[1].data[0]["uri"], "/hello");
     }
     #[tokio::test]
     async fn trace_stream_route_is_exposed_at_the_protean_path() {
@@ -3772,7 +3961,7 @@ mod tests {
             Arc::new(TraceMetrics::new(4, 8)),
             Arc::new(Source),
             || 10_000,
-            Duration::from_secs(1),
+            ConsoleStreamSettings::default(),
         ));
         let response = trace_stream_router(hub)
             .oneshot(

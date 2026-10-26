@@ -346,6 +346,7 @@ mod tests {
             include_bytes!("../../../docs/verification/backend-matrix-2026-10-12.json").as_slice(),
             include_bytes!("../../../docs/verification/backend-matrix-2026-10-19.json").as_slice(),
             include_bytes!("../../../docs/verification/backend-matrix-2026-10-20.json").as_slice(),
+            include_bytes!("../../../docs/verification/backend-matrix-2026-10-26.json").as_slice(),
         ] {
             BackendMatrixReport::from_json(bytes)
                 .unwrap()

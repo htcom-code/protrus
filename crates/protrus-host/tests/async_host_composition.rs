@@ -102,6 +102,8 @@ fn config(directory: &TestDirectory, key: &SigningKey) -> AsyncWasmBootstrapConf
         sqlite_scopes: BTreeMap::new(),
         module_db_scopes: BTreeMap::new(),
         gate_approval_required: false,
+        mcp_enabled: false,
+        mcp_stdio: false,
         identity: None,
     }
 }
@@ -325,13 +327,13 @@ impl SecretScan {
         let response = protrus_web::router_with_mcp(source, true)
             .oneshot(Request::post("/platform/mcp")
                 .header("content-type", "application/json")
-                .body(Body::from(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"protrus.list_modules","arguments":{}}}"#))
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"protean.list_modules","arguments":{}}}"#))
                 .unwrap())
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
-        self.check("MCP protrus.list_modules", &String::from_utf8_lossy(&body));
+        self.check("MCP protean.list_modules", &String::from_utf8_lossy(&body));
     }
 }
 
@@ -376,7 +378,7 @@ async fn assert_status_equivalence(
     let response = protrus_web::router_with_mcp(source.clone(), true)
         .oneshot(Request::post("/platform/mcp")
             .header("content-type", "application/json")
-            .body(Body::from(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"protrus.list_modules","arguments":{}}}"#))
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"protean.list_modules","arguments":{}}}"#))
             .unwrap())
         .await
         .unwrap();
@@ -712,6 +714,8 @@ async fn signed_worker_deployment_composes_ready_endpoint_into_host_route_and_dr
         trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(&key))]),
         database_provisioning: None,
         gate_approval_required: false,
+        mcp_enabled: false,
+        mcp_stdio: false,
         identity: None,
     };
     let deployment = WorkerProcessDeployment::from_config(worker_config.clone()).unwrap();
@@ -809,6 +813,8 @@ async fn signed_worker_dependency_update_keeps_old_route_on_failed_consumer() {
         trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(&key))]),
         database_provisioning: None,
         gate_approval_required: false,
+        mcp_enabled: false,
+        mcp_stdio: false,
         identity: None,
     })
     .unwrap();
@@ -1106,6 +1112,8 @@ async fn signed_worker_stream_component_reads_registered_host_service() {
         trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(&key))]),
         database_provisioning: None,
         gate_approval_required: false,
+        mcp_enabled: false,
+        mcp_stdio: false,
         identity: None,
     })
     .unwrap();
@@ -1286,6 +1294,8 @@ fn signed_worker_postgres_scope_routes_and_reuses_data_after_host_restart() {
             container_db_host: "host.docker.internal".into(),
         }),
         gate_approval_required: false,
+        mcp_enabled: false,
+        mcp_stdio: false,
         identity: None,
     };
 
@@ -1797,6 +1807,8 @@ fn oci_fixture(with_postgres: bool) -> OciFixture {
             container_db_host: "pg".into(),
         }),
         gate_approval_required: false,
+        mcp_enabled: false,
+        mcp_stdio: false,
         identity: None,
     };
     OciFixture {

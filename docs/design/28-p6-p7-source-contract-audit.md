@@ -46,8 +46,10 @@ than OAuth/multi-principal application auth and differs from Java's delegated au
 behind TLS or a trusted TLS terminator, provision the token file with owner-only permissions, and configure an
 application-specific identity provider instead when multiple actors/scopes are needed. MCP stdio injects the fixed
 `stdio-local` principal because the spawning local process is the trust boundary; this adapts Java's null caller to an
-explicit Rust principal, while both transports still pass through the same authorizer. MCP and stdio remain disabled
-unless the host binary selects the stdio mode.
+explicit Rust principal, while both transports still pass through the same authorizer. MCP follows Protean's
+`mcp.enabled` and `mcp.stdio`: the bootstrap keys `mcp_enabled` (mounts `/platform/mcp`) and `mcp_stdio` (adds stdio, only
+when MCP is enabled) default to off in every `execution_mode`. The former `oci-stdio`/`worker-stdio` modes are removed;
+they made MCP a topology choice, which Protean never did.
 
 ### Implementation status
 

@@ -755,7 +755,7 @@ async fn mcp_post(
         },
         "tools/list" => json!({"tools": [
             {
-                "name": "protrus.list_modules",
+                "name": "protean.list_modules",
                 "title": "List Modules",
                 "description": "Retrieves the status list of deployed modules.",
                 "inputSchema": {"type": "object", "properties": {}},
@@ -763,14 +763,14 @@ async fn mcp_post(
                 "annotations": {"readOnlyHint": true}
             },
             {
-                "name": "protrus.deploy_module",
+                "name": "protean.deploy_module",
                 "title": "Deploy Module",
                 "description": "Deploys a signed artifact using the same request accepted by POST /platform/modules.",
                 "inputSchema": {"type": "object", "properties": {"idempotency_key": {"type": "string"}, "record": {"type": "object"}, "routes": {"type": "array"}, "signed_artifact": {"type": ["object", "null"]}}, "required": ["idempotency_key", "record", "routes"]},
                 "annotations": {"readOnlyHint": false, "destructiveHint": false}
             },
             {
-                "name": "protrus.uninstall_module",
+                "name": "protean.uninstall_module",
                 "title": "Uninstall Module",
                 "description": "Uninstalls a module by its id using the same command as DELETE /platform/modules/{module_id}.",
                 "inputSchema": {"type": "object", "properties": {"module_id": {"type": "string"}}, "required": ["module_id"]},
@@ -784,7 +784,7 @@ async fn mcp_post(
                 .and_then(Value::as_str);
             if !matches!(
                 name,
-                Some("protrus.list_modules" | "protrus.deploy_module" | "protrus.uninstall_module")
+                Some("protean.list_modules" | "protean.deploy_module" | "protean.uninstall_module")
             ) {
                 return if notification {
                     StatusCode::ACCEPTED.into_response()
@@ -808,10 +808,10 @@ async fn mcp_post(
                 .get("params")
                 .and_then(|params| params.get("arguments"));
             let command_result = match name {
-                Some("protrus.list_modules") => {
+                Some("protean.list_modules") => {
                     mcp_list_modules(&*source).map(|modules| json!({"modules": modules}))
                 }
-                Some("protrus.deploy_module") => {
+                Some("protean.deploy_module") => {
                     let input = arguments
                         .cloned()
                         .ok_or_else(|| "missing tool arguments".to_owned())
@@ -839,7 +839,7 @@ async fn mcp_post(
                         })
                     })
                 }
-                Some("protrus.uninstall_module") => arguments
+                Some("protean.uninstall_module") => arguments
                     .and_then(|arguments| arguments.get("module_id"))
                     .and_then(Value::as_str)
                     .ok_or_else(|| "module_id is required".to_owned())
@@ -2558,7 +2558,7 @@ mod tests {
                 Request::post("/platform/mcp")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"protrus.list_modules","arguments":{}}}"#,
+                        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"protean.list_modules","arguments":{}}}"#,
                     ))
                     .unwrap(),
             )
@@ -2599,22 +2599,22 @@ mod tests {
         assert!(
             tools
                 .iter()
-                .any(|tool| tool["name"] == "protrus.list_modules")
+                .any(|tool| tool["name"] == "protean.list_modules")
         );
         assert!(
             tools
                 .iter()
-                .any(|tool| tool["name"] == "protrus.deploy_module")
+                .any(|tool| tool["name"] == "protean.deploy_module")
         );
         assert!(
             tools
                 .iter()
-                .any(|tool| tool["name"] == "protrus.uninstall_module")
+                .any(|tool| tool["name"] == "protean.uninstall_module")
         );
         assert_eq!(
             tools
                 .iter()
-                .find(|tool| tool["name"] == "protrus.list_modules")
+                .find(|tool| tool["name"] == "protean.list_modules")
                 .unwrap()["outputSchema"]["properties"]["modules"]["type"],
             "array"
         );
@@ -2655,7 +2655,7 @@ mod tests {
             .oneshot(
                 Request::post("/platform/mcp")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"protrus.uninstall_module","arguments":{"module_id":"hello"}}}"#))
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"protean.uninstall_module","arguments":{"module_id":"hello"}}}"#))
                     .unwrap(),
             )
             .await
@@ -2822,7 +2822,7 @@ mod tests {
                 Request::post("/platform/mcp")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"protrus.list_modules","arguments":[]}}"#,
+                        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"protean.list_modules","arguments":[]}}"#,
                     ))
                     .unwrap(),
             )

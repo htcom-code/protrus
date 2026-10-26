@@ -83,6 +83,13 @@ pub struct HostBootstrapConfig {
     /// Protean `gate.approval.required`: installs wait as pending until approved. Default off.
     #[serde(default)]
     pub gate_approval_required: bool,
+    /// Protean `mcp.enabled` (restart, default off): mounts `POST /platform/mcp`.
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    /// Protean `mcp.stdio` (restart, default off): also serves MCP on stdio. Like Protean, it
+    /// only takes effect when `mcp_enabled` is on.
+    #[serde(default)]
+    pub mcp_stdio: bool,
     #[serde(default)]
     pub identity: Option<HostIdentityBootstrapConfig>,
 }
@@ -197,6 +204,13 @@ pub struct AsyncWasmBootstrapConfig {
     /// Protean `gate.approval.required`: installs wait as pending until approved. Default off.
     #[serde(default)]
     pub gate_approval_required: bool,
+    /// Protean `mcp.enabled` (restart, default off): mounts `POST /platform/mcp`.
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    /// Protean `mcp.stdio` (restart, default off): also serves MCP on stdio. Like Protean, it
+    /// only takes effect when `mcp_enabled` is on.
+    #[serde(default)]
+    pub mcp_stdio: bool,
     #[serde(default)]
     pub identity: Option<HostIdentityBootstrapConfig>,
 }
@@ -992,6 +1006,13 @@ pub struct WorkerProcessBootstrapConfig {
     /// Protean `gate.approval.required`: installs wait as pending until approved. Default off.
     #[serde(default)]
     pub gate_approval_required: bool,
+    /// Protean `mcp.enabled` (restart, default off): mounts `POST /platform/mcp`.
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    /// Protean `mcp.stdio` (restart, default off): also serves MCP on stdio. Like Protean, it
+    /// only takes effect when `mcp_enabled` is on.
+    #[serde(default)]
+    pub mcp_stdio: bool,
     #[serde(default)]
     pub identity: Option<HostIdentityBootstrapConfig>,
 }
@@ -2627,6 +2648,8 @@ mod tests {
             trusted_signers_hex: BTreeMap::from([("test".into(), "zz".into())]),
             database_provisioning: None,
             gate_approval_required: false,
+            mcp_enabled: false,
+            mcp_stdio: false,
             identity: None,
         };
         assert!(config.validate().unwrap_err().contains("absolute"));
@@ -2720,6 +2743,8 @@ mod tests {
             )]),
             database_provisioning: None,
             gate_approval_required: false,
+            mcp_enabled: false,
+            mcp_stdio: false,
             identity: None,
         };
 

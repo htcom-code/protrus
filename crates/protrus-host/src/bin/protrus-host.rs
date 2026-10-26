@@ -47,8 +47,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match mode {
         "oci" => serve_oci(config_path, listen_address).await?,
         "worker" => serve_worker(config_path, listen_address).await?,
-        "oci-stdio" => serve_oci_stdio(config_path, listen_address).await?,
-        "worker-stdio" => serve_worker_stdio(config_path, listen_address).await?,
         "async-wasm" => serve_async_wasm(config_path, listen_address).await?,
         _ => return Err(format!("unsupported host execution_mode: {mode}").into()),
     }
@@ -68,33 +66,12 @@ async fn serve_worker(
             .as_ref()
             .map(|identity| identity.principal.clone()),
     ));
+    let mcp = McpTransport::from_flags(config.mcp_enabled, config.mcp_stdio);
     let deployment = WorkerProcessDeployment::from_config(config)?;
     deployment.reconcile_stored()?;
-    let listener = tokio::net::TcpListener::bind(listen_address).await?;
-    let application = deployment.application_with_identity_provider(authorizer, identity);
-    axum::serve(listener, application)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
-    Ok(())
-}
-
-async fn serve_worker_stdio(
-    config_path: PathBuf,
-    listen_address: SocketAddr,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let config: WorkerProcessBootstrapConfig =
-        serde_json::from_slice(&std::fs::read(config_path)?)?;
-    let identity = identity_provider(config.identity.as_ref())?;
-    let authorizer = Arc::new(HostControlAuthorizer::new(
-        config
-            .identity
-            .as_ref()
-            .map(|identity| identity.principal.clone()),
-    ));
-    let deployment = WorkerProcessDeployment::from_config(config)?;
-    deployment.reconcile_stored()?;
-    let application = deployment.application_with_mcp_identity_provider(true, authorizer, identity);
-    serve_stdio(application, listen_address).await
+    let application =
+        deployment.application_with_mcp_identity_provider(mcp.http, authorizer, identity);
+    serve(application, listen_address, mcp).await
 }
 
 async fn serve_oci(
@@ -102,22 +79,7 @@ async fn serve_oci(
     listen_address: SocketAddr,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config = HostBootstrapConfig::from_json_file(config_path)?;
-    serve_oci_config(config, listen_address, false).await
-}
-
-async fn serve_oci_stdio(
-    config_path: PathBuf,
-    listen_address: SocketAddr,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let config = HostBootstrapConfig::from_json_file(config_path)?;
-    serve_oci_config(config, listen_address, true).await
-}
-
-async fn serve_oci_config(
-    config: HostBootstrapConfig,
-    listen_address: SocketAddr,
-    stdio: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+    let mcp = McpTransport::from_flags(config.mcp_enabled, config.mcp_stdio);
     let secret_path = config.control_secret_file.clone();
     let identity = identity_provider(config.identity.as_ref())?;
     let authorizer = Arc::new(HostControlAuthorizer::new(
@@ -151,19 +113,12 @@ async fn serve_oci_config(
             control,
             routes,
             worker_proxy,
-            stdio,
+            mcp.http,
             authorizer,
         ),
         identity,
     );
-    if stdio {
-        return serve_stdio(application, listen_address).await;
-    }
-    let listener = tokio::net::TcpListener::bind(listen_address).await?;
-    axum::serve(listener, application)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
-    Ok(())
+    serve(application, listen_address, mcp).await
 }
 
 async fn serve_async_wasm(
@@ -178,11 +133,40 @@ async fn serve_async_wasm(
             .as_ref()
             .map(|identity| identity.principal.clone()),
     ));
+    let mcp = McpTransport::from_flags(config.mcp_enabled, config.mcp_stdio);
     let deployment = AsyncWasmDeployment::from_config(config)?;
     let application = apply_identity(
-        deployment.router_with_authorizer(false, authorizer),
+        deployment.router_with_authorizer(mcp.http, authorizer),
         identity,
     );
+    serve(application, listen_address, mcp).await
+}
+
+/// Protean's `mcp.enabled` mounts `/platform/mcp`; `mcp.stdio` adds stdio only when MCP is
+/// enabled, because Protean registers the stdio bean inside the enabled-only MCP configuration.
+#[derive(Clone, Copy)]
+struct McpTransport {
+    http: bool,
+    stdio: bool,
+}
+
+impl McpTransport {
+    fn from_flags(enabled: bool, stdio: bool) -> Self {
+        Self {
+            http: enabled,
+            stdio: enabled && stdio,
+        }
+    }
+}
+
+async fn serve(
+    application: axum::Router,
+    listen_address: SocketAddr,
+    mcp: McpTransport,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if mcp.stdio {
+        return serve_stdio(application, listen_address).await;
+    }
     let listener = tokio::net::TcpListener::bind(listen_address).await?;
     axum::serve(listener, application)
         .with_graceful_shutdown(shutdown_signal())

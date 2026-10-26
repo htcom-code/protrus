@@ -4,7 +4,7 @@
 //! evidence containers; they do not infer a pass from a unit test count. `Partial`
 //! records evidence that exists but does not cover the whole criterion or cell.
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const REQUIRED_CRITERIA: [&str; 6] = [
     "route",
@@ -42,6 +42,7 @@ pub enum Verdict {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CriterionResult {
     pub name: String,
     pub verdict: Verdict,
@@ -52,29 +53,64 @@ pub struct CriterionResult {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MatrixCell {
     pub backend: Backend,
     pub provisioning: Provisioning,
     pub verdict: Verdict,
+    /// Revision whose run produced this cell's evidence, when it differs from the report's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
     pub criteria: Vec<CriterionResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Cell-level evidence used by the first recorded report.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_utc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_utc: Option<String>,
+    /// Commands that ran for this cell alone; their wall time is the cell's run time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<CommandResult>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommandResult {
     pub command: String,
     pub result: Verdict,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_utc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_utc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BackendMatrixReport {
     pub schema_version: u32,
     pub source_revision: String,
     pub recorded_at_utc: String,
     pub environment: String,
+    /// Single fixture digest used by the first recorded report; later reports use `fixture_digests`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixture_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fixture_digests: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_image_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_verdict: Option<Verdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_reason: Option<String>,
+    /// Free-text timing note from hand-written reports that predate per-cell timestamps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_timing: Option<String>,
     #[serde(default)]
     pub commands: Vec<CommandResult>,
     pub cells: Vec<MatrixCell>,
@@ -90,6 +126,34 @@ pub enum MatrixError {
     Criteria { backend: Backend, provisioning: Provisioning },
     #[error("backend matrix cell {backend:?}/{provisioning:?} verdict does not match its criteria")]
     Verdict { backend: Backend, provisioning: Provisioning },
+    #[error("backend matrix cell {backend:?}/{provisioning:?} has an incomplete or reversed time range")]
+    Timing { backend: Backend, provisioning: Provisioning },
+    #[error("backend matrix release verdict claims pass while a cell does not pass")]
+    Release,
+}
+
+/// The only verdict a cell may record: a failed cell command fails it, otherwise its criteria decide.
+pub fn expected_cell_verdict(cell: &MatrixCell) -> Verdict {
+    if cell.commands.iter().any(|command| command.result == Verdict::Fail) {
+        Verdict::Fail
+    } else if cell
+        .criteria
+        .iter()
+        .all(|item| matches!(item.verdict, Verdict::Pass | Verdict::NotApplicable))
+        && cell.criteria.iter().any(|item| item.verdict == Verdict::Pass)
+    {
+        Verdict::Pass
+    } else if cell.criteria.iter().any(|item| item.verdict == Verdict::Fail) {
+        Verdict::Fail
+    } else if cell.criteria.iter().any(|item| item.verdict == Verdict::Blocked) {
+        Verdict::Blocked
+    } else if cell.criteria.iter().all(|item| item.verdict == Verdict::NotApplicable) {
+        Verdict::NotApplicable
+    } else if cell.criteria.iter().any(|item| item.verdict == Verdict::Partial) {
+        Verdict::Partial
+    } else {
+        Verdict::Skipped
+    }
 }
 
 impl BackendMatrixReport {
@@ -121,29 +185,31 @@ impl BackendMatrixReport {
                     provisioning: cell.provisioning,
                 });
             }
-            let expected = if cell
-                .criteria
-                .iter()
-                .all(|item| matches!(item.verdict, Verdict::Pass | Verdict::NotApplicable))
-                && cell.criteria.iter().any(|item| item.verdict == Verdict::Pass)
-            {
-                Verdict::Pass
-            } else if cell.criteria.iter().any(|item| item.verdict == Verdict::Fail) {
-                Verdict::Fail
-            } else if cell.criteria.iter().any(|item| item.verdict == Verdict::Blocked) {
-                Verdict::Blocked
-            } else if cell.criteria.iter().all(|item| item.verdict == Verdict::NotApplicable) {
-                Verdict::NotApplicable
-            } else if cell.criteria.iter().any(|item| item.verdict == Verdict::Partial) {
-                Verdict::Partial
-            } else {
-                Verdict::Skipped
-            };
+            let expected = expected_cell_verdict(cell);
             if cell.verdict != expected {
                 return Err(MatrixError::Verdict {
                     backend: cell.backend,
                     provisioning: cell.provisioning,
                 });
+            }
+            let ranges = std::iter::once((&cell.started_at_utc, &cell.finished_at_utc)).chain(
+                cell.commands
+                    .iter()
+                    .map(|command| (&command.started_at_utc, &command.finished_at_utc)),
+            );
+            for range in ranges {
+                // RFC 3339 UTC timestamps with a fixed `Z` suffix order lexically.
+                let valid = match range {
+                    (None, None) => true,
+                    (Some(started), Some(finished)) => started <= finished,
+                    _ => false,
+                };
+                if !valid {
+                    return Err(MatrixError::Timing {
+                        backend: cell.backend,
+                        provisioning: cell.provisioning,
+                    });
+                }
             }
             for criterion in &cell.criteria {
                 let has_reason = criterion
@@ -160,6 +226,11 @@ impl BackendMatrixReport {
                     });
                 }
             }
+        }
+        if self.release_verdict == Some(Verdict::Pass)
+            && self.cells.iter().any(|cell| cell.verdict != Verdict::Pass)
+        {
+            return Err(MatrixError::Release);
         }
         Ok(())
     }
@@ -196,8 +267,13 @@ mod tests {
             backend,
             provisioning,
             verdict: criterion_verdict,
+            source_revision: None,
             criteria,
             reason: None,
+            evidence: vec![],
+            started_at_utc: None,
+            finished_at_utc: None,
+            commands: vec![],
         }
     }
 
@@ -208,6 +284,11 @@ mod tests {
             recorded_at_utc: "2026-10-12T00:00:00Z".into(),
             environment: "fixture".into(),
             fixture_digest: None,
+            fixture_digests: BTreeMap::new(),
+            worker_image_digest: None,
+            release_verdict: None,
+            release_reason: None,
+            validation_timing: None,
             commands: vec![],
             cells: [Backend::Wasm, Backend::Worker, Backend::Oci]
                 .into_iter()
@@ -295,5 +376,64 @@ mod tests {
         matrix.cells[0].criteria[3].evidence.clear();
         matrix.cells[0].criteria[3].reason = Some("no secret channel on this backend".into());
         assert!(matrix.validate().is_ok());
+    }
+
+    fn timed(result: Verdict, started: &str, finished: &str) -> CommandResult {
+        CommandResult {
+            command: "cargo test".into(),
+            result,
+            summary: "fixture".into(),
+            started_at_utc: Some(started.into()),
+            finished_at_utc: Some(finished.into()),
+            duration_ms: Some(1),
+        }
+    }
+
+    #[test]
+    fn a_failed_cell_command_fails_the_cell() {
+        let mut matrix = report();
+        matrix.cells[2].commands = vec![timed(
+            Verdict::Fail,
+            "2026-10-26T00:00:00Z",
+            "2026-10-26T00:00:01Z",
+        )];
+        assert!(matches!(matrix.validate(), Err(MatrixError::Verdict { .. })));
+        matrix.cells[2].verdict = Verdict::Fail;
+        assert!(matrix.validate().is_ok());
+    }
+
+    #[test]
+    fn time_ranges_must_be_complete_and_ordered() {
+        let mut matrix = report();
+        matrix.cells[0].started_at_utc = Some("2026-10-26T00:00:02Z".into());
+        assert!(matches!(matrix.validate(), Err(MatrixError::Timing { .. })));
+        matrix.cells[0].finished_at_utc = Some("2026-10-26T00:00:01Z".into());
+        assert!(matches!(matrix.validate(), Err(MatrixError::Timing { .. })));
+        matrix.cells[0].finished_at_utc = Some("2026-10-26T00:00:03Z".into());
+        matrix.cells[0].commands = vec![timed(
+            Verdict::Pass,
+            "2026-10-26T00:00:02Z",
+            "2026-10-26T00:00:03Z",
+        )];
+        assert!(matrix.validate().is_ok());
+    }
+
+    #[test]
+    fn release_cannot_pass_over_a_non_passing_cell() {
+        let mut matrix = report();
+        matrix.release_verdict = Some(Verdict::Pass);
+        assert!(matrix.validate().is_ok());
+        matrix.cells[1].criteria[0].verdict = Verdict::Skipped;
+        matrix.cells[1].criteria[0].reason = Some("not run".into());
+        matrix.cells[1].verdict = Verdict::Skipped;
+        assert_eq!(matrix.validate(), Err(MatrixError::Release));
+    }
+
+    #[test]
+    fn unknown_report_fields_are_rejected() {
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&report().to_json().unwrap()).unwrap();
+        json["fixture_digestz"] = serde_json::json!("sha256:typo");
+        assert!(BackendMatrixReport::from_json(json.to_string().as_bytes()).is_err());
     }
 }

@@ -86,6 +86,16 @@ git commit, started/finished time, OS/runtime/tool versions, fixture digest를 �
 아니며 required cell의 skip/미보고은 release failure다. `not_applicable`은 capability 자체가 존재하지
 않는 경우에만 허용하고 reason code를 요구한다.
 
+생성기는 `cargo run -p protrus-testkit --bin backend-matrix`다. 가장 최근의
+`docs/verification/backend-matrix-*.json`에서 criterion 판정과 evidence를 읽고, 셀마다 그 셀에만 속한
+테스트를 `--exact --include-ignored`로 다시 실행한다. 셀의 시작·종료 시각과 명령별 소요 시간, git
+revision, OS/rustc/Docker 버전, fixture digest, fixture container cleanup scan을
+`artifacts/verification/poc-report.{json,md}`에 쓴다. 이름으로 지정한 테스트가 하나라도 실행되지 않거나
+실패하면 그 셀은 `fail`이다. `--exact` 필터가 아무것도 고르지 못해도 cargo는 성공으로 끝나기 때문이다.
+여러 셀을 한 함수에서 함께 검증하는 테스트는 셀별 시간을 낼 수 없으므로 셀 단위 테스트로 나눈다.
+worker와 OCI 셀에는 Docker가 필요하다. 판정을 기록으로 남길 때는 생성된 JSON을 새 날짜의
+`docs/verification/backend-matrix-<date>.json`으로 커밋한다.
+
 ## 6. MCP black-box scenario suite
 
 `java_mcp`의 runbook과 fixture들을 Rust artifact 형태로 이식한다. runner는 HTTP/stdio MCP client이며,

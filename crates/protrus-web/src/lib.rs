@@ -1419,6 +1419,21 @@ async fn dispatch_component(
     let Some(target) = state.routes.resolve(&key) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let attribution = ModuleTraceAttribution {
+        module_id: target.module_id.to_string(),
+        pattern: parts.uri.path().to_owned(),
+    };
+    let mut response = dispatch_to_target(state, parts, body, target).await;
+    response.extensions_mut().insert(attribution);
+    response
+}
+
+async fn dispatch_to_target(
+    state: ComponentDispatchState,
+    parts: axum::http::request::Parts,
+    body: Body,
+    target: protrus_router::RouteTarget,
+) -> Response {
     if let Some(worker_proxy) = state.worker_proxy.as_ref() {
         let body = match to_bytes(body, MAX_PROXY_BODY_BYTES).await {
             Ok(body) => body.to_vec(),
@@ -1529,7 +1544,8 @@ async fn dispatch_component(
     } else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    match result {
+    // The invocation recorded this request with its runtime phase (design 25 §3).
+    let mut response = match result {
         Ok(component) => {
             let status = StatusCode::from_u16(component.status).unwrap_or(StatusCode::BAD_GATEWAY);
             let mut response = (status, Body::from(component.body)).into_response();
@@ -1561,7 +1577,94 @@ async fn dispatch_component(
             StatusCode::BAD_REQUEST.into_response()
         }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
+    };
+    response.extensions_mut().insert(InvocationTraced);
+    response
+}
+
+/// Response marker: the component invocation already recorded this request's trace.
+#[derive(Clone, Copy)]
+struct InvocationTraced;
+
+/// The module a data-plane request was routed to, as Java's `RequestTraceFilter` attributes a
+/// request through the registrar or the reverse proxy's path map.
+#[derive(Clone)]
+struct ModuleTraceAttribution {
+    module_id: String,
+    pattern: String,
+}
+
+/// Records every request into `traces` and `metrics` as Java's `RequestTraceFilter` does, except
+/// the trace surface itself (`/platform/traces*`) so the Console does not observe its own polling.
+/// Recording follows the live `trace.enabled` switch; aggregation follows `trace.metrics.enabled`.
+pub fn with_request_traces(
+    router: Router,
+    traces: Arc<TraceStore>,
+    metrics: Arc<TraceMetrics>,
+) -> Router {
+    router.layer(axum::middleware::from_fn(
+        move |request: Request, next: axum::middleware::Next| {
+            let (traces, metrics) = (traces.clone(), metrics.clone());
+            async move {
+                if !traces.enabled() || request.uri().path().starts_with("/platform/traces") {
+                    return next.run(request).await;
+                }
+                let method = request.method().to_string();
+                let uri = request.uri().path().to_owned();
+                let matched = request
+                    .extensions()
+                    .get::<axum::extract::MatchedPath>()
+                    .map(|path| path.as_str().to_owned());
+                let trace_id = request
+                    .headers()
+                    .get("x-request-id")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned);
+                let started = std::time::Instant::now();
+                let response = next.run(request).await;
+                let latency_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+                let epoch_millis = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                let status = response.status().as_u16();
+                let attribution = response.extensions().get::<ModuleTraceAttribution>();
+                let module_id = attribution.map(|module| module.module_id.clone());
+                let pattern = attribution.map(|module| module.pattern.clone()).or(matched);
+                metrics.observe(module_id.as_deref(), status, latency_ms, None, epoch_millis);
+                if response.extensions().get::<InvocationTraced>().is_none() {
+                    traces.record(protrus_observe::TraceInput {
+                        epoch_millis,
+                        method,
+                        uri,
+                        pattern,
+                        module_id,
+                        status,
+                        latency_ms,
+                        error: None,
+                        trace_id,
+                    });
+                }
+                response
+            }
+        },
+    ))
+}
+
+/// Mounts Protean's `TraceAdminController` surface (`/platform/traces`, `/metrics`, `/stream`)
+/// over the hub's store and metrics, and records the application's requests into them.
+pub fn with_trace_surface(router: Router, hub: Arc<ConsoleStreamHub>) -> Router {
+    let (traces, metrics) = (hub.traces().clone(), hub.metrics().clone());
+    with_request_traces(
+        router
+            .merge(trace_router(traces.clone()))
+            .merge(trace_metrics_router(metrics.clone()))
+            .merge(trace_stream_router(hub)),
+        traces,
+        metrics,
+    )
 }
 
 fn worker_http_response(
@@ -1622,24 +1725,19 @@ pub const CONSOLE_STREAM_MIN_TICK: Duration = Duration::from_millis(250);
 const CONSOLE_INITIAL_TRACES: usize = 200;
 const CONSOLE_SUMMARY_WINDOW_MILLIS: u64 = 60_000;
 
-/// Facts the embedder owns and the hub cannot observe for itself.
+/// Facts the embedder owns and the hub cannot observe for itself. Whether traces and metrics are
+/// recorded is not one of them: the hub reads those live switches from `TraceStore` and
+/// `TraceMetrics` at connect time, as Java's `ready` frame reads `trace.*` per connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConsoleStreamSettings {
     /// Requested push interval; the hub runs `max(tick, CONSOLE_STREAM_MIN_TICK)`.
     pub tick: Duration,
-    /// Whether request traces are being recorded into the hub's `TraceStore`.
-    pub traces_enabled: bool,
-    /// Whether the embedder feeds `TraceMetrics` from its request path. Nothing in this crate
-    /// does, so the default is `false` rather than a promise of rows that never arrive.
-    pub metrics_enabled: bool,
 }
 
 impl Default for ConsoleStreamSettings {
     fn default() -> Self {
         Self {
             tick: CONSOLE_STREAM_DEFAULT_TICK,
-            traces_enabled: true,
-            metrics_enabled: false,
         }
     }
 }
@@ -1671,15 +1769,21 @@ pub struct StreamReady {
 }
 
 impl StreamReady {
-    fn new(settings: &ConsoleStreamSettings, buffered: usize, capacity: usize) -> Self {
+    fn new(
+        settings: &ConsoleStreamSettings,
+        traces: &TraceStore,
+        metrics: &TraceMetrics,
+        buffered: usize,
+    ) -> Self {
         Self {
             platform: "protrus",
             platform_version: Some(env!("CARGO_PKG_VERSION")),
-            traces_enabled: settings.traces_enabled,
-            metrics_enabled: settings.traces_enabled && settings.metrics_enabled,
+            traces_enabled: traces.enabled(),
+            // Recording is gated before aggregation, so metrics are on only while traces are.
+            metrics_enabled: traces.enabled() && metrics.enabled(),
             buffered,
             tick_ms: settings.effective_tick().as_millis() as u64,
-            capacity,
+            capacity: traces.capacity(),
         }
     }
 }
@@ -1691,6 +1795,8 @@ pub struct ConsoleStreamHub {
     source: Arc<dyn ControlPlaneSource>,
     now_millis: Arc<dyn Fn() -> u64 + Send + Sync>,
     settings: ConsoleStreamSettings,
+    /// Live `trace.summary-window-ms`, read on every tick and connection.
+    summary_window_ms: Arc<AtomicU64>,
     events: broadcast::Sender<ConsoleEvent>,
 }
 
@@ -1706,12 +1812,14 @@ impl ConsoleStreamHub {
     ) -> Self {
         let (events, _) = broadcast::channel(16);
         let now_millis: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(now_millis);
+        let summary_window_ms = Arc::new(AtomicU64::new(CONSOLE_SUMMARY_WINDOW_MILLIS));
         let hub = Self {
             traces: traces.clone(),
             metrics: metrics.clone(),
             source: source.clone(),
             now_millis: now_millis.clone(),
             settings,
+            summary_window_ms: summary_window_ms.clone(),
             events: events.clone(),
         };
         let sender = events;
@@ -1746,7 +1854,7 @@ impl ConsoleStreamHub {
                 let summary = TraceSummary::from_traces(
                     traces.after(0),
                     now_millis(),
-                    CONSOLE_SUMMARY_WINDOW_MILLIS,
+                    summary_window_ms.load(Ordering::Relaxed),
                     modules
                         .iter()
                         .filter(|module| module.desired_state == "ACTIVE")
@@ -1783,10 +1891,24 @@ impl ConsoleStreamHub {
             &self.metrics,
             modules,
             (self.now_millis)(),
-            CONSOLE_SUMMARY_WINDOW_MILLIS,
+            self.summary_window_ms(),
             &self.settings,
         );
         (initial, receiver)
+    }
+
+    pub fn traces(&self) -> &Arc<TraceStore> {
+        &self.traces
+    }
+    pub fn metrics(&self) -> &Arc<TraceMetrics> {
+        &self.metrics
+    }
+    pub fn summary_window_ms(&self) -> u64 {
+        self.summary_window_ms.load(Ordering::Relaxed)
+    }
+    /// Applies `trace.summary-window-ms`; `TraceSummary` floors the window to one second.
+    pub fn set_summary_window_ms(&self, window_ms: u64) {
+        self.summary_window_ms.store(window_ms, Ordering::Relaxed);
     }
 }
 
@@ -1846,7 +1968,7 @@ pub fn console_initial_events(
         limit: CONSOLE_INITIAL_TRACES,
         ..Default::default()
     });
-    let ready = StreamReady::new(settings, trace_snapshot.len(), traces.capacity());
+    let ready = StreamReady::new(settings, traces, metrics, trace_snapshot.len());
     let summary = TraceSummary::from_traces(
         traces.after(0),
         now_millis,
@@ -3606,10 +3728,15 @@ mod tests {
             .unwrap();
         let workers = Arc::new(WorkerHttpProxy::default());
         workers.register(record.module_id, record.revision, Arc::new(WorkerEcho));
-        let response = component_dispatch_router_with_worker(
-            routes,
-            Arc::new(ComponentInvocationRegistry::default()),
-            workers,
+        let traces = Arc::new(TraceStore::new(4));
+        let response = with_request_traces(
+            component_dispatch_router_with_worker(
+                routes,
+                Arc::new(ComponentInvocationRegistry::default()),
+                workers,
+            ),
+            traces.clone(),
+            Arc::new(TraceMetrics::new(4, 8)),
         )
         .oneshot(
             Request::post("/worker/echo?via=host")
@@ -3626,6 +3753,10 @@ mod tests {
             .unwrap()
             .to_bytes();
         assert_eq!(body.as_ref(), b"worker:hello");
+        let trace = traces.after(0).pop().unwrap();
+        assert_eq!(trace.module_id.as_deref(), Some("hello"), "proxied routes are attributed");
+        assert_eq!(trace.pattern.as_deref(), Some("/worker/echo"));
+        assert_eq!((trace.uri.as_str(), trace.status), ("/worker/echo", 201));
     }
     #[tokio::test]
     async fn component_fallback_selects_host_registered_async_target() {
@@ -3909,14 +4040,23 @@ mod tests {
                 [protrus_router::RouteKey::parse("POST", "/bounded").unwrap()],
             )
             .unwrap();
-        let response = component_dispatch_router(routes, invocations)
-            .oneshot(Request::post("/bounded").body(Body::from("x")).unwrap())
-            .await
-            .unwrap();
+        let metrics = Arc::new(TraceMetrics::new(4, 8));
+        metrics.set_enabled(true);
+        let response = with_request_traces(
+            component_dispatch_router(routes, invocations),
+            traces.clone(),
+            metrics.clone(),
+        )
+        .oneshot(Request::post("/bounded").body(Body::from("x")).unwrap())
+        .await
+        .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let trace = traces.after(0).pop().unwrap();
-        assert_eq!(trace.status, 400);
-        assert_eq!(trace.error.as_deref(), Some("http"));
+        let recorded = traces.after(0);
+        assert_eq!(recorded.len(), 1, "the request layer does not record it twice");
+        assert_eq!(recorded[0].status, 400);
+        assert_eq!(recorded[0].error.as_deref(), Some("http"));
+        let module = metrics.snapshot(Some("hello")).unwrap();
+        assert_eq!((module.count, module.error_count), (1, 0));
     }
     #[tokio::test]
     async fn component_dispatch_composes_deployment_and_serving() {
@@ -4150,6 +4290,7 @@ mod tests {
     #[tokio::test]
     async fn metrics_route_returns_an_array_for_a_single_module() {
         let metrics = Arc::new(TraceMetrics::new(4, 8));
+        metrics.set_enabled(true);
         metrics.observe(Some("hello"), 200, 4, None, 100);
         let response = trace_metrics_router(metrics)
             .oneshot(
@@ -4241,20 +4382,17 @@ mod tests {
     fn console_ready_reports_the_effective_tick_and_metrics_flag() {
         let settings = ConsoleStreamSettings {
             tick: Duration::from_millis(100),
-            traces_enabled: false,
-            metrics_enabled: true,
         };
-        let events = console_initial_events(
-            &TraceStore::new(4),
-            &TraceMetrics::new(4, 8),
-            vec![],
-            10_000,
-            1_000,
-            &settings,
-        );
+        let (traces, metrics) = (TraceStore::new(4), TraceMetrics::new(4, 8));
+        traces.set_enabled(false);
+        metrics.set_enabled(true);
+        let events = console_initial_events(&traces, &metrics, vec![], 10_000, 1_000, &settings);
         assert_eq!(events[0].data["tickMs"], 250);
         assert_eq!(events[0].data["tracesEnabled"], false);
-        assert_eq!(events[0].data["metricsEnabled"], false);
+        assert_eq!(events[0].data["metricsEnabled"], false, "effective, not the raw switch");
+        traces.set_enabled(true);
+        let events = console_initial_events(&traces, &metrics, vec![], 10_000, 1_000, &settings);
+        assert_eq!(events[0].data["metricsEnabled"], true);
     }
     #[tokio::test]
     async fn console_stream_reads_a_fresh_snapshot_per_connection() {
@@ -4274,6 +4412,52 @@ mod tests {
         assert_eq!(second[0].data["buffered"], 1);
         assert_eq!(second[0].data["capacity"], 6);
         assert_eq!(second[1].data[0]["uri"], "/hello");
+        assert_eq!(second[4].data["windowMs"], 60_000);
+        hub.set_summary_window_ms(5_000);
+        let (third, _) = hub.subscribe();
+        assert_eq!(third[4].data["windowMs"], 5_000);
+    }
+    #[tokio::test]
+    async fn trace_surface_records_requests_but_not_itself() {
+        let hub = Arc::new(ConsoleStreamHub::start(
+            Arc::new(TraceStore::new(8)),
+            Arc::new(TraceMetrics::new(4, 8)),
+            Arc::new(Source),
+            || 10_000,
+            ConsoleStreamSettings::default(),
+        ));
+        hub.metrics().set_enabled(true);
+        let app = with_trace_surface(router(Arc::new(Source)), hub.clone());
+        let get = |uri: &str| Request::get(uri).body(Body::empty()).unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/platform/modules/hello")
+                    .header("x-request-id", " req-1 ")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        app.clone().oneshot(get("/platform/traces")).await.unwrap();
+        app.clone().oneshot(get("/platform/traces/metrics")).await.unwrap();
+
+        let traces = hub.traces().after(0);
+        assert_eq!(traces.len(), 1, "the trace surface is not recorded: {traces:?}");
+        assert_eq!(traces[0].uri, "/platform/modules/hello");
+        assert_eq!(traces[0].pattern.as_deref(), Some("/platform/modules/{module_id}"));
+        assert_eq!(traces[0].module_id, None);
+        assert_eq!(traces[0].trace_id.as_deref(), Some("req-1"));
+        assert_eq!(hub.metrics().snapshots()[0].module_id, "(platform)");
+
+        let (status, body) = send(app.clone(), get("/platform/traces?limit=5")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body[0]["uri"], "/platform/modules/hello");
+
+        hub.traces().set_enabled(false);
+        app.clone().oneshot(get("/platform/modules")).await.unwrap();
+        assert_eq!(hub.traces().after(0).len(), 1, "trace.enabled off records nothing");
     }
     fn config_service_with_bound_approval() -> (
         Arc<protrus_config::ConfigService>,

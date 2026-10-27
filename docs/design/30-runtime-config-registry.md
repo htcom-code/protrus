@@ -62,10 +62,10 @@
 | mcp.capture-test-output | LIVE | false | P\* | test gate |
 | mcp.strict-schema | LIVE | false | P | MCP input/output schema 검증 |
 | module.request-timeout-ms | LIVE | 0 (없음) | P (D2) | >0이면 요청 deadline. 0이어도 fuel 한도는 남는다 |
-| trace.enabled | LIVE | true | P | 기록 경로에 스위치 추가 |
-| trace.capacity | LIVE | 200 | P | `TraceStore::set_capacity` (host는 현재 10 000 고정) |
-| trace.summary-window-ms | LIVE | 60 000 | P | console summary window |
-| trace.metrics.enabled | LIVE | false | P | 기록 경로에서 `TraceMetrics.observe` 연결(현재 미연결) |
+| trace.enabled | LIVE | true | P | `TraceStore::set_enabled`. 요청 기록 layer와 component 호출 기록이 함께 따른다. 세 토폴로지 모두 bound |
+| trace.capacity | LIVE | 200 | P | `TraceStore::set_capacity`(줄이면 즉시 trim). 세 토폴로지 모두 bound |
+| trace.summary-window-ms | LIVE | 60 000 | P | `ConsoleStreamHub::set_summary_window_ms`. tick과 연결마다 읽는다 |
+| trace.metrics.enabled | LIVE | false | P | `TraceMetrics::set_enabled`. `observe`만 막고 이미 집계된 행은 남긴다(Java와 같다) |
 | worker.auto-restart | LIVE | false | P | process worker supervisor |
 | worker.shutdown-grace-ms | LIVE | 5 000 | P | worker drain |
 | worker.container.auto-restart | LIVE | false | P | OCI pair watcher의 `LiveAutoRestart`. bound |
@@ -95,8 +95,8 @@
 | worker.sidecar.jar | FUTURE | "" | X | JVM sidecar |
 | worker.sidecar.image | FUTURE | "" | X | JVM sidecar |
 | worker.sidecar.shared-api | FUTURE | "" | X | JVM sidecar |
-| trace.metrics.latency-buckets | FUTURE | 20 | P | `TraceMetrics::new` |
-| trace.metrics.max-modules | FUTURE | 512 | P | `TraceMetrics::new` |
+| trace.metrics.latency-buckets | FUTURE | 20 | P | `TraceMetrics::set_latency_buckets`. 이후 새로 추적하는 모듈부터 |
+| trace.metrics.max-modules | FUTURE | 512 | P | `TraceMetrics::set_max_modules`. 다음 새 모듈부터 eviction 상한 |
 | admin.enabled | RESTART_CONDITIONAL | true | P | `/platform` REST 마운트 |
 | mcp.enabled | RESTART_CONDITIONAL | false | P | 기동 시 `/platform/mcp` 마운트 (#11) |
 | mcp.stdio | RESTART_CONDITIONAL | false | P | 기동 시 stdio transport (#11) |
@@ -152,5 +152,7 @@
      `mcp.enabled`, `mcp.stdio`.
    - audit: 적용된 batch마다 stderr에 `{"event":"protrus_config_changed","actor":…,"keys":[…]}`를 쓴다. actor는
      REST가 `rest`, MCP가 `mcp:<principal|anonymous>`다.
-3. **남은 P key.** 나머지 P key는 아직 `liveReadPending`이다. host가 아직 trace 표면(`/platform/traces*`, console stream)을
-   마운트하지 않으므로, `trace.*` key는 그 표면과 함께 연결한다. 그 밖의 P key는 각 소비자 작업에서 연결한다.
+3. **trace 표면.** 세 `execution_mode` 모두 `/platform/traces`, `/platform/traces/metrics`, `/platform/traces/stream`을
+   마운트하고, 요청 기록 layer(Java `RequestTraceFilter`, design 25 §5)로 모든 요청을 기록한다. `trace.*` 6개 key가
+   모두 bound다(`protrus_host::trace_surface`).
+4. **남은 P key.** 나머지 P key는 아직 `liveReadPending`이다. 각 소비자 작업에서 연결한다.

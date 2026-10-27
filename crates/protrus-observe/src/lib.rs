@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -70,6 +70,8 @@ struct TraceState {
 }
 
 pub struct TraceStore {
+    /// Live `trace.enabled`: recorders skip a request while it is off.
+    enabled: AtomicBool,
     capacity: AtomicUsize,
     state: Mutex<TraceState>,
 }
@@ -178,8 +180,13 @@ impl LatencyHistogram {
 }
 
 pub struct TraceMetrics {
-    max_modules: usize,
-    latency_buckets: usize,
+    /// Live `trace.metrics.enabled` (off by default, as in Protean): gates `observe` only, so rows
+    /// aggregated before it was turned off keep being returned.
+    enabled: AtomicBool,
+    /// `trace.metrics.max-modules` and `trace.metrics.latency-buckets` are FUTURE settings: they
+    /// apply to the next module tracked, not to holders that already exist.
+    max_modules: AtomicUsize,
+    latency_buckets: AtomicUsize,
     by_module: Mutex<BTreeMap<String, ModuleMetrics>>,
 }
 
@@ -290,11 +297,33 @@ impl TraceSummary {
 impl TraceMetrics {
     pub fn new(max_modules: usize, latency_buckets: usize) -> Self {
         Self {
-            max_modules: max_modules.max(1),
-            latency_buckets: latency_buckets.max(2),
+            enabled: AtomicBool::new(false),
+            max_modules: AtomicUsize::new(max_modules.max(1)),
+            latency_buckets: AtomicUsize::new(latency_buckets.max(2)),
             by_module: Mutex::new(BTreeMap::new()),
         }
     }
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+    pub fn max_modules(&self) -> usize {
+        self.max_modules.load(Ordering::Relaxed)
+    }
+    pub fn set_max_modules(&self, max_modules: usize) {
+        self.max_modules
+            .store(max_modules.max(1), Ordering::Relaxed);
+    }
+    pub fn latency_buckets(&self) -> usize {
+        self.latency_buckets.load(Ordering::Relaxed)
+    }
+    pub fn set_latency_buckets(&self, latency_buckets: usize) {
+        self.latency_buckets
+            .store(latency_buckets.max(2), Ordering::Relaxed);
+    }
+    /// Folds one request into its module's aggregates. No-op while metrics are disabled.
     pub fn observe(
         &self,
         module_id: Option<&str>,
@@ -303,13 +332,16 @@ impl TraceMetrics {
         error: Option<&str>,
         epoch_millis: u64,
     ) {
+        if !self.enabled() {
+            return;
+        }
         let key = module_id.unwrap_or(PLATFORM_METRICS_KEY).to_owned();
         let mut metrics = self
             .by_module
             .lock()
             .expect("trace metrics lock is not poisoned");
         if !metrics.contains_key(&key)
-            && metrics.len() >= self.max_modules
+            && metrics.len() >= self.max_modules()
             && let Some(oldest) = metrics
                 .iter()
                 .min_by_key(|(_, value)| value.last_seen_epoch_millis)
@@ -319,7 +351,7 @@ impl TraceMetrics {
         }
         metrics
             .entry(key)
-            .or_insert_with(|| ModuleMetrics::new(self.latency_buckets))
+            .or_insert_with(|| ModuleMetrics::new(self.latency_buckets()))
             .observe(status, latency_ms, error, epoch_millis);
     }
     pub fn snapshot(&self, module_id: Option<&str>) -> Option<ModuleMetricsSnapshot> {
@@ -343,6 +375,7 @@ impl TraceMetrics {
 impl TraceStore {
     pub fn new(capacity: usize) -> Self {
         Self {
+            enabled: AtomicBool::new(true),
             capacity: AtomicUsize::new(capacity.max(1)),
             state: Mutex::new(TraceState {
                 next_seq: 0,
@@ -371,6 +404,13 @@ impl TraceStore {
             state.buffer.pop_front();
         }
         trace
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
     }
 
     /// Applies the live `trace.capacity` setting and immediately evicts oldest entries.
@@ -503,6 +543,7 @@ mod tests {
     #[test]
     fn module_metrics_use_bounded_power_of_two_percentiles() {
         let metrics = TraceMetrics::new(2, 5);
+        metrics.set_enabled(true);
         metrics.observe(Some("hello"), 200, 1, None, 100);
         metrics.observe(Some("hello"), 500, 5, Some("failure"), 101);
         let snapshot = metrics.snapshot(Some("hello")).unwrap();
@@ -513,6 +554,38 @@ mod tests {
         assert_eq!(snapshot.p95_latency_ms, 8);
         assert_eq!(snapshot.max_latency_ms, 5);
         assert_eq!(snapshot.last_seen_epoch_millis, 101);
+    }
+
+    #[test]
+    fn metrics_aggregate_only_while_enabled_and_keep_earlier_rows() {
+        let metrics = TraceMetrics::new(4, 8);
+        metrics.observe(Some("hello"), 200, 1, None, 100);
+        assert!(
+            metrics.snapshots().is_empty(),
+            "off by default, as in Protean"
+        );
+        metrics.set_enabled(true);
+        metrics.observe(Some("hello"), 200, 1, None, 101);
+        metrics.set_enabled(false);
+        metrics.observe(Some("hello"), 200, 1, None, 102);
+        assert_eq!(metrics.snapshot(Some("hello")).unwrap().count, 1);
+    }
+
+    #[test]
+    fn metric_bounds_apply_to_modules_tracked_afterward() {
+        let metrics = TraceMetrics::new(4, 8);
+        metrics.set_enabled(true);
+        metrics.observe(Some("a"), 200, 1, None, 100);
+        metrics.observe(Some("b"), 200, 1, None, 101);
+        metrics.set_max_modules(1);
+        assert_eq!(metrics.snapshots().len(), 2, "existing holders are kept");
+        metrics.observe(Some("c"), 200, 1, None, 102);
+        let tracked: Vec<_> = metrics
+            .snapshots()
+            .into_iter()
+            .map(|row| row.module_id)
+            .collect();
+        assert_eq!(tracked, ["b", "c"], "one eviction per newly tracked module");
     }
 
     #[test]

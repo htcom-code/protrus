@@ -5,6 +5,8 @@ use crate::LiveAutoRestart;
 use protrus_config::{ConfigCell, ConfigRegistry, ConfigService, FnCell};
 use protrus_core::{ModuleStore, RuntimeBackend};
 use protrus_gate::DeploymentService;
+use protrus_observe::{TraceMetrics, TraceStore};
+use protrus_web::{ConsoleStreamHub, ConsoleStreamSettings, ControlPlaneSource};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
@@ -73,6 +75,79 @@ impl ConfigCell for LiveAutoRestart {
     }
 }
 
+/// Starts the Console stream hub over the host's trace store and binds the `trace.*` keys to it,
+/// so `/platform/traces*` and the recording layer follow the registry. Binding seeds the store
+/// and metrics with the registry's values (Protean defaults unless the bootstrap set them).
+pub fn trace_surface(
+    registry: &mut ConfigRegistry,
+    traces: Arc<TraceStore>,
+    source: Arc<dyn ControlPlaneSource>,
+) -> Result<Arc<ConsoleStreamHub>, String> {
+    let metrics = Arc::new(TraceMetrics::new(512, 20));
+    let hub = Arc::new(ConsoleStreamHub::start(
+        traces.clone(),
+        metrics.clone(),
+        source,
+        || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64
+        },
+        ConsoleStreamSettings::default(),
+    ));
+    let count = |value: &Value| value.as_u64().unwrap_or(1);
+    let (get, set) = (traces.clone(), traces.clone());
+    registry.bind(
+        "trace.enabled",
+        Arc::new(FnCell {
+            get: move || json!(get.enabled()),
+            set: move |value: &Value| set.set_enabled(value.as_bool().unwrap_or(true)),
+        }),
+    )?;
+    let (get, set) = (traces.clone(), traces);
+    registry.bind(
+        "trace.capacity",
+        Arc::new(FnCell {
+            get: move || json!(get.capacity()),
+            set: move |value: &Value| set.set_capacity(count(value) as usize),
+        }),
+    )?;
+    let (get, set) = (hub.clone(), hub.clone());
+    registry.bind(
+        "trace.summary-window-ms",
+        Arc::new(FnCell {
+            get: move || json!(get.summary_window_ms()),
+            set: move |value: &Value| set.set_summary_window_ms(count(value)),
+        }),
+    )?;
+    let (get, set) = (metrics.clone(), metrics.clone());
+    registry.bind(
+        "trace.metrics.enabled",
+        Arc::new(FnCell {
+            get: move || json!(get.enabled()),
+            set: move |value: &Value| set.set_enabled(value.as_bool().unwrap_or(false)),
+        }),
+    )?;
+    let (get, set) = (metrics.clone(), metrics.clone());
+    registry.bind(
+        "trace.metrics.latency-buckets",
+        Arc::new(FnCell {
+            get: move || json!(get.latency_buckets()),
+            set: move |value: &Value| set.set_latency_buckets(count(value) as usize),
+        }),
+    )?;
+    let (get, set) = (metrics.clone(), metrics);
+    registry.bind(
+        "trace.metrics.max-modules",
+        Arc::new(FnCell {
+            get: move || json!(get.max_modules()),
+            set: move |value: &Value| set.set_max_modules(count(value) as usize),
+        }),
+    )?;
+    Ok(hub)
+}
+
 /// Wraps the bound registry in the service behind `/platform/config` and the `config.*` tools.
 /// A committed change is audited on stderr like Java's `config changed by {actor}: {keys}` log.
 pub fn config_service(registry: ConfigRegistry) -> Arc<ConfigService> {
@@ -118,6 +193,69 @@ mod tests {
         assert!(reject_legacy_setting_fields(&json!({"config": {"mcp.enabled": true}})).is_ok());
         let error = reject_legacy_setting_fields(&json!({"mcp_enabled": true})).unwrap_err();
         assert!(error.contains("mcp.enabled"), "{error}");
+    }
+
+    fn module_source() -> Arc<dyn ControlPlaneSource> {
+        Arc::new(DeploymentService::new(
+            crate::FsModuleStore::new(std::env::temp_dir().join("protrus-trace-surface-test")),
+            crate::AsyncWasmRuntimeBackend,
+            Arc::new(protrus_router::RouteRegistry::default()),
+            protrus_gate::GatePipeline::default(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn trace_keys_drive_the_trace_surface() {
+        let mut registry = config_registry(
+            json!({"trace.capacity": 3, "trace.metrics.enabled": true})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        let traces = Arc::new(TraceStore::new(10_000));
+        let hub = trace_surface(&mut registry, traces.clone(), module_source()).unwrap();
+        assert_eq!(traces.capacity(), 3, "binding seeds the bootstrap value");
+        assert!(hub.metrics().enabled());
+        assert_eq!(hub.metrics().max_modules(), 512);
+
+        let service = config_service(registry);
+        let result = service.apply(
+            json!({
+                "trace.enabled": false,
+                "trace.capacity": 2,
+                "trace.summary-window-ms": 5000,
+                "trace.metrics.enabled": false,
+                "trace.metrics.latency-buckets": 8,
+                "trace.metrics.max-modules": 4
+            })
+            .as_object()
+            .unwrap(),
+            "rest",
+        );
+        assert!(result.applied);
+        let outcomes: Vec<_> = result
+            .outcomes
+            .iter()
+            .map(|outcome| serde_json::to_value(outcome.outcome).unwrap())
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                "APPLIED_LIVE",
+                "APPLIED_LIVE",
+                "APPLIED_LIVE",
+                "APPLIED_LIVE",
+                "APPLIED_FUTURE",
+                "APPLIED_FUTURE"
+            ]
+        );
+        assert!(!traces.enabled());
+        assert_eq!(traces.capacity(), 2);
+        assert_eq!(hub.summary_window_ms(), 5000);
+        assert!(!hub.metrics().enabled());
+        assert_eq!(hub.metrics().latency_buckets(), 8);
+        assert_eq!(hub.metrics().max_modules(), 4);
+        assert_eq!(service.get("trace.capacity").unwrap().value, json!(2));
     }
 
     #[test]

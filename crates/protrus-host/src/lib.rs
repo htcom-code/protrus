@@ -13,6 +13,7 @@ mod worker_stream;
 
 pub use runtime_config::{
     approval_cell, config_flag, config_registry, config_service, reject_legacy_setting_fields,
+    trace_surface,
 };
 use db_scope::{DbScopeCredentialLifecycle, PostgresDbScopeProvisioner};
 
@@ -366,6 +367,8 @@ pub struct AsyncWasmDeployment {
     service: Arc<AsyncWasmService>,
     pub invocations: Arc<AsyncComponentInvocationRegistry>,
     pub stream_bridges: AsyncStreamBridgeRegistry,
+    /// Where component invocations record their requests; the host's trace surface reads it.
+    pub traces: Arc<TraceStore>,
 }
 
 impl AsyncWasmDeployment {
@@ -392,7 +395,7 @@ impl AsyncWasmDeployment {
         let traces = Arc::new(TraceStore::new(10_000));
         let activation = Arc::new(AsyncWasmActivation {
             invocations: invocations.clone(),
-            traces,
+            traces: traces.clone(),
             limits: HttpLimits::default(),
             module_scopes: config.module_db_scopes,
             executor,
@@ -424,6 +427,7 @@ impl AsyncWasmDeployment {
             service,
             invocations,
             stream_bridges,
+            traces,
         })
     }
 

@@ -94,9 +94,14 @@ are not parked, as in Protean.
 MCP is off by default in every `execution_mode`, as Protean's
 `protean.mcp.enabled` is. Set `mcp.enabled: true` in the `config` map to mount
 `POST /platform/mcp`; add `mcp.stdio: true` to also serve MCP on stdio (ignored
-unless `mcp.enabled` is on, as in Protean). Both need a restart. Tool names are
-Protean's: `protean.list_modules`, `protean.deploy_module`, …, and
-`config.list`, `config.get`, `config.set`.
+unless `mcp.enabled` is on, as in Protean). Both need a restart. Tool names and
+argument names are Protean's: the module tools `protean.list_modules`,
+`get_module`, `module_versions`, `deploy_module`, `update_module`,
+`rollback_module`, `uninstall_module`, `approve_module`, `reject_module` (a
+module is named by `id`), and `config.list`, `config.get`, `config.set`.
+`deploy_module` and `update_module` take the same signed artifact envelope as
+`POST /platform/modules`; `rollback_module`'s `version` is the revision number
+that `get_module` reports as `version`.
 
 ## Request traces
 

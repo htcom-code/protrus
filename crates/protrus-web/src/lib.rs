@@ -177,35 +177,50 @@ enum ControlCommandResult {
     Rejected,
 }
 
+impl ControlCommand {
+    fn action(&self) -> ControlAction {
+        match self {
+            Self::Deploy(_) => ControlAction::Deploy,
+            Self::Uninstall(_) => ControlAction::Uninstall,
+            Self::Approve { .. } => ControlAction::Approve,
+            Self::Reject { .. } => ControlAction::Reject,
+            Self::Rollback { .. } => ControlAction::Rollback,
+        }
+    }
+}
+
 fn dispatch_control_command(
     source: &dyn ControlPlaneSource,
     authorizer: &dyn ControlAuthorizer,
     principal: Option<&AuthenticatedPrincipal>,
     command: ControlCommand,
 ) -> Result<ControlCommandResult, String> {
+    authorizer.authorize(principal, command.action())?;
+    execute_control_command(source, command)
+}
+
+/// The command half of `dispatch_control_command`, for callers (MCP) that must report an
+/// authorization denial differently from a domain failure.
+fn execute_control_command(
+    source: &dyn ControlPlaneSource,
+    command: ControlCommand,
+) -> Result<ControlCommandResult, String> {
     match command {
-        ControlCommand::Deploy(request) => {
-            authorizer.authorize(principal, ControlAction::Deploy)?;
-            source.deploy(request).map(ControlCommandResult::Module)
-        }
+        ControlCommand::Deploy(request) => source.deploy(request).map(ControlCommandResult::Module),
         ControlCommand::Uninstall(id) => {
-            authorizer.authorize(principal, ControlAction::Uninstall)?;
             source.uninstall(&id)?;
             Ok(ControlCommandResult::Uninstalled)
         }
-        ControlCommand::Approve { id, approver } => {
-            authorizer.authorize(principal, ControlAction::Approve)?;
-            source.approve_pending(&id, &approver).map(ControlCommandResult::Module)
-        }
+        ControlCommand::Approve { id, approver } => source
+            .approve_pending(&id, &approver)
+            .map(ControlCommandResult::Module),
         ControlCommand::Reject { id, approver } => {
-            authorizer.authorize(principal, ControlAction::Reject)?;
             source.reject_pending(&id, &approver)?;
             Ok(ControlCommandResult::Rejected)
         }
-        ControlCommand::Rollback { id, revision } => {
-            authorizer.authorize(principal, ControlAction::Rollback)?;
-            source.rollback_stored(&id, revision).map(ControlCommandResult::Module)
-        }
+        ControlCommand::Rollback { id, revision } => source
+            .rollback_stored(&id, revision)
+            .map(ControlCommandResult::Module),
     }
 }
 
@@ -756,30 +771,7 @@ async fn mcp_post(
                 };
             }
         },
-        "tools/list" => json!({"tools": [
-            {
-                "name": "protean.list_modules",
-                "title": "List Modules",
-                "description": "Retrieves the status list of deployed modules.",
-                "inputSchema": {"type": "object", "properties": {}},
-                "outputSchema": {"type": "object", "properties": {"modules": {"type": "array"}}, "required": ["modules"]},
-                "annotations": {"readOnlyHint": true}
-            },
-            {
-                "name": "protean.deploy_module",
-                "title": "Deploy Module",
-                "description": "Deploys a signed artifact using the same request accepted by POST /platform/modules.",
-                "inputSchema": {"type": "object", "properties": {"idempotency_key": {"type": "string"}, "record": {"type": "object"}, "routes": {"type": "array"}, "signed_artifact": {"type": ["object", "null"]}}, "required": ["idempotency_key", "record", "routes"]},
-                "annotations": {"readOnlyHint": false, "destructiveHint": false}
-            },
-            {
-                "name": "protean.uninstall_module",
-                "title": "Uninstall Module",
-                "description": "Uninstalls a module by its id using the same command as DELETE /platform/modules/{module_id}.",
-                "inputSchema": {"type": "object", "properties": {"module_id": {"type": "string"}}, "required": ["module_id"]},
-                "annotations": {"readOnlyHint": false, "destructiveHint": true}
-            }
-        ]}),
+        "tools/list" => json!({"tools": mcp_module_tools()}),
         "tools/call"
             if config.is_some()
                 && matches!(
@@ -804,93 +796,32 @@ async fn mcp_post(
             )
         }
         "tools/call" => {
-            let name = message
-                .get("params")
-                .and_then(|params| params.get("name"))
-                .and_then(Value::as_str);
-            if !matches!(
-                name,
-                Some("protean.list_modules" | "protean.deploy_module" | "protean.uninstall_module")
-            ) {
-                return if notification {
+            let protocol_problem = |code: &str, detail: &str| {
+                if notification {
                     StatusCode::ACCEPTED.into_response()
                 } else {
-                    Json(jsonrpc_error(id, -32602, "unknown tool")).into_response()
-                };
-            }
-            if let Some(arguments) = message
-                .get("params")
-                .and_then(|params| params.get("arguments"))
-                && !arguments.is_null()
-                && !arguments.is_object()
-            {
-                return if notification {
-                    StatusCode::ACCEPTED.into_response()
-                } else {
-                    Json(jsonrpc_error(id, -32602, "invalid tool arguments")).into_response()
-                };
-            }
-            let arguments = message
-                .get("params")
-                .and_then(|params| params.get("arguments"));
-            let command_result = match name {
-                Some("protean.list_modules") => {
-                    mcp_list_modules(&*source).map(|modules| json!({"modules": modules}))
+                    Json(mcp_protocol_problem(id.clone(), code, detail)).into_response()
                 }
-                Some("protean.deploy_module") => {
-                    let input = arguments
-                        .cloned()
-                        .ok_or_else(|| "missing tool arguments".to_owned())
-                        .and_then(|value| {
-                            serde_json::from_value::<DeployInput>(value)
-                                .map_err(|error| error.to_string())
-                        });
-                    input.and_then(|input| {
-                        let request = protrus_gate::DeployRequest::try_from(input)?;
-                        dispatch_control_command(
-                            &*source,
-                            &*authorizer,
-                            principal.as_ref().map(|principal| &principal.0),
-                            ControlCommand::Deploy(request),
-                        )
-                        .and_then(|result| match result {
-                            ControlCommandResult::Module(record) => {
-                                serde_json::to_value(module_status(source.as_ref(), record))
-                                    .map_err(|error| error.to_string())
-                            }
-                            ControlCommandResult::Uninstalled => {
-                                Err("unexpected uninstall result".into())
-                            }
-                            ControlCommandResult::Rejected => Err("unexpected rejection result".into()),
-                        })
-                    })
-                }
-                Some("protean.uninstall_module") => arguments
-                    .and_then(|arguments| arguments.get("module_id"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "module_id is required".to_owned())
-                    .and_then(|id| ModuleId::parse(id).map_err(|error| error.to_string()))
-                    .and_then(|id| {
-                        dispatch_control_command(
-                            &*source,
-                            &*authorizer,
-                            principal.as_ref().map(|principal| &principal.0),
-                            ControlCommand::Uninstall(id),
-                        )
-                        .map(|_| json!({"uninstalled": true}))
-                    }),
-                _ => unreachable!(),
             };
-            match command_result {
-                Ok(value) => json!({
-                    "content": [{"type": "text", "text": serde_json::to_string(&value).unwrap_or_default()}],
-                    "structuredContent": value,
-                    "isError": false
-                }),
-                Err(message) => json!({
-                    "content": [{"type": "text", "text": message}],
-                    "isError": true
-                }),
+            let Some(name) = message.pointer("/params/name").and_then(Value::as_str) else {
+                return protocol_problem("INVALID_ARGUMENT", "tools/call: name required");
+            };
+            if !MCP_MODULE_TOOLS.contains(&name) {
+                return protocol_problem("UNKNOWN_TOOL", &format!("unknown tool: {name}"));
+            }
+            let arguments = message.pointer("/params/arguments");
+            if arguments.is_some_and(|arguments| !arguments.is_null() && !arguments.is_object()) {
+                return protocol_problem("INVALID_ARGUMENT", "invalid tool arguments");
+            }
+            match mcp_module_call(
+                &*source,
+                &*authorizer,
+                principal.as_ref().map(|principal| &principal.0),
+                name,
+                arguments.filter(|arguments| !arguments.is_null()),
+            ) {
+                Ok(result) => result,
+                Err(detail) => return protocol_problem("INVALID_ARGUMENT", &detail),
             }
         }
         method if method.starts_with("notifications/") => {
@@ -1173,6 +1104,7 @@ fn mcp_tool_ok(text: String, structured: Value) -> Value {
 fn mcp_tool_problem(code: &str, detail: &str, extensions: Value) -> Value {
     let title = match code {
         "PERMISSION_DENIED" => "Permission denied",
+        "MODULE_NOT_FOUND" => "Module not found",
         _ => "Invalid argument",
     };
     let mut problem = json!({
@@ -1189,6 +1121,387 @@ fn mcp_tool_problem(code: &str, detail: &str, extensions: Value) -> Value {
         "structuredContent": problem,
         "isError": true
     })
+}
+
+/// A tool result without structured content: Java's `McpToolResult.ok(text)`.
+fn mcp_tool_text(text: String) -> Value {
+    json!({"content": [{"type": "text", "text": text}], "isError": false})
+}
+
+/// A domain failure without a stable code: Java's `McpToolResult.error(text)`.
+fn mcp_tool_error(text: &str) -> Value {
+    json!({"content": [{"type": "text", "text": text}], "isError": true})
+}
+
+/// A protocol-level failure: Java's `McpDispatcher.error` for an `McpException` with a stable
+/// code, whose problem becomes `error.data` and whose message carries the `[CODE]` prefix.
+fn mcp_protocol_problem(id: Value, code: &str, detail: &str) -> Value {
+    let title = match code {
+        "UNKNOWN_TOOL" => "Unknown tool",
+        _ => "Invalid argument",
+    };
+    json!({"jsonrpc": "2.0", "id": id, "error": {
+        "code": -32602,
+        "message": format!("[{code}] {detail}"),
+        "data": {
+            "type": format!("urn:protean:error:{}", code.to_ascii_lowercase().replace('_', "-")),
+            "title": title,
+            "detail": detail,
+            "code": code
+        }
+    }})
+}
+
+const MCP_MODULE_TOOLS: [&str; 9] = [
+    "protean.list_modules",
+    "protean.get_module",
+    "protean.module_versions",
+    "protean.deploy_module",
+    "protean.update_module",
+    "protean.rollback_module",
+    "protean.uninstall_module",
+    "protean.approve_module",
+    "protean.reject_module",
+];
+
+/// Protean's `ModuleToolSchemas.moduleStatus`, over the fields Protrus's `ModuleStatus` carries.
+fn mcp_module_status_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "id": {"type": "string"},
+            "version": {"type": "string"},
+            "trustTier": {"type": "string"},
+            "desiredState": {"type": "string"},
+            "controllerFqcn": {"type": ["string", "null"]},
+            "mode": {"type": "string"},
+            "needsSharedBeans": {"type": "boolean"},
+            "bridgedInterfaces": {"type": "array", "items": {"type": "string"}},
+            "runtimeId": {"type": ["string", "null"]},
+            "observedState": {"type": "string"},
+            "artifactDigest": {"type": "string"},
+            "dependencyGenerations": {"type": "array"},
+            "stickyReason": {"type": ["string", "null"]}
+        },
+        "required": ["id", "version", "desiredState"]
+    })
+}
+
+fn mcp_module_tools() -> Vec<Value> {
+    let status = mcp_module_status_schema();
+    let id = |description: Option<&str>| {
+        let mut schema = json!({"type": "string", "minLength": 1});
+        if let Some(description) = description {
+            schema["description"] = json!(description);
+        }
+        schema
+    };
+    let id_only = json!({
+        "type": "object",
+        "properties": {"id": id(Some("Module id"))},
+        "required": ["id"]
+    });
+    let approval = |who: &str| {
+        json!({
+            "type": "object",
+            "properties": {
+                "id": id(None),
+                "approver": {"type": "string", "minLength": 1, "description": who}
+            },
+            "required": ["id", "approver"]
+        })
+    };
+    let envelope = json!({
+        "type": "object",
+        "properties": {
+            "idempotency_key": {"type": "string"},
+            "expected_revision": {"type": ["integer", "null"]},
+            "record": {"type": "object"},
+            "routes": {"type": "array"},
+            "signed_artifact": {"type": ["object", "null"]}
+        },
+        "required": ["idempotency_key", "record", "routes"]
+    });
+    let annotations = |destructive: bool, idempotent: bool| {
+        json!({"readOnlyHint": false, "destructiveHint": destructive, "idempotentHint": idempotent, "openWorldHint": false})
+    };
+    vec![
+        json!({
+            "name": "protean.list_modules",
+            "title": "List Modules",
+            "description": "Retrieves the status list of deployed modules.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "outputSchema": {"type": "object", "properties": {"modules": {"type": "array", "items": status}}, "required": ["modules"]},
+            "annotations": {"readOnlyHint": true}
+        }),
+        json!({
+            "name": "protean.get_module",
+            "title": "Get Module",
+            "description": "Retrieves the status of a single module by id.",
+            "inputSchema": id_only,
+            "outputSchema": status,
+            "annotations": {"readOnlyHint": true}
+        }),
+        json!({
+            "name": "protean.module_versions",
+            "title": "Module Versions",
+            "description": "Retrieves a module's version history, newest first (for identifying rollback targets). Each entry's version is the revision rollback_module takes.",
+            "inputSchema": id_only,
+            "outputSchema": {"type": "object", "properties": {"versions": {"type": "array", "items": status}}, "required": ["versions"]},
+            "annotations": {"readOnlyHint": true}
+        }),
+        json!({
+            "name": "protean.deploy_module",
+            "title": "Deploy Module",
+            "description": "Deploys a signed artifact using the same request accepted by POST /platform/modules. Must pass the gates to become ACTIVE.",
+            "inputSchema": envelope,
+            "outputSchema": status,
+            "annotations": annotations(false, false)
+        }),
+        json!({
+            "name": "protean.update_module",
+            "title": "Update Module",
+            "description": "Updates an existing module to a new signed artifact (input is identical to deploy_module, as PUT /platform/modules/{id}).",
+            "inputSchema": envelope,
+            "outputSchema": status,
+            "annotations": annotations(false, false)
+        }),
+        json!({
+            "name": "protean.rollback_module",
+            "title": "Rollback Module",
+            "description": "Rolls a module back to a specific version from history (use module_versions to identify the target).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": id(None),
+                    "version": {"type": "string", "minLength": 1, "description": "Target version to revert to"}
+                },
+                "required": ["id", "version"]
+            },
+            "outputSchema": status,
+            "annotations": annotations(false, false)
+        }),
+        json!({
+            "name": "protean.uninstall_module",
+            "title": "Uninstall Module",
+            "description": "Uninstalls a module (removes its endpoints and context).",
+            "inputSchema": {"type": "object", "properties": {"id": id(None)}, "required": ["id"]},
+            "annotations": annotations(true, true)
+        }),
+        json!({
+            "name": "protean.approve_module",
+            "title": "Approve Module",
+            "description": "Approves a module awaiting approval (PENDING_APPROVAL), promoting it to ACTIVE via the final validation gate and deploy.",
+            "inputSchema": approval("Approver identity (audit log)"),
+            "outputSchema": status,
+            "annotations": annotations(false, true)
+        }),
+        json!({
+            "name": "protean.reject_module",
+            "title": "Reject Module",
+            "description": "Rejects and removes a module awaiting approval (PENDING_APPROVAL).",
+            "inputSchema": approval("Identity of the rejector (audit log)"),
+            "annotations": annotations(true, true)
+        }),
+    ]
+}
+
+/// Java's `ToolArgs.require`: absent, null, and blank are one case. Scalars read as their text,
+/// as Jackson's `asText` does.
+fn mcp_required(arguments: Option<&Value>, tool: &str, field: &str) -> Result<String, String> {
+    let text = match arguments.and_then(|arguments| arguments.get(field)) {
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::Number(number)) => Some(number.to_string()),
+        Some(Value::Bool(flag)) => Some(flag.to_string()),
+        _ => None,
+    };
+    text.filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| format!("{tool}: {field} is required"))
+}
+
+fn mcp_module_not_found(id: &str) -> Value {
+    mcp_tool_problem(
+        "MODULE_NOT_FOUND",
+        &format!("module not found: {id}"),
+        json!({"moduleId": id}),
+    )
+}
+
+/// The existing module named by `id`, or the tool result Java returns when it is absent.
+fn mcp_existing_module(
+    source: &dyn ControlPlaneSource,
+    id: &str,
+) -> Result<(ModuleId, ModuleRecord), Value> {
+    let module_id = ModuleId::parse(id).map_err(|_| mcp_module_not_found(id))?;
+    match source.module(&module_id) {
+        Ok(Some(record)) => Ok((module_id, record)),
+        Ok(None) => Err(mcp_module_not_found(id)),
+        Err(error) => Err(mcp_tool_error(&error)),
+    }
+}
+
+/// Runs one module tool. `Err` is the `INVALID_ARGUMENT` detail Java raises as a protocol error;
+/// every other outcome, failures included, is a tool result.
+fn mcp_module_call(
+    source: &dyn ControlPlaneSource,
+    authorizer: &dyn ControlAuthorizer,
+    principal: Option<&AuthenticatedPrincipal>,
+    name: &str,
+    arguments: Option<&Value>,
+) -> Result<Value, String> {
+    let tool = name.trim_start_matches("protean.");
+    // Java authorizes before the tool reads its arguments; reads carry no Rust action.
+    let action = match name {
+        "protean.deploy_module" => Some((ControlAction::Deploy, "DEPLOY")),
+        "protean.update_module" => Some((ControlAction::Deploy, "UPDATE")),
+        "protean.rollback_module" => Some((ControlAction::Rollback, "UPDATE")),
+        "protean.uninstall_module" => Some((ControlAction::Uninstall, "DELETE")),
+        "protean.approve_module" => Some((ControlAction::Approve, "APPROVE")),
+        "protean.reject_module" => Some((ControlAction::Reject, "APPROVE")),
+        _ => None,
+    };
+    if let Some((action, java_action)) = action
+        && let Err(reason) = authorizer.authorize(principal, action)
+    {
+        return Ok(mcp_tool_problem(
+            "PERMISSION_DENIED",
+            &reason,
+            json!({"action": java_action, "tool": name}),
+        ));
+    }
+    let required = |field| mcp_required(arguments, tool, field);
+    let status = |record| module_status(source, record);
+    let module_result = |result: Result<ControlCommandResult, String>| match result {
+        Ok(ControlCommandResult::Module(record)) => Ok(status(record)),
+        Ok(_) => Err(mcp_tool_error("unexpected control command result")),
+        Err(error) => Err(mcp_tool_error(&error)),
+    };
+    let result: Result<Value, Value> = match name {
+        "protean.list_modules" => mcp_list_modules(source)
+            .map(|modules| {
+                let value = json!({"modules": modules});
+                mcp_tool_ok(value.to_string(), value)
+            })
+            .map_err(|error| mcp_tool_error(&error)),
+        "protean.get_module" => {
+            let id = required("id")?;
+            mcp_existing_module(source, &id)
+                .map(|(_, record)| mcp_tool_ok(format!("Module {id}"), json!(status(record))))
+        }
+        "protean.module_versions" => {
+            let id = required("id")?;
+            mcp_existing_module(source, &id)
+                .and_then(|(module_id, _)| {
+                    source
+                        .history(&module_id)
+                        .map_err(|error| mcp_tool_error(&error))
+                })
+                .map(|records| {
+                    let versions: Vec<_> = records.into_iter().map(status).collect();
+                    mcp_tool_ok(
+                        format!("{} version(s)", versions.len()),
+                        json!({"versions": versions}),
+                    )
+                })
+        }
+        "protean.deploy_module" | "protean.update_module" => {
+            let input = serde_json::from_value::<DeployInput>(
+                arguments.cloned().unwrap_or_else(|| json!({})),
+            )
+            .map_err(|error| format!("{tool}: {error}"))?;
+            let request = protrus_gate::DeployRequest::try_from(input)
+                .map_err(|error| format!("{tool}: {error}"))?;
+            let id = request.record.module_id.to_string();
+            let update = name == "protean.update_module";
+            let existing = if update {
+                mcp_existing_module(source, &id).map(|_| ())
+            } else {
+                Ok(())
+            };
+            existing
+                .and_then(|()| {
+                    module_result(execute_control_command(
+                        source,
+                        ControlCommand::Deploy(request),
+                    ))
+                })
+                .map(|saved| {
+                    let text = if update {
+                        format!("Module {} updated (v{})", saved.id, saved.version)
+                    } else if saved.desired_state == "PENDING_APPROVAL" {
+                        format!(
+                            "Module {} passed automatic gates → awaiting approval (PENDING_APPROVAL). Approve via protean.approve_module.",
+                            saved.id
+                        )
+                    } else {
+                        format!("Module {} deployed (ACTIVE)", saved.id)
+                    };
+                    mcp_tool_ok(text, json!(saved))
+                })
+        }
+        "protean.rollback_module" => {
+            let id = required("id")?;
+            let version = required("version")?;
+            match (ModuleId::parse(&id), version.trim().parse::<u64>()) {
+                (Err(_), _) => Err(mcp_module_not_found(&id)),
+                (_, Err(_)) => Err(mcp_tool_problem(
+                    "INVALID_ARGUMENT",
+                    &format!("rollback_module: version must be a revision number: {version}"),
+                    json!({}),
+                )),
+                (Ok(module_id), Ok(revision)) => module_result(execute_control_command(
+                    source,
+                    ControlCommand::Rollback {
+                        id: module_id,
+                        revision: protrus_core::Revision(revision),
+                    },
+                ))
+                .map(|saved| {
+                    mcp_tool_ok(
+                        format!("Module {id} rolled back → v{}", saved.version),
+                        json!(saved),
+                    )
+                }),
+            }
+        }
+        "protean.uninstall_module" => {
+            let id = required("id")?;
+            mcp_existing_module(source, &id).and_then(|(module_id, _)| {
+                execute_control_command(source, ControlCommand::Uninstall(module_id))
+                    .map(|_| mcp_tool_text(format!("Module {id} uninstalled")))
+                    .map_err(|error| mcp_tool_error(&error))
+            })
+        }
+        "protean.approve_module" => {
+            let id = required("id")?;
+            let approver = required("approver")?;
+            ModuleId::parse(&id)
+                .map_err(|_| mcp_module_not_found(&id))
+                .and_then(|module_id| {
+                    module_result(execute_control_command(
+                        source,
+                        ControlCommand::Approve { id: module_id, approver },
+                    ))
+                })
+                .map(|saved| mcp_tool_ok(format!("Module {id} approved (ACTIVE)"), json!(saved)))
+        }
+        "protean.reject_module" => {
+            let id = required("id")?;
+            let approver = required("approver")?;
+            ModuleId::parse(&id)
+                .map_err(|_| mcp_module_not_found(&id))
+                .and_then(|module_id| {
+                    execute_control_command(
+                        source,
+                        ControlCommand::Reject { id: module_id, approver },
+                    )
+                    .map(|_| mcp_tool_text(format!("Module {id} rejected and removed")))
+                    .map_err(|error| mcp_tool_error(&error))
+                })
+        }
+        _ => Err(mcp_tool_error(&format!("unknown tool: {name}"))),
+    };
+    Ok(result.unwrap_or_else(|failure| failure))
 }
 
 fn mcp_list_modules(source: &dyn ControlPlaneSource) -> Result<Vec<ModuleStatus>, String> {
@@ -3094,7 +3407,7 @@ mod tests {
             .oneshot(
                 Request::post("/platform/mcp")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"protean.uninstall_module","arguments":{"module_id":"hello"}}}"#))
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"protean.uninstall_module","arguments":{"id":"hello"}}}"#))
                     .unwrap(),
             )
             .await
@@ -3106,6 +3419,8 @@ mod tests {
             .to_bytes();
         let result: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(result["result"]["isError"], true);
+        assert_eq!(result["result"]["structuredContent"]["code"], "PERMISSION_DENIED");
+        assert_eq!(result["result"]["structuredContent"]["action"], "DELETE");
         assert_eq!(
             *authorizer.0.lock().unwrap(),
             vec![
@@ -4579,6 +4894,123 @@ mod tests {
                     .to_string(),
             ))
             .unwrap()
+    }
+    #[tokio::test]
+    async fn mcp_module_tools_follow_the_protean_contract() {
+        let app = || router_with_mcp(Arc::new(Source), true);
+        let call = |name: &str, arguments: Value| send(app(), mcp_call(name, arguments));
+
+        let (_, listed) = send(
+            app(),
+            Request::post("/platform/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#))
+                .unwrap(),
+        )
+        .await;
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        let names: Vec<_> = tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+        assert_eq!(names, MCP_MODULE_TOOLS);
+        let uninstall = tools.iter().find(|tool| tool["name"] == "protean.uninstall_module").unwrap();
+        assert_eq!(uninstall["inputSchema"]["required"], json!(["id"]));
+
+        let (_, found) = call("protean.get_module", json!({"id": "hello"})).await;
+        assert_eq!(found["result"]["structuredContent"]["id"], "hello");
+        assert_eq!(found["result"]["content"][0]["text"], "Module hello");
+        let (_, missing) = call("protean.get_module", json!({"id": "ghost"})).await;
+        assert_eq!(missing["result"]["isError"], true);
+        assert_eq!(missing["result"]["structuredContent"]["code"], "MODULE_NOT_FOUND");
+        assert_eq!(missing["result"]["structuredContent"]["moduleId"], "ghost");
+        assert_eq!(missing["result"]["content"][0]["text"], "[MODULE_NOT_FOUND] module not found: ghost");
+        // Absent, null, and blank are one case, reported as a protocol error.
+        for arguments in [json!({}), json!({"id": null}), json!({"id": "  "})] {
+            let (_, blank) = call("protean.get_module", arguments).await;
+            assert_eq!(blank["error"]["code"], -32602);
+            assert_eq!(blank["error"]["message"], "[INVALID_ARGUMENT] get_module: id is required");
+            assert_eq!(blank["error"]["data"]["code"], "INVALID_ARGUMENT");
+        }
+
+        let (_, versions) = call("protean.module_versions", json!({"id": "hello"})).await;
+        assert_eq!(versions["result"]["structuredContent"]["versions"][0]["version"], "1");
+        assert_eq!(versions["result"]["content"][0]["text"], "1 version(s)");
+
+        // Jackson reads a numeric version as its text, so both forms name revision 1.
+        for version in [json!("1"), json!(1)] {
+            let (_, rolled) = call("protean.rollback_module", json!({"id": "hello", "version": version})).await;
+            assert_eq!(rolled["result"]["structuredContent"]["version"], "1");
+            assert_eq!(rolled["result"]["content"][0]["text"], "Module hello rolled back → v1");
+        }
+        let (_, label) = call("protean.rollback_module", json!({"id": "hello", "version": "1.0.0"})).await;
+        assert_eq!(label["result"]["structuredContent"]["code"], "INVALID_ARGUMENT");
+
+        let (_, approved) =
+            call("protean.approve_module", json!({"id": "hello", "approver": "reviewer"})).await;
+        assert_eq!(approved["result"]["content"][0]["text"], "Module hello approved (ACTIVE)");
+        let (_, anonymous) = call("protean.approve_module", json!({"id": "hello"})).await;
+        assert_eq!(anonymous["error"]["message"], "[INVALID_ARGUMENT] approve_module: approver is required");
+        let (_, rejected) =
+            call("protean.reject_module", json!({"id": "hello", "approver": "reviewer"})).await;
+        assert_eq!(rejected["result"]["content"][0]["text"], "Module hello rejected and removed");
+        assert!(rejected["result"].get("structuredContent").is_none());
+
+        let (_, gone) = call("protean.uninstall_module", json!({"id": "ghost"})).await;
+        assert_eq!(gone["result"]["structuredContent"]["code"], "MODULE_NOT_FOUND");
+        let (_, uninstalled) = call("protean.uninstall_module", json!({"id": "hello"})).await;
+        assert_eq!(uninstalled["result"]["content"][0]["text"], "Module hello uninstalled");
+        // The pre-Java argument name is not kept as an alias.
+        let (_, renamed) = call("protean.uninstall_module", json!({"module_id": "hello"})).await;
+        assert_eq!(renamed["error"]["message"], "[INVALID_ARGUMENT] uninstall_module: id is required");
+
+        let record = Source.module(&ModuleId::parse("hello").unwrap()).unwrap().unwrap();
+        let envelope = |id: &str| {
+            let mut record = record.clone();
+            record.module_id = ModuleId::parse(id).unwrap();
+            json!({
+                "idempotency_key": format!("update-{id}"),
+                "record": record,
+                "routes": [{"method": "GET", "path": "/hello"}]
+            })
+        };
+        let (_, updated) = call("protean.update_module", envelope("hello")).await;
+        assert_eq!(updated["result"]["content"][0]["text"], "Module hello updated (v1)");
+        let (_, absent) = call("protean.update_module", envelope("ghost")).await;
+        assert_eq!(absent["result"]["structuredContent"]["code"], "MODULE_NOT_FOUND");
+        let (_, deployed) = call("protean.deploy_module", envelope("ghost")).await;
+        assert_eq!(deployed["result"]["content"][0]["text"], "Module ghost deployed (ACTIVE)");
+        let (_, malformed) = call("protean.deploy_module", json!({"record": {}})).await;
+        assert_eq!(malformed["error"]["data"]["code"], "INVALID_ARGUMENT");
+
+        let (_, unknown) = call("protean.nope", json!({})).await;
+        assert_eq!(unknown["error"]["code"], -32602);
+        assert_eq!(unknown["error"]["data"]["code"], "UNKNOWN_TOOL");
+        assert_eq!(unknown["error"]["message"], "[UNKNOWN_TOOL] unknown tool: protean.nope");
+    }
+    #[tokio::test]
+    async fn mcp_module_tools_authorize_before_reading_arguments() {
+        let authorizer = Arc::new(DenyAndRecordAuthorizer(std::sync::Mutex::new(Vec::new())));
+        for (tool, rust_action, java_action) in [
+            ("protean.deploy_module", ControlAction::Deploy, "DEPLOY"),
+            ("protean.update_module", ControlAction::Deploy, "UPDATE"),
+            ("protean.rollback_module", ControlAction::Rollback, "UPDATE"),
+            ("protean.uninstall_module", ControlAction::Uninstall, "DELETE"),
+            ("protean.approve_module", ControlAction::Approve, "APPROVE"),
+            ("protean.reject_module", ControlAction::Reject, "APPROVE"),
+        ] {
+            let app = router_with_mcp_and_authorizer(Arc::new(Source), true, authorizer.clone());
+            let (_, denied) = send(app, mcp_call(tool, json!({}))).await;
+            let problem = &denied["result"]["structuredContent"];
+            assert_eq!(problem["code"], "PERMISSION_DENIED", "{tool}");
+            assert_eq!(problem["action"], java_action, "{tool}");
+            assert_eq!(problem["tool"], tool);
+            assert_eq!(denied["result"]["content"][0]["text"], "[PERMISSION_DENIED] denied by fixture");
+            assert_eq!(authorizer.0.lock().unwrap().last(), Some(&(None, rust_action)));
+        }
+        // Reads carry no Rust action, as REST GETs do not.
+        let calls = authorizer.0.lock().unwrap().len();
+        let app = router_with_mcp_and_authorizer(Arc::new(Source), true, authorizer.clone());
+        let (_, read) = send(app, mcp_call("protean.get_module", json!({"id": "hello"}))).await;
+        assert_eq!(read["result"]["isError"], false);
+        assert_eq!(authorizer.0.lock().unwrap().len(), calls);
     }
     #[tokio::test]
     async fn mcp_config_tools_follow_the_protean_contract() {

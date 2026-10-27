@@ -21,7 +21,8 @@ Rust source의 현재 근거는 다음과 같다.
 ## 2. P2 dispatch contract
 
 P2 in-process component dispatch는 `RouteRegistry` snapshot에서 exact `(method, path)`를 resolve한다.
-일치하지 않으면 module runtime을 acquire하거나 trace를 만들지 않고 404를 반환한다. `RouteTarget`을 얻은 뒤에만
+일치하지 않으면 module runtime을 acquire하지 않고 404를 반환한다. 이 404는 module에 귀속되지 않은 요청으로만
+기록된다(§5). `RouteTarget`을 얻은 뒤에만
 해당 revision의 invocation handle을 acquire한다. 이 순서는 hot-swap에서 한 요청이 old 또는 new revision 하나만
 보게 하는 기존 ArcSwap invariant를 유지한다.
 
@@ -34,7 +35,7 @@ non-parity다.
 
 | boundary result | HTTP result | trace reason |
 | --- | --- | --- |
-| route miss | 404 | none |
+| route miss | 404 | none (request layer records it unattributed, §5) |
 | invocation deadline | 504 | `deadline` |
 | cancellation, queue, drain, fuel | 503 | corresponding stable phase |
 | component trap / ABI error | 500 | `invoke` |
@@ -63,3 +64,27 @@ The runtime has steps 1–2 and an ordered activation/drain hook. `ComponentDisp
 its `activation()` is attached to `DeploymentService`, and `router_for_service()` uses that same registry and the
 service's `RouteRegistry`. A production release still requires a real signed WIT component hot-swap integration
 test rather than the deterministic policy-rejection fixture.
+
+## 5. request trace recording
+
+Java's `RequestTraceFilter` runs outermost and records every request except `/platform/traces*`: platform requests
+under the `(platform)` metrics key, module requests attributed through the registrar or the reverse proxy's path map.
+`protrus_web::with_request_traces` is that filter. Every host topology applies it through `with_trace_surface`,
+outside the config router, so `/platform/modules`, `/platform/config` and `/platform/mcp` are recorded too.
+
+- **Attribution.** The data-plane fallback marks its response with the resolved module id and route path. Proxied
+  worker and OCI routes are attributed this way, as Java's `ReverseProxy.moduleIdForPattern` does.
+- **One record per request.** A component invocation already records its request with the runtime phase as `error`
+  (§3), so the layer skips the trace for that response and only feeds metrics. Every other response is recorded by
+  the layer.
+- **Switches.** `trace.enabled` gates both recorders; `trace.metrics.enabled` gates aggregation (design 30).
+
+Non-parity, with the user impact:
+
+| difference | impact | condition to close |
+| --- | --- | --- |
+| `pattern` of a platform route is axum's template (`/platform/modules/{module_id}`), not Spring's (`{id}`) | a Console filtering on the literal pattern string sees a different placeholder name | rename the path parameters when the REST routes are next audited |
+| `traceId` is the trimmed `X-Request-Id` header, or `null`. Java's `CorrelationIdFilter` generates a UUID when it is missing and echoes it in the response | requests without the header have no trace id | port `CorrelationIdFilter` as its own layer |
+| `error` is the runtime phase for component requests and `null` otherwise; Rust handlers do not throw, so there is no exception class name | a 5xx from a handler has `error: null`, as a Java 5xx without an exception does | none |
+| latency of a component request is measured around the invocation, not around the whole request | excludes request body buffering | none while the invocation records the phase |
+| the trace surface is mounted whatever `admin.enabled` says | the key is not yet honored for any `/platform` route | wire `admin.enabled` for the whole REST surface |

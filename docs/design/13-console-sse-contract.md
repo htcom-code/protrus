@@ -23,8 +23,9 @@ Connection: keep-alive
   `X-Accel-Buffering: no`를 보낸다.
 - server/application timeout은 무한으로 두지 않고 SSE-specific idle policy를 적용한다. 정상 heartbeat가
   1초마다 있으므로 proxy idle timeout보다 짧은 server timeout은 금지한다.
-- endpoint 자체와 Console의 REST admin request는 request trace recording에서 제외한다. Console polling/
-  streaming이 자기 자신을 metric에 넣으면 latency/error KPI가 오염된다.
+- Java `RequestTraceFilter`처럼 `/platform/traces*`(이 endpoint, REST 조회, metrics)는 request trace recording에서
+  제외한다. Console polling/streaming이 자기 자신을 metric에 넣으면 latency/error KPI가 오염된다. 그 밖의
+  `/platform` 요청은 Java와 같이 `(platform)`으로 기록된다(design 25 §5).
 - single host process는 하나의 ticker/read loop만 가진다. client N개가 연결되어도 trace store를 N번
   polling하지 않고, ticker가 한 delta를 읽어 connected client에 fan-out한다.
 - stream은 best-effort live view다. durable audit/event log replay 채널이 아니며 exact-once delivery를
@@ -85,8 +86,8 @@ data: {"platform":"protrus","platformVersion":"0.1.0","tracesEnabled":true,
 | --- | --- | --- |
 | `platform` | `"protrus"` | 표시·진단용. client는 이 값으로 동작을 분기하지 않는다 |
 | `platformVersion` | `protrus-web` crate version | Rust는 compile time에 버전이 정해지므로 null이 되지 않는다. 필드 타입은 계약대로 `string \| null`이다 |
-| `tracesEnabled` | `ConsoleStreamSettings.traces_enabled` | Protrus에는 아직 `trace.enabled` live key가 없으므로 embedder가 선언한다(기본 `true`) |
-| `metricsEnabled` | `traces_enabled AND metrics_enabled` | 실효값. raw metrics switch를 보내면 계약 위반이다. 기본 `metrics_enabled`는 `false`다. 이 crate의 production path에는 `TraceMetrics.observe()` 호출이 없어서 `true`를 기본으로 두면 오지 않을 행을 약속하게 된다 |
+| `tracesEnabled` | `TraceStore::enabled()` | live `trace.enabled`(기본 `true`)를 연결 시점에 읽는다 |
+| `metricsEnabled` | `trace.enabled AND trace.metrics.enabled` | 실효값. raw metrics switch를 보내면 계약 위반이다. 기록이 꺼지면 집계도 일어나지 않는다. 기본은 `false`다 |
 | `buffered` | 뒤따르는 `trace` frame의 행 수 | ring 보유 수가 아니다. replay 상한은 Java `INITIAL_TRACES`와 같은 200이다 |
 | `tickMs` | `max(tick, 250ms)` | embedder가 요청한 값이 아니라 ticker가 실제로 도는 간격이다. 주기 보장이 아니라 하한이다 |
 | `capacity` | 이 연결 시점의 `TraceStore.capacity()` | 이후의 live 변경은 이미 연결된 client에 전달되지 않는다. reconnect하면 새 값을 받는다 |

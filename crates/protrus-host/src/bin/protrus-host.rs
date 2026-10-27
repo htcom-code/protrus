@@ -8,6 +8,7 @@ use protrus_host::{
     HostIdentityBootstrapConfig, LiveAutoRestart, OciPairWatchRegistry, OciPairWatchScheduler,
     PairWatchMetrics, PairWatchTelemetry, WorkerProcessBootstrapConfig, WorkerProcessDeployment,
 };
+use protrus_observe::TraceStore;
 use protrus_web::{AuthenticatedPrincipal, ControlAction, ControlAuthorizer};
 use std::{env, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tower::ServiceExt;
@@ -72,6 +73,11 @@ async fn serve_worker(
     let deployment = WorkerProcessDeployment::from_config(config)?;
     deployment.bind_config(&mut registry)?;
     deployment.reconcile_stored()?;
+    let traces = protrus_host::trace_surface(
+        &mut registry,
+        Arc::new(TraceStore::new(1)),
+        deployment.service.clone(),
+    )?;
     let application = protrus_web::router_with_worker_dispatch_and_mcp(
         deployment.service.clone(),
         deployment.router.clone(),
@@ -80,10 +86,13 @@ async fn serve_worker(
         authorizer.clone(),
     );
     let application = apply_identity(
-        protrus_web::with_config(
-            application,
-            protrus_host::config_service(registry),
-            authorizer,
+        protrus_web::with_trace_surface(
+            protrus_web::with_config(
+                application,
+                protrus_host::config_service(registry),
+                authorizer,
+            ),
+            traces,
         ),
         identity,
     );
@@ -120,6 +129,8 @@ async fn serve_oci(
     let worker_proxy = deployment.worker_proxy.clone();
     let watches = Arc::new(OciPairWatchRegistry::default());
     let control = Arc::new(deployment.control_plane(watches.clone()));
+    let traces =
+        protrus_host::trace_surface(&mut registry, Arc::new(TraceStore::new(1)), control.clone())?;
     let metrics = Arc::new(PairWatchMetrics::default());
     let _scheduler = OciPairWatchScheduler::start(
         watches,
@@ -135,10 +146,13 @@ async fn serve_oci(
         authorizer.clone(),
     );
     let application = apply_identity(
-        protrus_web::with_config(
-            application,
-            protrus_host::config_service(registry),
-            authorizer,
+        protrus_web::with_trace_surface(
+            protrus_web::with_config(
+                application,
+                protrus_host::config_service(registry),
+                authorizer,
+            ),
+            traces,
         ),
         identity,
     );
@@ -161,11 +175,19 @@ async fn serve_async_wasm(
     let mcp = McpTransport::from_registry(&registry);
     let deployment = AsyncWasmDeployment::from_config(config)?;
     deployment.bind_config(&mut registry)?;
+    let traces = protrus_host::trace_surface(
+        &mut registry,
+        deployment.traces.clone(),
+        deployment.control_plane_source(),
+    )?;
     let application = apply_identity(
-        protrus_web::with_config(
-            deployment.router_with_authorizer(mcp.http, authorizer.clone()),
-            protrus_host::config_service(registry),
-            authorizer,
+        protrus_web::with_trace_surface(
+            protrus_web::with_config(
+                deployment.router_with_authorizer(mcp.http, authorizer.clone()),
+                protrus_host::config_service(registry),
+                authorizer,
+            ),
+            traces,
         ),
         identity,
     );

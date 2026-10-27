@@ -34,11 +34,12 @@ administration routes:
 `GET /platform/traces`, `GET /platform/traces/metrics`, and `GET /platform/traces/stream` belong
 to `TraceAdminController`, not to the deployment audit store. The stream uses one host ticker,
 bounded fan-out, and the `ready → trace → metrics → modules → summary` initial-event order,
-read per connection. Until the live config registry exists, the 1-second ticker is an embedder
-setting with a 250 ms floor (reported as `ready.tickMs`) and the 1-minute summary window is fixed,
-rather than mutable `protean.trace.*` settings. A broadcast receiver that falls behind is closed immediately
-and recovers through EventSource reconnect plus a fresh initial snapshot; the Java three-tick slow
-consumer threshold is not yet preserved.
+read per connection. Every host topology mounts all three (design 25 §5). The 1-second ticker is
+fixed as Java's `TICK_MS` is, with a 250 ms floor for embedders (reported as `ready.tickMs`).
+`trace.enabled`, `trace.capacity`, `trace.summary-window-ms` and `trace.metrics.*` are live config keys
+(design 30): `ready` and the summary read them per connection and per tick. A broadcast receiver that
+falls behind skips the events it missed and keeps the connection; the Java three-tick slow consumer
+threshold is not yet preserved.
 
 ## Rules
 

@@ -246,6 +246,32 @@ fn mcp_is_off_by_default_and_mounted_with_protean_tool_names_when_enabled() {
 }
 
 #[test]
+fn trace_surface_records_host_requests_under_the_registry() {
+    let directory = TestDirectory::new();
+    let mut config = async_wasm_config(&directory, false);
+    config["config"] = json!({"trace.capacity": 5});
+    let (_host, address) = start_host(&directory, config);
+    get_path(address, "/platform/modules");
+    get_path(address, "/platform/traces/metrics");
+
+    let response = get_path(address, "/platform/traces");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        response.contains(r#""uri":"/platform/modules""#),
+        "host requests are recorded: {response}"
+    );
+    assert!(
+        !response.contains(r#""uri":"/platform/traces"#),
+        "the trace surface does not record itself: {response}"
+    );
+    let response = get_path(address, "/platform/config/trace.capacity");
+    assert!(
+        response.contains(r#""value":5"#) && response.contains(r#""liveApplicable":true"#),
+        "{response}"
+    );
+}
+
+#[test]
 fn removed_setting_fields_and_bad_config_values_stop_startup() {
     for (config, expected) in [
         (json!({"mcp_enabled": true}), "config key mcp.enabled"),

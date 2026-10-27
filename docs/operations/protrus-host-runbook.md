@@ -98,6 +98,23 @@ unless `mcp.enabled` is on, as in Protean). Both need a restart. Tool names are
 Protean's: `protean.list_modules`, `protean.deploy_module`, …, and
 `config.list`, `config.get`, `config.set`.
 
+## Request traces
+
+Every `execution_mode` serves Protean's trace surface: `GET /platform/traces`
+(filters `limit`, `moduleId`, `errorsOnly`, `status`, `minLatencyMs`, `since`,
+`beforeSeq`), `GET /platform/traces/metrics`, and the Console stream
+`GET /platform/traces/stream`. Every other request, `/platform` included, is
+recorded into an in-memory ring. Requests served by a module carry its id;
+the rest are aggregated under `(platform)`.
+
+All `trace.*` keys are live: `trace.enabled` (default `true`),
+`trace.capacity` (default `200`; lowering it trims at once),
+`trace.summary-window-ms` (default `60000`), and `trace.metrics.enabled`
+(default `false`). `trace.metrics.latency-buckets` and
+`trace.metrics.max-modules` apply to modules tracked after the change. Turning
+metrics off stops aggregation but keeps the rows already collected. The ring
+is not persisted; a restart starts it empty.
+
 ## Crash and telemetry response
 
 `worker.container.auto-restart` (LIVE) defaults to `false`, matching Protean's

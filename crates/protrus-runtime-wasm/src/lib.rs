@@ -33,6 +33,9 @@ pub fn record_invocation_trace(
     result: &Result<u16, RuntimeError>,
     trace_id: Option<String>,
 ) {
+    if !store.enabled() {
+        return;
+    }
     let (status, error) = match result {
         Ok(status) => (*status, None),
         Err(error) => (
@@ -964,6 +967,11 @@ mod tests {
         let trace = store.after(0).pop().unwrap();
         assert_eq!(trace.status, 504);
         assert_eq!(trace.error.as_deref(), Some("deadline"));
+
+        store.set_enabled(false);
+        let off = record(1, "trace");
+        record_invocation_trace(&store, &off, "GET", "/off", 11, 1, &Ok(200), None);
+        assert_eq!(store.after(0).len(), 1, "trace.enabled off skips the record");
     }
 
     #[test]

@@ -36,6 +36,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let config_path = PathBuf::from(config_path);
     let mode_value: serde_json::Value = serde_json::from_slice(&std::fs::read(&config_path)?)?;
+    protrus_host::reject_legacy_setting_fields(&mode_value)?;
     let mode = mode_value
         .get("execution_mode")
         .and_then(serde_json::Value::as_str)
@@ -66,11 +67,26 @@ async fn serve_worker(
             .as_ref()
             .map(|identity| identity.principal.clone()),
     ));
-    let mcp = McpTransport::from_flags(config.mcp_enabled, config.mcp_stdio);
+    let mut registry = protrus_host::config_registry(&config.config)?;
+    let mcp = McpTransport::from_registry(&registry);
     let deployment = WorkerProcessDeployment::from_config(config)?;
+    deployment.bind_config(&mut registry)?;
     deployment.reconcile_stored()?;
-    let application =
-        deployment.application_with_mcp_identity_provider(mcp.http, authorizer, identity);
+    let application = protrus_web::router_with_worker_dispatch_and_mcp(
+        deployment.service.clone(),
+        deployment.router.clone(),
+        deployment.worker_proxy.clone(),
+        mcp.http,
+        authorizer.clone(),
+    );
+    let application = apply_identity(
+        protrus_web::with_config(
+            application,
+            protrus_host::config_service(registry),
+            authorizer,
+        ),
+        identity,
+    );
     serve(application, listen_address, mcp).await
 }
 
@@ -79,7 +95,8 @@ async fn serve_oci(
     listen_address: SocketAddr,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config = HostBootstrapConfig::from_json_file(config_path)?;
-    let mcp = McpTransport::from_flags(config.mcp_enabled, config.mcp_stdio);
+    let mut registry = protrus_host::config_registry(&config.config)?;
+    let mcp = McpTransport::from_registry(&registry);
     let secret_path = config.control_secret_file.clone();
     let identity = identity_provider(config.identity.as_ref())?;
     let authorizer = Arc::new(HostControlAuthorizer::new(
@@ -89,7 +106,6 @@ async fn serve_oci(
             .map(|identity| identity.principal.clone()),
     ));
     let allowed_capabilities = config.allowed_capabilities.clone();
-    let auto_restart = config.container_auto_restart;
     let watch_interval = Duration::from_millis(config.pair_watch_interval_ms);
     let bootstrap = DockerOciBootstrap::from_config(
         config,
@@ -97,6 +113,9 @@ async fn serve_oci(
         allowed_capabilities,
     )?;
     let deployment = bootstrap.into_deployment(protrus_runtime_worker::MAX_PROXY_BODY_BYTES);
+    deployment.bind_config(&mut registry)?;
+    let auto_restart = Arc::new(LiveAutoRestart::default());
+    registry.bind("worker.container.auto-restart", auto_restart.clone())?;
     let routes = deployment.router.clone();
     let worker_proxy = deployment.worker_proxy.clone();
     let watches = Arc::new(OciPairWatchRegistry::default());
@@ -104,16 +123,21 @@ async fn serve_oci(
     let metrics = Arc::new(PairWatchMetrics::default());
     let _scheduler = OciPairWatchScheduler::start(
         watches,
-        Arc::new(LiveAutoRestart::new(auto_restart)),
+        auto_restart,
         watch_interval,
         Arc::new(PairWatchTelemetry::new(metrics)),
     )?;
+    let application = protrus_web::router_with_worker_dispatch_and_mcp(
+        control,
+        routes,
+        worker_proxy,
+        mcp.http,
+        authorizer.clone(),
+    );
     let application = apply_identity(
-        protrus_web::router_with_worker_dispatch_and_mcp(
-            control,
-            routes,
-            worker_proxy,
-            mcp.http,
+        protrus_web::with_config(
+            application,
+            protrus_host::config_service(registry),
             authorizer,
         ),
         identity,
@@ -133,10 +157,16 @@ async fn serve_async_wasm(
             .as_ref()
             .map(|identity| identity.principal.clone()),
     ));
-    let mcp = McpTransport::from_flags(config.mcp_enabled, config.mcp_stdio);
+    let mut registry = protrus_host::config_registry(&config.config)?;
+    let mcp = McpTransport::from_registry(&registry);
     let deployment = AsyncWasmDeployment::from_config(config)?;
+    deployment.bind_config(&mut registry)?;
     let application = apply_identity(
-        deployment.router_with_authorizer(mcp.http, authorizer),
+        protrus_web::with_config(
+            deployment.router_with_authorizer(mcp.http, authorizer.clone()),
+            protrus_host::config_service(registry),
+            authorizer,
+        ),
         identity,
     );
     serve(application, listen_address, mcp).await
@@ -151,10 +181,11 @@ struct McpTransport {
 }
 
 impl McpTransport {
-    fn from_flags(enabled: bool, stdio: bool) -> Self {
+    fn from_registry(registry: &protrus_config::ConfigRegistry) -> Self {
+        let enabled = protrus_host::config_flag(registry, "mcp.enabled");
         Self {
             http: enabled,
-            stdio: enabled && stdio,
+            stdio: enabled && protrus_host::config_flag(registry, "mcp.stdio"),
         }
     }
 }

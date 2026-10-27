@@ -8,7 +8,12 @@ use protrus_core::{
     DependencyRegistry, ModuleId, ModuleRecord, ModuleStore, Revision, RuntimeBackend, RuntimeError,
 };
 pub mod db_scope;
+pub mod runtime_config;
 mod worker_stream;
+
+pub use runtime_config::{
+    approval_cell, config_flag, config_registry, config_service, reject_legacy_setting_fields,
+};
 use db_scope::{DbScopeCredentialLifecycle, PostgresDbScopeProvisioner};
 
 use protrus_gate::{CapabilityPolicyGate, DeploymentService, GatePipeline, SignatureGate};
@@ -72,24 +77,16 @@ pub struct HostBootstrapConfig {
     pub gateway_command: Vec<String>,
     #[serde(default)]
     pub allowed_capabilities: BTreeSet<String>,
-    /// Private host policy mirroring Java's false-by-default container restart setting.
-    #[serde(default)]
-    pub container_auto_restart: bool,
     #[serde(default = "default_pair_watch_interval_ms")]
     pub pair_watch_interval_ms: u64,
     pub trusted_signers_hex: BTreeMap<String, String>,
     #[serde(default)]
     pub database_provisioning: Option<DatabaseProvisioningBootstrapConfig>,
-    /// Protean `gate.approval.required`: installs wait as pending until approved. Default off.
+    /// Initial values of Protean config keys, e.g. `{"gate.approval.required": true}`
+    /// (design 30 D3). The host seeds the registry from it (`config_registry`) and each
+    /// deployment binds its consumers (`bind_config`).
     #[serde(default)]
-    pub gate_approval_required: bool,
-    /// Protean `mcp.enabled` (restart, default off): mounts `POST /platform/mcp`.
-    #[serde(default)]
-    pub mcp_enabled: bool,
-    /// Protean `mcp.stdio` (restart, default off): also serves MCP on stdio. Like Protean, it
-    /// only takes effect when `mcp_enabled` is on.
-    #[serde(default)]
-    pub mcp_stdio: bool,
+    pub config: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
     pub identity: Option<HostIdentityBootstrapConfig>,
 }
@@ -201,16 +198,11 @@ pub struct AsyncWasmBootstrapConfig {
     /// Exact module ID to scopes granted to that module's revisions.
     #[serde(default)]
     pub module_db_scopes: BTreeMap<String, BTreeSet<String>>,
-    /// Protean `gate.approval.required`: installs wait as pending until approved. Default off.
+    /// Initial values of Protean config keys, e.g. `{"gate.approval.required": true}`
+    /// (design 30 D3). The host seeds the registry from it (`config_registry`) and each
+    /// deployment binds its consumers (`bind_config`).
     #[serde(default)]
-    pub gate_approval_required: bool,
-    /// Protean `mcp.enabled` (restart, default off): mounts `POST /platform/mcp`.
-    #[serde(default)]
-    pub mcp_enabled: bool,
-    /// Protean `mcp.stdio` (restart, default off): also serves MCP on stdio. Like Protean, it
-    /// only takes effect when `mcp_enabled` is on.
-    #[serde(default)]
-    pub mcp_stdio: bool,
+    pub config: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
     pub identity: Option<HostIdentityBootstrapConfig>,
 }
@@ -422,7 +414,6 @@ impl AsyncWasmDeployment {
             )
             .with_data_plane_activation(activation),
         );
-        service.set_approval_required(config.gate_approval_required);
         let outcomes = service
             .reconcile_stored()
             .map_err(|error| format!("async Wasm startup reconcile failed: {error}"))?;
@@ -434,6 +425,11 @@ impl AsyncWasmDeployment {
             invocations,
             stream_bridges,
         })
+    }
+
+    /// Binds the config keys this deployment consumes (design 30).
+    pub fn bind_config(&self, registry: &mut protrus_config::ConfigRegistry) -> Result<(), String> {
+        registry.bind("gate.approval.required", approval_cell(self.service.clone()))
     }
 
     /// The status source behind `/platform`, shared by the REST and MCP surfaces.
@@ -803,7 +799,6 @@ pub struct DockerOciBootstrap {
     pub resolver: VerifiedOciLaunchPolicy,
     trusted_signers: BTreeMap<String, VerifyingKey>,
     allowed_capabilities: BTreeSet<String>,
-    gate_approval_required: bool,
 }
 
 impl DockerOciBootstrap {
@@ -872,7 +867,6 @@ impl DockerOciBootstrap {
             resolver,
             trusted_signers,
             allowed_capabilities,
-            gate_approval_required: config.gate_approval_required,
         })
     }
 
@@ -900,7 +894,6 @@ impl DockerOciBootstrap {
             Arc::new(DependencyRegistry::default()),
             self.artifacts,
         ));
-        service.set_approval_required(self.gate_approval_required);
         DockerOciDeployment {
             service,
             factory,
@@ -929,6 +922,10 @@ pub struct DockerOciDeployment {
 }
 
 impl DockerOciDeployment {
+    /// Binds the config keys this deployment consumes (design 30).
+    pub fn bind_config(&self, registry: &mut protrus_config::ConfigRegistry) -> Result<(), String> {
+        registry.bind("gate.approval.required", approval_cell(self.service.clone()))
+    }
     pub fn open_database_scope(&self, scope: &str) -> Result<(), String> {
         self.database_credentials
             .as_ref()
@@ -1003,16 +1000,11 @@ pub struct WorkerProcessBootstrapConfig {
     pub trusted_signers_hex: BTreeMap<String, String>,
     #[serde(default)]
     pub database_provisioning: Option<DatabaseProvisioningBootstrapConfig>,
-    /// Protean `gate.approval.required`: installs wait as pending until approved. Default off.
+    /// Initial values of Protean config keys, e.g. `{"gate.approval.required": true}`
+    /// (design 30 D3). The host seeds the registry from it (`config_registry`) and each
+    /// deployment binds its consumers (`bind_config`).
     #[serde(default)]
-    pub gate_approval_required: bool,
-    /// Protean `mcp.enabled` (restart, default off): mounts `POST /platform/mcp`.
-    #[serde(default)]
-    pub mcp_enabled: bool,
-    /// Protean `mcp.stdio` (restart, default off): also serves MCP on stdio. Like Protean, it
-    /// only takes effect when `mcp_enabled` is on.
-    #[serde(default)]
-    pub mcp_stdio: bool,
+    pub config: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
     pub identity: Option<HostIdentityBootstrapConfig>,
 }
@@ -1285,6 +1277,10 @@ pub struct WorkerProcessDeployment {
 }
 
 impl WorkerProcessDeployment {
+    /// Binds the config keys this deployment consumes (design 30).
+    pub fn bind_config(&self, registry: &mut protrus_config::ConfigRegistry) -> Result<(), String> {
+        registry.bind("gate.approval.required", approval_cell(self.service.clone()))
+    }
     pub fn from_config(config: WorkerProcessBootstrapConfig) -> Result<Self, String> {
         config.validate()?;
         let trusted_signers = config.trusted_signers()?;
@@ -1328,7 +1324,6 @@ impl WorkerProcessDeployment {
             Arc::new(DependencyRegistry::default()),
             artifacts,
         ));
-        service.set_approval_required(config.gate_approval_required);
         Ok(Self {
             service,
             factory,
@@ -2643,13 +2638,10 @@ mod tests {
             worker_command: vec![],
             gateway_command: vec![],
             allowed_capabilities: BTreeSet::new(),
-            container_auto_restart: false,
             pair_watch_interval_ms: 1_000,
             trusted_signers_hex: BTreeMap::from([("test".into(), "zz".into())]),
             database_provisioning: None,
-            gate_approval_required: false,
-            mcp_enabled: false,
-            mcp_stdio: false,
+            config: Default::default(),
             identity: None,
         };
         assert!(config.validate().unwrap_err().contains("absolute"));
@@ -2731,7 +2723,6 @@ mod tests {
             worker_command: vec!["node".into(), "/fixture/worker.js".into()],
             gateway_command: vec!["node".into(), "/gateway.js".into()],
             allowed_capabilities: BTreeSet::new(),
-            container_auto_restart: false,
             pair_watch_interval_ms: 1_000,
             trusted_signers_hex: BTreeMap::from([(
                 "gateway-signer".into(),
@@ -2742,9 +2733,7 @@ mod tests {
                     .collect(),
             )]),
             database_provisioning: None,
-            gate_approval_required: false,
-            mcp_enabled: false,
-            mcp_stdio: false,
+            config: Default::default(),
             identity: None,
         };
 

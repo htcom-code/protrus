@@ -1,7 +1,7 @@
 # 30 — Runtime config registry (Protean `ConfigRegistry` 이식)
 
-상태: **결정 확정(2026-10-26, 사용자).** 1단계 구현: `protrus-config` crate(등록부·서비스)와 REST
-`/platform/config`. MCP `config.*` 도구와 host 연결(부트스트랩 map, 소비자 바인딩)은 다음 단계다. 기준은 Protean이다. Rust/WASM 플랫폼에서 구현할 수 없는 키만 예외로 둔다.
+상태: **결정 확정(2026-10-26, 사용자).** 구현 단계는 §6에 적는다. 기준은 Protean이다. Rust/WASM 플랫폼에서
+구현할 수 없는 키만 예외로 둔다.
 
 ## 1. Source evidence
 
@@ -33,6 +33,11 @@
 3. 부트스트랩 초기값은 Protean key 이름의 map으로 받는다(D3): `"config": {"trace.capacity": 50}`. 설정 key에
    대응하던 snake_case 필드는 없앤다(`gate_approval_required`, `mcp_enabled`, `mcp_stdio`, `container_auto_restart`
    등). 토폴로지 고유 값(`state_root`, signer, image digest처럼 Protean key가 없는 것)은 필드로 남긴다.
+   없앤 필드가 부트스트랩에 남아 있으면 무시하지 않고 대체 key 이름과 함께 기동을 멈춘다. 무시하면 승인 요구 같은
+   보안 설정이 조용히 꺼지기 때문이다. 부트스트랩 map의 값은 restart 등급 key까지 key 타입으로 검증한다. unknown
+   key와 X key도 기동을 멈춘다. Spring이 잘못된 property로 기동에 실패하는 것과 같다.
+4. batch outcome은 요청의 key 순서를 따른다(Java `LinkedHashMap`). 이를 위해 workspace의 `serde_json`은
+   `preserve_order`를 켠다. artifact 서명 digest는 `canonical_json`이 key를 명시적으로 정렬하므로 영향이 없다.
 
 ## 3. Key 분류 (64)
 
@@ -53,7 +58,7 @@
 | gate.signature.required | LIVE | false → **Protrus true** | P (D1, non-parity 기본값) | false면 서명 검증을 건너뛴다 |
 | gate.signature.shared-lib-required | LIVE | false | P\* | LIBRARY linking |
 | gate.signature.keys | LIVE | {} | P | trusted signers (live 교체) |
-| gate.approval.required | LIVE | false | P | `DeploymentService::set_approval_required` (#10) |
+| gate.approval.required | LIVE | false | P | `DeploymentService::set_approval_required` (#10). 세 토폴로지 모두 bound |
 | mcp.capture-test-output | LIVE | false | P\* | test gate |
 | mcp.strict-schema | LIVE | false | P | MCP input/output schema 검증 |
 | module.request-timeout-ms | LIVE | 0 (없음) | P (D2) | >0이면 요청 deadline. 0이어도 fuel 한도는 남는다 |
@@ -63,7 +68,7 @@
 | trace.metrics.enabled | LIVE | false | P | 기록 경로에서 `TraceMetrics.observe` 연결(현재 미연결) |
 | worker.auto-restart | LIVE | false | P | process worker supervisor |
 | worker.shutdown-grace-ms | LIVE | 5 000 | P | worker drain |
-| worker.container.auto-restart | LIVE | false | P | `container_auto_restart` |
+| worker.container.auto-restart | LIVE | false | P | OCI pair watcher의 `LiveAutoRestart`. bound |
 | worker.db.allow-destroy | LIVE | false | P | scope destroy (scope 도구와 함께) |
 | bridge.hmac-window-ms | LIVE | 30 000 | X (D5) | private socket bridge가 같은 목적을 이룬다(설계 07) |
 | mcp.authorization.scopes-supported | LIVE | [] | P | OAuth protected-resource metadata (설계 15) |
@@ -93,8 +98,8 @@
 | trace.metrics.latency-buckets | FUTURE | 20 | P | `TraceMetrics::new` |
 | trace.metrics.max-modules | FUTURE | 512 | P | `TraceMetrics::new` |
 | admin.enabled | RESTART_CONDITIONAL | true | P | `/platform` REST 마운트 |
-| mcp.enabled | RESTART_CONDITIONAL | false | P | `mcp_enabled` (#11) |
-| mcp.stdio | RESTART_CONDITIONAL | false | P | `mcp_stdio` (#11) |
+| mcp.enabled | RESTART_CONDITIONAL | false | P | 기동 시 `/platform/mcp` 마운트 (#11) |
+| mcp.stdio | RESTART_CONDITIONAL | false | P | 기동 시 stdio transport (#11) |
 | mcp.session.enabled | RESTART_CONDITIONAL | true | P | MCP session 발급 |
 | mcp.debug.enabled | RESTART_CONDITIONAL | false | X (현재) | JDI. WASM debugger가 생기면 다시 본다 |
 | mcp.authorization.resource | RESTART_CONDITIONAL | — | P | metadata endpoint 마운트 |
@@ -134,3 +139,18 @@
   대상이다(S11~S13).
 - FUTURE 변경은 이후 생성분에만 적용된다. restart key는 값이 그대로 남고 `REQUIRES_RESTART`를 받는다.
 - secret key는 모든 표면에서 `***`이다(S7). audit에 actor와 바뀐 key가 남는다(S10).
+
+## 6. 구현 단계
+
+1. **등록부와 REST.** `protrus-config` crate(64 key, 원자 apply, masking)와 `GET/PATCH /platform/config`.
+2. **host 연결과 MCP.**
+   - MCP `config.list`·`config.get`·`config.set`: 이름, schema, 요약 문구, 오류 결과(`[CODE]` 접두 text와 RFC 9457
+     problem `structuredContent`, abort 시 `outcomes` 확장)가 Java와 같다. set은 `ControlAction::Configure`로
+     인가하고, 거부되면 `PERMISSION_DENIED`(`action: CUSTOM`, `tool`)다. Java처럼 MCP가 켜져 있을 때만 보인다.
+   - 세 `execution_mode` 모두 `/platform/config`를 마운트하고 부트스트랩 `config` map으로 레지스트리를 초기화한다.
+   - bound key: `gate.approval.required`(세 토폴로지), `worker.container.auto-restart`(OCI). 기동 시 읽는 restart key:
+     `mcp.enabled`, `mcp.stdio`.
+   - audit: 적용된 batch마다 stderr에 `{"event":"protrus_config_changed","actor":…,"keys":[…]}`를 쓴다. actor는
+     REST가 `rest`, MCP가 `mcp:<principal|anonymous>`다.
+3. **남은 P key.** 나머지 P key는 아직 `liveReadPending`이다. host가 아직 trace 표면(`/platform/traces*`, console stream)을
+   마운트하지 않으므로, `trace.*` key는 그 표면과 함께 연결한다. 그 밖의 P key는 각 소비자 작업에서 연결한다.

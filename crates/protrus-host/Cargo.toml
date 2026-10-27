@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 protrus-core = { path = "../protrus-core" }
+protrus-config = { path = "../protrus-config" }
 protrus-artifact = { path = "../protrus-artifact" }
 protrus-gate = { path = "../protrus-gate" }
 protrus-observe = { path = "../protrus-observe" }
@@ -35,6 +36,7 @@ thiserror.workspace = true
 ed25519-dalek.workspace = true
 protrus-artifact = { path = "../protrus-artifact" }
 protrus-core = { path = "../protrus-core" }
+protrus-config = { path = "../protrus-config" }
 serde_json.workspace = true
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

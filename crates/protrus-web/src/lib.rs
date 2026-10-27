@@ -659,6 +659,7 @@ async fn mcp_post(
         authorizer,
     }): State<WebState>,
     principal: Option<axum::Extension<AuthenticatedPrincipal>>,
+    config: Option<axum::Extension<Arc<protrus_config::ConfigService>>>,
     headers: HeaderMap,
     Json(message): Json<Value>,
 ) -> Response {
@@ -693,7 +694,7 @@ async fn mcp_post(
     {
         return mcp_session_problem(session_id, StatusCode::NOT_FOUND).into_response();
     }
-    let result = match method {
+    let mut result = match method {
         "initialize" => json!({
             "protocolVersion": MCP_PROTOCOL_VERSION,
             "capabilities": {
@@ -779,6 +780,29 @@ async fn mcp_post(
                 "annotations": {"readOnlyHint": false, "destructiveHint": true}
             }
         ]}),
+        "tools/call"
+            if config.is_some()
+                && matches!(
+                    message.pointer("/params/name").and_then(Value::as_str),
+                    Some("config.list" | "config.get" | "config.set")
+                ) =>
+        {
+            let arguments = message.pointer("/params/arguments");
+            if arguments.is_some_and(|arguments| !arguments.is_null() && !arguments.is_object()) {
+                return if notification {
+                    StatusCode::ACCEPTED.into_response()
+                } else {
+                    Json(jsonrpc_error(id, -32602, "invalid tool arguments")).into_response()
+                };
+            }
+            mcp_config_call(
+                config.as_ref().expect("guarded by the match arm"),
+                &*authorizer,
+                principal.as_ref().map(|principal| &principal.0),
+                message["params"]["name"].as_str().unwrap_or_default(),
+                arguments,
+            )
+        }
         "tools/call" => {
             let name = message
                 .get("params")
@@ -880,6 +904,12 @@ async fn mcp_post(
             };
         }
     };
+    if method == "tools/list"
+        && config.is_some()
+        && let Some(tools) = result["tools"].as_array_mut()
+    {
+        tools.extend(mcp_config_tools());
+    }
     if notification {
         return StatusCode::ACCEPTED.into_response();
     }
@@ -972,6 +1002,193 @@ fn mcp_problem(version: &str) -> Response {
         .header("content-type", "application/problem+json")
         .body(Body::from(body.to_string()))
         .expect("static MCP problem response is valid")
+}
+
+fn mcp_config_tools() -> [Value; 3] {
+    let entry = json!({
+        "type": "object",
+        "properties": {
+            "key": {"type": "string"},
+            "value": {"description": "current value (type depends on the key)"},
+            "tier": {"type": "string", "enum": ["LIVE", "FUTURE", "RESTART_CONDITIONAL", "RESTART_ARTIFACT"]},
+            "liveApplicable": {"type": "boolean"}
+        },
+        "required": ["key", "tier", "liveApplicable"]
+    });
+    [
+        json!({
+            "name": "config.list",
+            "title": "List Config",
+            "description": "Lists every known protean.* configuration key with its current value, mutability tier (LIVE/FUTURE/RESTART_CONDITIONAL/RESTART_ARTIFACT), and liveApplicable (whether a change takes effect at runtime now). Read-only.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "outputSchema": {
+                "type": "object",
+                "properties": {"configs": {"type": "array", "items": entry}},
+                "required": ["configs"]
+            },
+            "annotations": {"readOnlyHint": true}
+        }),
+        json!({
+            "name": "config.get",
+            "title": "Get Config",
+            "description": "Returns a single protean.* configuration key's current value, mutability tier, and liveApplicable. Accepts the key with or without the 'protean.' prefix. Read-only. Call config.list to discover the available keys.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"key": {"type": "string", "description": "config key, e.g. trace.capacity (the 'protean.' prefix is optional)"}},
+                "required": ["key"]
+            },
+            "outputSchema": entry,
+            "annotations": {"readOnlyHint": true}
+        }),
+        json!({
+            "name": "config.set",
+            "title": "Set Config",
+            "description": "Applies a batch of protean.* config changes given as {changes: {key: value}}. Atomic on validation: an unknown or invalid value aborts the whole batch (nothing applied). LIVE keys take effect immediately, FUTURE keys for instances created afterward, and restart-tier keys are reported REQUIRES_RESTART without being applied. Returns a per-key outcome. Call config.list first to discover the available keys and which are runtime-settable (tier LIVE/FUTURE).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"changes": {"type": "object", "description": "map of config key → new value (the 'protean.' prefix is optional). See config.list for the available keys and their mutability tiers."}},
+                "required": ["changes"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "applied": {"type": "boolean"},
+                    "outcomes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "key": {"type": "string"},
+                                "tier": {"type": "string"},
+                                "outcome": {"type": "string"},
+                                "reason": {"type": "string"}
+                            },
+                            "required": ["key", "outcome"]
+                        }
+                    }
+                },
+                "required": ["applied", "outcomes"]
+            }
+        }),
+    ]
+}
+
+fn mcp_config_call(
+    service: &protrus_config::ConfigService,
+    authorizer: &dyn ControlAuthorizer,
+    principal: Option<&AuthenticatedPrincipal>,
+    name: &str,
+    arguments: Option<&Value>,
+) -> Value {
+    match name {
+        "config.list" => {
+            let configs = service.list();
+            mcp_tool_ok(
+                format!("{} config key(s)", configs.len()),
+                json!({"configs": configs}),
+            )
+        }
+        "config.get" => {
+            let key = arguments
+                .and_then(|arguments| arguments.get("key"))
+                .and_then(Value::as_str)
+                .filter(|key| !key.trim().is_empty());
+            let Some(key) = key else {
+                return mcp_tool_problem("INVALID_ARGUMENT", "'key' is required", json!({}));
+            };
+            match service.get(key) {
+                Some(entry) => {
+                    mcp_tool_ok(format!("{} = {}", entry.key, entry.value), json!(entry))
+                }
+                None => mcp_tool_problem(
+                    "INVALID_ARGUMENT",
+                    &format!("unknown config key: {key}"),
+                    json!({}),
+                ),
+            }
+        }
+        _ => {
+            let Some(changes) = arguments
+                .and_then(|arguments| arguments.get("changes"))
+                .and_then(Value::as_object)
+                .filter(|changes| !changes.is_empty())
+            else {
+                return mcp_tool_problem(
+                    "INVALID_ARGUMENT",
+                    "'changes' must be a non-empty object of key->value",
+                    json!({}),
+                );
+            };
+            if let Err(reason) = authorizer.authorize(principal, ControlAction::Configure) {
+                return mcp_tool_problem(
+                    "PERMISSION_DENIED",
+                    &reason,
+                    json!({"action": "CUSTOM", "tool": name}),
+                );
+            }
+            // Java audits MCP changes as `mcp:<principal|anonymous>`.
+            let actor = format!(
+                "mcp:{}",
+                principal.map_or("anonymous", |principal| principal.0.as_str())
+            );
+            let result = service.apply(changes, &actor);
+            if !result.applied {
+                return mcp_tool_problem(
+                    "INVALID_ARGUMENT",
+                    "config change rejected (unknown/invalid key); nothing applied",
+                    json!({"outcomes": result.outcomes}),
+                );
+            }
+            let count = |wanted: &[protrus_config::Outcome]| {
+                result
+                    .outcomes
+                    .iter()
+                    .filter(|outcome| wanted.contains(&outcome.outcome))
+                    .count()
+            };
+            let applied = count(&[
+                protrus_config::Outcome::AppliedLive,
+                protrus_config::Outcome::AppliedFuture,
+            ]);
+            let restart = count(&[protrus_config::Outcome::RequiresRestart]);
+            let mut summary = format!("applied {applied} key(s)");
+            if restart > 0 {
+                summary.push_str(&format!(", {restart} require restart"));
+            }
+            mcp_tool_ok(summary, json!(result))
+        }
+    }
+}
+
+fn mcp_tool_ok(text: String, structured: Value) -> Value {
+    json!({
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": structured,
+        "isError": false
+    })
+}
+
+/// A stable-code tool error: Java's `McpToolResult.error(code, detail)`, whose RFC 9457 problem
+/// becomes `structuredContent` and whose text carries the `[CODE]` prefix.
+fn mcp_tool_problem(code: &str, detail: &str, extensions: Value) -> Value {
+    let title = match code {
+        "PERMISSION_DENIED" => "Permission denied",
+        _ => "Invalid argument",
+    };
+    let mut problem = json!({
+        "type": format!("urn:protean:error:{}", code.to_ascii_lowercase().replace('_', "-")),
+        "title": title,
+        "detail": detail,
+        "code": code
+    });
+    if let (Some(problem), Some(extensions)) = (problem.as_object_mut(), extensions.as_object()) {
+        problem.extend(extensions.clone());
+    }
+    json!({
+        "content": [{"type": "text", "text": format!("[{code}] {detail}")}],
+        "structuredContent": problem,
+        "isError": true
+    })
 }
 
 fn mcp_list_modules(source: &dyn ControlPlaneSource) -> Result<Vec<ModuleStatus>, String> {
@@ -2285,6 +2502,18 @@ pub fn config_router(
             service,
             authorizer,
         })
+}
+
+/// Mounts the config surface on a control-plane router: `/platform/config` and, when that router
+/// serves MCP, the `config.*` tools (Java registers both whenever the registry exists).
+pub fn with_config(
+    router: Router,
+    service: Arc<protrus_config::ConfigService>,
+    authorizer: Arc<dyn ControlAuthorizer>,
+) -> Router {
+    router
+        .merge(config_router(service.clone(), authorizer))
+        .layer(axum::Extension(service))
 }
 
 async fn config_list(State(state): State<ConfigState>) -> Json<Vec<protrus_config::ConfigEntry>> {
@@ -4157,6 +4386,153 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(result["outcomes"][0]["outcome"], "APPLIED_LIVE");
         assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+    }
+    fn mcp_call(name: &str, arguments: Value) -> Request<Body> {
+        Request::post("/platform/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
+                    .to_string(),
+            ))
+            .unwrap()
+    }
+    #[tokio::test]
+    async fn mcp_config_tools_follow_the_protean_contract() {
+        let list_tools = || {
+            Request::post("/platform/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#))
+                .unwrap()
+        };
+        let tool_names = |response: &Value| {
+            response["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let (_, bare) = send(router_with_mcp(Arc::new(Source), true), list_tools()).await;
+        assert!(!tool_names(&bare).contains(&"config.list".to_owned()));
+
+        let (service, flag) = config_service_with_bound_approval();
+        let app = with_config(
+            router_with_mcp(Arc::new(Source), true),
+            service.clone(),
+            Arc::new(PermissiveControlAuthorizer),
+        );
+        let (_, listed) = send(app.clone(), list_tools()).await;
+        let names = tool_names(&listed);
+        for name in ["config.list", "config.get", "config.set"] {
+            assert!(names.contains(&name.to_owned()), "{name} is listed");
+        }
+
+        let (_, response) = send(app.clone(), mcp_call("config.list", json!({}))).await;
+        assert_eq!(response["result"]["isError"], false);
+        assert_eq!(response["result"]["content"][0]["text"], "64 config key(s)");
+        assert_eq!(
+            response["result"]["structuredContent"]["configs"].as_array().unwrap().len(),
+            64
+        );
+
+        let (_, response) =
+            send(app.clone(), mcp_call("config.get", json!({"key": "protean.trace.capacity"}))).await;
+        assert_eq!(response["result"]["structuredContent"]["key"], "trace.capacity");
+        assert_eq!(response["result"]["structuredContent"]["tier"], "LIVE");
+
+        let (_, response) = send(app.clone(), mcp_call("config.get", json!({"key": "no.such.key"}))).await;
+        assert_eq!(response["result"]["isError"], true);
+        assert_eq!(response["result"]["structuredContent"]["code"], "INVALID_ARGUMENT");
+        assert_eq!(
+            response["result"]["content"][0]["text"],
+            "[INVALID_ARGUMENT] unknown config key: no.such.key"
+        );
+
+        // A restart key alone is reported, not an error, and nothing changes.
+        let (_, response) =
+            send(app.clone(), mcp_call("config.set", json!({"changes": {"mcp.enabled": true}}))).await;
+        assert_eq!(response["result"]["isError"], false);
+        assert_eq!(
+            response["result"]["structuredContent"]["outcomes"][0]["outcome"],
+            "REQUIRES_RESTART"
+        );
+        assert_eq!(service.get("mcp.enabled").unwrap().value, false);
+
+        // An unknown key aborts the batch atomically.
+        let (_, response) = send(
+            app.clone(),
+            mcp_call(
+                "config.set",
+                json!({"changes": {"gate.approval.required": true, "bogus.key": 1}}),
+            ),
+        )
+        .await;
+        assert_eq!(response["result"]["isError"], true);
+        // Outcomes keep the request order, as Java's LinkedHashMap does.
+        let outcomes = &response["result"]["structuredContent"]["outcomes"];
+        assert_eq!(outcomes[0]["key"], "gate.approval.required");
+        assert_eq!(outcomes[0]["outcome"], "NOT_APPLIED_BATCH_ABORTED");
+        assert_eq!(outcomes[1]["outcome"], "REJECTED_UNKNOWN");
+        assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
+
+        let (_, response) = send(
+            app.clone(),
+            mcp_call("config.set", json!({"changes": {"gate.approval.required": true}})),
+        )
+        .await;
+        assert_eq!(response["result"]["content"][0]["text"], "applied 1 key(s)");
+        assert_eq!(response["result"]["structuredContent"]["applied"], true);
+        assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+
+        let (_, response) = send(app, mcp_call("config.set", json!({"changes": {}}))).await;
+        assert_eq!(response["result"]["isError"], true);
+    }
+    #[tokio::test]
+    async fn mcp_config_set_audits_the_principal_and_uses_the_authorizer() {
+        let audit = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = audit.clone();
+        let mut registry = protrus_config::ConfigRegistry::protean();
+        registry
+            .bind(
+                "trace.enabled",
+                Arc::new(protrus_config::FnCell { get: || json!(true), set: |_: &Value| {} }),
+            )
+            .unwrap();
+        let service = Arc::new(protrus_config::ConfigService::new(registry).with_applied_hook(
+            move |actor, keys| recorded.lock().unwrap().push((actor.to_owned(), keys.to_vec())),
+        ));
+        let authorizer = Arc::new(DenyAndRecordAuthorizer(Default::default()));
+        let denied = with_config(
+            router_with_mcp_and_authorizer(Arc::new(Source), true, authorizer.clone()),
+            service.clone(),
+            authorizer.clone(),
+        );
+        let (_, response) = send(
+            denied,
+            mcp_call("config.set", json!({"changes": {"trace.enabled": false}})),
+        )
+        .await;
+        assert_eq!(response["result"]["isError"], true);
+        assert_eq!(response["result"]["structuredContent"]["code"], "PERMISSION_DENIED");
+        assert_eq!(response["result"]["structuredContent"]["tool"], "config.set");
+        assert_eq!(authorizer.0.lock().unwrap()[0].1, ControlAction::Configure);
+        assert!(audit.lock().unwrap().is_empty());
+
+        let allowed = with_config(
+            router_with_mcp(Arc::new(Source), true),
+            service,
+            Arc::new(PermissiveControlAuthorizer),
+        )
+        .layer(axum::Extension(AuthenticatedPrincipal("ops".into())));
+        send(
+            allowed,
+            mcp_call("config.set", json!({"changes": {"trace.enabled": false}})),
+        )
+        .await;
+        assert_eq!(
+            audit.lock().unwrap().as_slice(),
+            [("mcp:ops".to_owned(), vec!["trace.enabled".to_owned()])]
+        );
     }
     #[tokio::test]
     async fn trace_stream_route_is_exposed_at_the_protean_path() {

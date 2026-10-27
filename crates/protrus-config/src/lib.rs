@@ -35,18 +35,12 @@ impl ConfigTier {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigKind {
     Bool,
-    Int {
-        min: i64,
-    },
-    Long {
-        min: i64,
-    },
+    Int { min: i64 },
+    Long { min: i64 },
     Str,
     Enum(&'static [&'static str]),
     StringList,
     StringMap,
-    /// Restart-tier key: readable, never parsed.
-    Restart,
 }
 
 impl ConfigKind {
@@ -92,7 +86,6 @@ impl ConfigKind {
                 .filter(|entries| entries.values().all(Value::is_string))
                 .map(|entries| Value::Object(entries.clone()))
                 .ok_or_else(|| "expected an object of string->string".into()),
-            Self::Restart => Err("key is not live-applicable".into()),
         }
     }
 }
@@ -259,25 +252,25 @@ impl ConfigRegistry {
             ("worker.sidecar.shared-api", Future, Str, json!(""), false, jvm),
             ("trace.metrics.latency-buckets", Future, Int { min: 2 }, json!(20), false, pending),
             ("trace.metrics.max-modules", Future, Int { min: 1 }, json!(512), false, pending),
-            ("admin.enabled", RestartConditional, Restart, json!(true), false, pending),
-            ("mcp.enabled", RestartConditional, Restart, json!(false), false, pending),
-            ("mcp.stdio", RestartConditional, Restart, json!(false), false, pending),
-            ("mcp.session.enabled", RestartConditional, Restart, json!(true), false, pending),
-            ("mcp.debug.enabled", RestartConditional, Restart, json!(false), false, jvm),
-            ("mcp.authorization.resource", RestartConditional, Restart, Value::Null, false, pending),
-            ("bridge.auth-enabled", RestartConditional, Restart, json!(false), false, bridge),
-            ("worker.rpc-bridge", RestartConditional, Restart, json!(false), false, pending),
-            ("worker.runtime", RestartConditional, Restart, json!("embed"), false, jvm),
-            ("module-store.backend", RestartConditional, Restart, json!("filesystem"), false, pending),
-            ("worker.db.auto-provision", RestartConditional, Restart, json!(false), false, pending),
-            ("module.shared-lib-dir", RestartArtifact, Restart, json!(""), false, jvm),
-            ("module.shared-lib-store-dir", RestartArtifact, Restart, json!(""), false, pending),
-            ("module-store.dir", RestartArtifact, Restart, json!(""), false, pending),
-            ("module-store.dialect", RestartArtifact, Restart, json!(""), false, pending),
-            ("bridge.secret", RestartArtifact, Restart, json!(""), true, bridge),
-            ("bridge.url", RestartArtifact, Restart, json!(""), false, bridge),
-            ("bridge.auth-mode", RestartArtifact, Restart, json!("token"), false, bridge),
-            ("mcp.debug.session-idle-timeout", RestartArtifact, Restart, json!("PT30M"), false, jvm),
+            ("admin.enabled", RestartConditional, Bool, json!(true), false, pending),
+            ("mcp.enabled", RestartConditional, Bool, json!(false), false, pending),
+            ("mcp.stdio", RestartConditional, Bool, json!(false), false, pending),
+            ("mcp.session.enabled", RestartConditional, Bool, json!(true), false, pending),
+            ("mcp.debug.enabled", RestartConditional, Bool, json!(false), false, jvm),
+            ("mcp.authorization.resource", RestartConditional, Str, Value::Null, false, pending),
+            ("bridge.auth-enabled", RestartConditional, Bool, json!(false), false, bridge),
+            ("worker.rpc-bridge", RestartConditional, Bool, json!(false), false, pending),
+            ("worker.runtime", RestartConditional, Enum(&["embed", "sidecar"]), json!("embed"), false, jvm),
+            ("module-store.backend", RestartConditional, Enum(&["filesystem", "jdbc"]), json!("filesystem"), false, pending),
+            ("worker.db.auto-provision", RestartConditional, Bool, json!(false), false, pending),
+            ("module.shared-lib-dir", RestartArtifact, Str, json!(""), false, jvm),
+            ("module.shared-lib-store-dir", RestartArtifact, Str, json!(""), false, pending),
+            ("module-store.dir", RestartArtifact, Str, json!(""), false, pending),
+            ("module-store.dialect", RestartArtifact, Str, json!(""), false, pending),
+            ("bridge.secret", RestartArtifact, Str, json!(""), true, bridge),
+            ("bridge.url", RestartArtifact, Str, json!(""), false, bridge),
+            ("bridge.auth-mode", RestartArtifact, Str, json!("token"), false, bridge),
+            ("mcp.debug.session-idle-timeout", RestartArtifact, Str, json!("PT30M"), false, jvm),
         ];
         let mut registry = Self {
             keys: Vec::with_capacity(table.len()),
@@ -333,12 +326,10 @@ impl ConfigRegistry {
         if let Support::Unsupported(reason) = entry.support {
             return Err(format!("{key}: {reason}"));
         }
-        let parsed = match entry.kind {
-            ConfigKind::Restart => value.clone(),
-            kind => kind
-                .parse(value)
-                .map_err(|error| format!("{key}: {error}"))?,
-        };
+        let parsed = entry
+            .kind
+            .parse(value)
+            .map_err(|error| format!("{key}: {error}"))?;
         entry.cell.set(&parsed);
         Ok(())
     }

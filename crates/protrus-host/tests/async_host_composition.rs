@@ -101,9 +101,7 @@ fn config(directory: &TestDirectory, key: &SigningKey) -> AsyncWasmBootstrapConf
         allowed_capabilities: BTreeSet::from(["db".into()]),
         sqlite_scopes: BTreeMap::new(),
         module_db_scopes: BTreeMap::new(),
-        gate_approval_required: false,
-        mcp_enabled: false,
-        mcp_stdio: false,
+        config: Default::default(),
         identity: None,
     }
 }
@@ -477,8 +475,13 @@ async fn approval_required_host_parks_installs_until_approved() {
     let directory = TestDirectory::new();
     let key = SigningKey::from_bytes(&[37; 32]);
     let mut bootstrap = config(&directory, &key);
-    bootstrap.gate_approval_required = true;
+    bootstrap
+        .config
+        .insert("gate.approval.required".into(), true.into());
+    let mut registry = protrus_host::config_registry(&bootstrap.config).unwrap();
     let deployment = AsyncWasmDeployment::from_config(bootstrap).unwrap();
+    deployment.bind_config(&mut registry).unwrap();
+    let config = protrus_host::config_service(registry);
 
     // The request asks for an active install; the host's approval gate decides.
     let outcome = deployment
@@ -498,6 +501,49 @@ async fn approval_required_host_parks_installs_until_approved() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(get(deployment.router(), "/hello").await.0, StatusCode::OK);
+
+    // `gate.approval.required` is LIVE: turning it off applies to the next install.
+    let control = protrus_web::with_config(
+        deployment.router(),
+        config,
+        std::sync::Arc::new(AllowAll),
+    );
+    let response = control
+        .oneshot(
+            Request::patch("/platform/config")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"gate.approval.required": false}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let other = ModuleId::parse("other").unwrap();
+    let mut bundle = artifact(&key, "1", &[]).bundle;
+    bundle.manifest.id = other.clone();
+    bundle.manifest.routes.truncate(1);
+    bundle.manifest.routes[0].path = "/other".into();
+    let mut request = deploy_request(
+        SignedArtifact::sign(bundle, "host-test", &key).unwrap(),
+        1,
+        None,
+        "direct",
+    );
+    request.record.module_id = other;
+    request.routes = vec![RouteKey::parse("GET", "/other").unwrap()];
+    let outcome = deployment.deploy(request).unwrap();
+    assert_eq!(outcome.record.desired_state, DesiredState::Active);
+}
+
+struct AllowAll;
+impl protrus_web::ControlAuthorizer for AllowAll {
+    fn authorize(
+        &self,
+        _: Option<&protrus_web::AuthenticatedPrincipal>,
+        _: protrus_web::ControlAction,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -713,9 +759,7 @@ async fn signed_worker_deployment_composes_ready_endpoint_into_host_route_and_dr
         allowed_capabilities: BTreeSet::new(),
         trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(&key))]),
         database_provisioning: None,
-        gate_approval_required: false,
-        mcp_enabled: false,
-        mcp_stdio: false,
+        config: Default::default(),
         identity: None,
     };
     let deployment = WorkerProcessDeployment::from_config(worker_config.clone()).unwrap();
@@ -812,9 +856,7 @@ async fn signed_worker_dependency_update_keeps_old_route_on_failed_consumer() {
         allowed_capabilities: BTreeSet::new(),
         trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(&key))]),
         database_provisioning: None,
-        gate_approval_required: false,
-        mcp_enabled: false,
-        mcp_stdio: false,
+        config: Default::default(),
         identity: None,
     })
     .unwrap();
@@ -1111,9 +1153,7 @@ async fn signed_worker_stream_component_reads_registered_host_service() {
         allowed_capabilities: BTreeSet::from(["stream".into()]),
         trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(&key))]),
         database_provisioning: None,
-        gate_approval_required: false,
-        mcp_enabled: false,
-        mcp_stdio: false,
+        config: Default::default(),
         identity: None,
     })
     .unwrap();
@@ -1293,9 +1333,7 @@ fn signed_worker_postgres_scope_routes_and_reuses_data_after_host_restart() {
             allowed_scopes: BTreeSet::from(["test".into()]),
             container_db_host: "host.docker.internal".into(),
         }),
-        gate_approval_required: false,
-        mcp_enabled: false,
-        mcp_stdio: false,
+        config: Default::default(),
         identity: None,
     };
 
@@ -1795,7 +1833,6 @@ fn oci_fixture(with_postgres: bool) -> OciFixture {
         worker_command: vec![],
         gateway_command: vec!["node".into(), "/fixture/gateway.js".into()],
         allowed_capabilities: BTreeSet::from(["db".into()]),
-        container_auto_restart: false,
         pair_watch_interval_ms: 1_000,
         trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(&key))]),
         database_provisioning: database_url.map(|database_url| DatabaseProvisioningBootstrapConfig {
@@ -1806,9 +1843,7 @@ fn oci_fixture(with_postgres: bool) -> OciFixture {
             allowed_scopes: BTreeSet::from(["test".into()]),
             container_db_host: "pg".into(),
         }),
-        gate_approval_required: false,
-        mcp_enabled: false,
-        mcp_stdio: false,
+        config: Default::default(),
         identity: None,
     };
     OciFixture {

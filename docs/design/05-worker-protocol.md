@@ -224,7 +224,8 @@ gateway profile artifact는 trusted signer로 검증되고, 그 `gateway-image.d
 정확히 일치해야 한다. `worker_network`, `worker_command`, `gateway_command`는 반드시 host가 결정한다. `allowed_capabilities`도 host
 policy이며 signed module manifest가 이 set의 subset일 때만 launch된다.
 
-`container_auto_restart`의 default는 Java `worker.container.auto-restart`와 같이 `false`다. enabled인 경우에도
+자동 재시작은 설정 key `worker.container.auto-restart`(LIVE, default `false`, Java와 같음)다. 부트스트랩 `config`
+map으로 초기화하고 `/platform/config`로 live 변경한다(설계 30). enabled인 경우에도
 crash watcher는 persisted signed record reconciliation만 요청하며 container를 직접 재생성하지 않는다.
 `pair_watch_interval_ms`는 0일 수 없고 default는 1000 ms다. 이 JSON은 Java config REST/property namespace의
 parity surface가 아닌 host deployment input이라는 non-parity 결정이다.

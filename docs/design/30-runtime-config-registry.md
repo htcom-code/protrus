@@ -69,12 +69,12 @@
 | worker.auto-restart | LIVE | false | P | process worker supervisor |
 | worker.shutdown-grace-ms | LIVE | 5 000 | P | worker drain |
 | worker.container.auto-restart | LIVE | false | P | OCI pair watcher의 `LiveAutoRestart`. bound |
-| worker.db.allow-destroy | LIVE | false | P | scope destroy (scope 도구와 함께) |
+| worker.db.allow-destroy | LIVE | false | P | `DbScopeAdmin`의 destroy guard(설계 29). DB provisioning이 있는 worker·OCI에서 bound |
 | bridge.hmac-window-ms | LIVE | 30 000 | X (D5) | private socket bridge가 같은 목적을 이룬다(설계 07) |
 | mcp.authorization.scopes-supported | LIVE | [] | P | OAuth protected-resource metadata (설계 15) |
 | mcp.authorization.authorization-servers | LIVE | [] | P | 위와 같음 |
 | mcp.authorization.bearer-methods-supported | LIVE | [] | P | 위와 같음 |
-| worker.db.scopes | LIVE | [] | P | `allowed_scopes` |
+| worker.db.scopes | LIVE | [] | P | 지금은 부트스트랩 `allowed_scopes`가 seed다(설계 29 non-parity). key로 옮기는 것은 D3 후속 |
 | isolation.mode | FUTURE | in-process | P\* | 모듈별 isolation 혼재 |
 | module.executor.pool-size | FUTURE | 2 | P | async component 동시 실행 상한 |
 | worker.modules-per-worker | FUTURE | 128 | P\* | packing |
@@ -148,7 +148,8 @@
      problem `structuredContent`, abort 시 `outcomes` 확장)가 Java와 같다. set은 `ControlAction::Configure`로
      인가하고, 거부되면 `PERMISSION_DENIED`(`action: CUSTOM`, `tool`)다. Java처럼 MCP가 켜져 있을 때만 보인다.
    - 세 `execution_mode` 모두 `/platform/config`를 마운트하고 부트스트랩 `config` map으로 레지스트리를 초기화한다.
-   - bound key: `gate.approval.required`(세 토폴로지), `worker.container.auto-restart`(OCI). 기동 시 읽는 restart key:
+   - bound key: `gate.approval.required`(세 토폴로지), `worker.container.auto-restart`(OCI),
+     `worker.db.allow-destroy`(DB provisioning이 있는 worker·OCI). 기동 시 읽는 restart key:
      `mcp.enabled`, `mcp.stdio`.
    - audit: 적용된 batch마다 stderr에 `{"event":"protrus_config_changed","actor":…,"keys":[…]}`를 쓴다. actor는
      REST가 `rest`, MCP가 `mcp:<principal|anonymous>`다.

@@ -1,11 +1,18 @@
+use protrus_web::{ModuleListSource, ScopeAdminSource, ScopeError, ScopeState, ScopeView, UninstallSource};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
+
+/// Protean's `PostgresDialect.id()`.
+pub const POSTGRES_DIALECT_ID: &str = "postgresql";
 
 /// PostgreSQL schema + login implementation. The admin URL must omit embedded credentials;
 /// the privileged identity is supplied separately and is never returned to a worker.
@@ -53,6 +60,10 @@ impl PostgresDbScopeProvisioner {
 }
 
 impl DbScopeProvisioner for PostgresDbScopeProvisioner {
+    fn dialect_id(&self) -> &'static str {
+        POSTGRES_DIALECT_ID
+    }
+
     fn provision(&self, scope: &str) -> Result<ProvisionedDbCredentials, String> {
         validate_scope(scope)?;
         let mut entropy = [0_u8; 24];
@@ -83,11 +94,15 @@ impl DbScopeProvisioner for PostgresDbScopeProvisioner {
         })
     }
 
+    /// Revokes only the login; a no-op when the role was never provisioned, as in Java's
+    /// `PostgresDialect.detachScope`.
     fn detach(&self, scope: &str) -> Result<(), String> {
         validate_scope(scope)?;
         self.connect()?
             .batch_execute(&format!(
-                "ALTER ROLE {} WITH NOLOGIN",
+                "DO $$ BEGIN IF EXISTS (SELECT FROM pg_roles WHERE rolname = {}) THEN \
+                 ALTER ROLE {} WITH NOLOGIN; END IF; END $$",
+                quote_literal(scope),
                 quote_identifier(scope)
             ))
             .map_err(|error| describe_postgres_error(&error))
@@ -133,6 +148,8 @@ pub struct ProvisionedDbCredentials {
 
 /// Vendor implementation owns DDL and admin credentials; callers never receive admin credentials.
 pub trait DbScopeProvisioner: Send + Sync {
+    /// The dialect id a scope records when it is provisioned (`ScopeRecord.dialectId`).
+    fn dialect_id(&self) -> &'static str;
     fn provision(&self, scope: &str) -> Result<ProvisionedDbCredentials, String>;
     fn detach(&self, scope: &str) -> Result<(), String>;
     fn destroy(&self, scope: &str) -> Result<(), String>;
@@ -150,10 +167,15 @@ pub struct DbScopeCredentialLifecycle<P: DbScopeProvisioner> {
     provisioner: Arc<P>,
     secret_directory: PathBuf,
     scopes: Mutex<BTreeMap<String, ScopeCredentialFile>>,
+    registry: Arc<ScopeRegistry>,
 }
 
 impl<P: DbScopeProvisioner> DbScopeCredentialLifecycle<P> {
-    pub fn new(provisioner: Arc<P>, secret_directory: impl Into<PathBuf>) -> Result<Self, String> {
+    pub fn new(
+        provisioner: Arc<P>,
+        secret_directory: impl Into<PathBuf>,
+        registry: Arc<ScopeRegistry>,
+    ) -> Result<Self, String> {
         let secret_directory = secret_directory.into();
         fs::create_dir_all(&secret_directory).map_err(|error| error.to_string())?;
         #[cfg(unix)]
@@ -166,7 +188,17 @@ impl<P: DbScopeProvisioner> DbScopeCredentialLifecycle<P> {
             provisioner,
             secret_directory,
             scopes: Mutex::new(BTreeMap::new()),
+            registry,
         })
+    }
+
+    /// The scope registry deployments consult before provisioning.
+    pub fn registry(&self) -> &Arc<ScopeRegistry> {
+        &self.registry
+    }
+
+    pub fn is_detached(&self, scope: &str) -> bool {
+        validate_scope(scope).is_ok() && self.detached_marker(scope).exists()
     }
 
     pub fn ensure(&self, scope: &str) -> Result<ScopeCredentialFile, String> {
@@ -182,6 +214,12 @@ impl<P: DbScopeProvisioner> DbScopeCredentialLifecycle<P> {
         if credentials.scope != scope {
             return Err("provisioner returned credentials for a different scope".into());
         }
+        // Java's `acquireWorkerFor` records the scope ACTIVE when it first provisions it.
+        self.registry.save(&ScopeRecord {
+            name: scope.to_owned(),
+            state: ScopeState::Active,
+            dialect_id: Some(self.provisioner.dialect_id().to_owned()),
+        })?;
         let path = self.secret_directory.join(format!("scope-{scope}.json"));
         write_secret_file(&path, &credentials)?;
         let file = ScopeCredentialFile {
@@ -260,7 +298,7 @@ impl<P: DbScopeProvisioner> DbScopeCredentialLifecycle<P> {
         self.secret_directory.join(format!("detached-{scope}"))
     }
 
-    fn remove_credential(&self, scope: &str) -> Result<(), String> {
+    pub(crate) fn remove_credential(&self, scope: &str) -> Result<(), String> {
         let file = self
             .scopes
             .lock()
@@ -280,6 +318,403 @@ impl<P: DbScopeProvisioner> DbScopeCredentialLifecycle<P> {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.to_string()),
             }
+        }
+        Ok(())
+    }
+}
+
+/// Protean's `ScopeRecord`: persisted metadata only, never secrets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopeRecord {
+    pub name: String,
+    pub state: ScopeState,
+    pub dialect_id: Option<String>,
+}
+
+/// Protean's `ScopeManager` over `FileSystemScopeStore`: records at `<state_root>/scopes/<name>.json`
+/// unioned with the seed scopes from the bootstrap file. A seed scope without a record is ACTIVE,
+/// so a lost record never removes a configured scope.
+pub struct ScopeRegistry {
+    directory: PathBuf,
+    seed: BTreeSet<String>,
+}
+
+impl ScopeRegistry {
+    pub fn new(state_root: impl AsRef<Path>, seed: BTreeSet<String>) -> Self {
+        Self {
+            directory: state_root.as_ref().join("scopes"),
+            seed,
+        }
+    }
+
+    pub fn seed_names(&self) -> &BTreeSet<String> {
+        &self.seed
+    }
+
+    /// A name outside the scope rule cannot have a record, which also keeps it out of the path.
+    pub fn load(&self, name: &str) -> Result<Option<ScopeRecord>, String> {
+        if validate_scope(name).is_err() {
+            return Ok(None);
+        }
+        match fs::read(self.directory.join(format!("{name}.json"))) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|error| format!("failed to load scope: {name}: {error}")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("failed to load scope: {name}: {error}")),
+        }
+    }
+
+    /// Records sorted by name.
+    pub fn records(&self) -> Result<Vec<ScopeRecord>, String> {
+        let entries = match fs::read_dir(&self.directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("failed to list scopes: {error}")),
+        };
+        let mut records = Vec::new();
+        for entry in entries {
+            let path = entry.map_err(|error| error.to_string())?.path();
+            if path.extension().is_some_and(|extension| extension == "json") {
+                let bytes = fs::read(&path).map_err(|error| error.to_string())?;
+                records.push(
+                    serde_json::from_slice::<ScopeRecord>(&bytes).map_err(|error| {
+                        format!("failed to parse scope: {}: {error}", path.display())
+                    })?,
+                );
+            }
+        }
+        records.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(records)
+    }
+
+    /// Seed names, then names known only from records.
+    pub fn known_names(&self) -> Result<Vec<String>, String> {
+        let mut names: Vec<String> = self.seed.iter().cloned().collect();
+        for record in self.records()? {
+            if !self.seed.contains(&record.name) {
+                names.push(record.name);
+            }
+        }
+        Ok(names)
+    }
+
+    pub fn is_known(&self, name: &str) -> Result<bool, String> {
+        Ok(self.seed.contains(name) || self.load(name)?.is_some())
+    }
+
+    /// The record's state, else ACTIVE for a seed scope, else `None`.
+    pub fn state_of(&self, name: &str) -> Result<Option<ScopeState>, String> {
+        Ok(match self.load(name)? {
+            Some(record) => Some(record.state),
+            None => self.seed.contains(name).then_some(ScopeState::Active),
+        })
+    }
+
+    /// Java's `resolveScope` check: only a known, ACTIVE scope accepts a module.
+    pub fn check_deployable(&self, scope: &str, module_id: &str) -> Result<(), String> {
+        match self.state_of(scope)? {
+            Some(ScopeState::Active) => Ok(()),
+            Some(_) => Err(format!(
+                "scope '{scope}' is not ACTIVE (closed/detached) — reopen it via the scope admin API (module '{module_id}')"
+            )),
+            None => Err(format!(
+                "unknown scope '{scope}' — declare it in protean.worker.db.scopes or create it via the scope admin API (module '{module_id}')"
+            )),
+        }
+    }
+
+    /// Writes the record atomically.
+    pub fn save(&self, record: &ScopeRecord) -> Result<(), String> {
+        validate_scope(&record.name)?;
+        let failed = |error: std::io::Error| format!("failed to save scope: {}: {error}", record.name);
+        fs::create_dir_all(&self.directory).map_err(failed)?;
+        let bytes = serde_json::to_vec_pretty(record).map_err(|error| error.to_string())?;
+        let target = self.directory.join(format!("{}.json", record.name));
+        let temporary = self
+            .directory
+            .join(format!("{}.{}.tmp", record.name, std::process::id()));
+        let result = (|| {
+            let mut file = fs::File::create(&temporary)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            fs::rename(&temporary, &target)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result.map_err(failed)
+    }
+
+    pub fn remove(&self, name: &str) -> Result<(), String> {
+        validate_scope(name)?;
+        match fs::remove_file(self.directory.join(format!("{name}.json"))) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("failed to delete scope: {name}: {error}")),
+        }
+    }
+
+    /// Every known scope as a record; a seed scope without one is ACTIVE under `default_dialect_id`.
+    pub fn list_all(&self, default_dialect_id: &str) -> Result<Vec<ScopeRecord>, String> {
+        self.known_names()?
+            .into_iter()
+            .map(|name| {
+                Ok(self.load(&name)?.unwrap_or(ScopeRecord {
+                    name,
+                    state: ScopeState::Active,
+                    dialect_id: Some(default_dialect_id.to_owned()),
+                }))
+            })
+            .collect()
+    }
+}
+
+/// The module operations a scope admin needs: the topology's control-plane source, so OCI keeps
+/// its pair-retiring fence when a scope's modules are taken down.
+pub trait ScopeModules: ModuleListSource + UninstallSource {}
+impl<T: ModuleListSource + UninstallSource + ?Sized> ScopeModules for T {}
+
+/// Protean's `ScopeAdminService` (design 29): the scope lifecycle behind `/platform/scopes` and
+/// the `protean.scope_*` tools.
+pub struct DbScopeAdmin<P: DbScopeProvisioner> {
+    credentials: Arc<DbScopeCredentialLifecycle<P>>,
+    modules: Arc<dyn ScopeModules>,
+    allow_destroy: AtomicBool,
+    operations: Mutex<()>,
+}
+
+impl<P: DbScopeProvisioner + 'static> DbScopeAdmin<P> {
+    /// A scope detached by an earlier build carries only the private marker; it becomes a
+    /// DETACHED record so the registry and the deploy gate agree.
+    pub fn new(
+        credentials: Arc<DbScopeCredentialLifecycle<P>>,
+        modules: Arc<dyn ScopeModules>,
+    ) -> Result<Self, String> {
+        let registry = credentials.registry().clone();
+        for name in registry.known_names()? {
+            if credentials.is_detached(&name)
+                && registry.state_of(&name)? != Some(ScopeState::Detached)
+            {
+                registry.save(&ScopeRecord {
+                    state: ScopeState::Detached,
+                    dialect_id: registry
+                        .load(&name)?
+                        .and_then(|record| record.dialect_id)
+                        .or_else(|| Some(credentials.provisioner.dialect_id().to_owned())),
+                    name,
+                })?;
+            }
+        }
+        Ok(Self {
+            credentials,
+            modules,
+            allow_destroy: AtomicBool::new(false),
+            operations: Mutex::new(()),
+        })
+    }
+
+    /// Binds `worker.db.allow-destroy` (LIVE), the destroy guard.
+    pub fn bind_config(
+        self: &Arc<Self>,
+        registry: &mut protrus_config::ConfigRegistry,
+    ) -> Result<(), String> {
+        let reader = self.clone();
+        let writer = self.clone();
+        registry.bind(
+            "worker.db.allow-destroy",
+            Arc::new(protrus_config::FnCell {
+                get: move || serde_json::json!(reader.allow_destroy.load(Ordering::SeqCst)),
+                set: move |value: &serde_json::Value| {
+                    writer
+                        .allow_destroy
+                        .store(value.as_bool().unwrap_or(false), Ordering::SeqCst)
+                },
+            }),
+        )
+    }
+
+    pub fn set_allow_destroy(&self, allowed: bool) {
+        self.allow_destroy.store(allowed, Ordering::SeqCst);
+    }
+
+    fn registry(&self) -> &ScopeRegistry {
+        self.credentials.registry()
+    }
+
+    fn dialect_id(&self) -> &'static str {
+        self.credentials.provisioner.dialect_id()
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, ()>, ScopeError> {
+        self.operations
+            .lock()
+            .map_err(|_| ScopeError::Internal("scope admin lock poisoned".into()))
+    }
+
+    fn module_ids_in(&self, name: &str) -> Result<Vec<protrus_core::ModuleId>, ScopeError> {
+        Ok(self
+            .modules
+            .active_modules()
+            .map_err(ScopeError::Internal)?
+            .into_iter()
+            .filter(|record| record.scope.as_deref() == Some(name))
+            .map(|record| record.module_id)
+            .collect())
+    }
+
+    fn view(&self, record: ScopeRecord) -> Result<ScopeView, ScopeError> {
+        let modules = self.module_ids_in(&record.name)?.len();
+        Ok(ScopeView {
+            name: record.name,
+            state: record.state,
+            dialect_id: record.dialect_id,
+            modules,
+        })
+    }
+
+    fn current(&self, name: &str) -> Result<ScopeView, ScopeError> {
+        self.get(name)?
+            .ok_or_else(|| ScopeError::Internal(format!("scope '{name}' vanished")))
+    }
+
+    fn save(&self, name: &str, state: ScopeState) -> Result<(), ScopeError> {
+        self.registry()
+            .save(&ScopeRecord {
+                name: name.to_owned(),
+                state,
+                dialect_id: Some(self.dialect_id().to_owned()),
+            })
+            .map_err(ScopeError::Internal)
+    }
+
+    fn require_name(name: &str) -> Result<(), ScopeError> {
+        if name.trim().is_empty() {
+            return Err(ScopeError::InvalidArgument("scope name must not be blank".into()));
+        }
+        Ok(())
+    }
+
+    fn require_known(&self, name: &str) -> Result<(), ScopeError> {
+        Self::require_name(name)?;
+        if !self.registry().is_known(name).map_err(ScopeError::Internal)? {
+            return Err(ScopeError::InvalidArgument(format!("unknown scope '{name}'")));
+        }
+        Ok(())
+    }
+
+    /// Uninstalls every module bound to the scope and drops its cached credential so a later
+    /// deploy provisions it again. Returns how many modules were taken down.
+    fn take_down_modules(&self, name: &str) -> Result<usize, ScopeError> {
+        let module_ids = self.module_ids_in(name)?;
+        for module_id in &module_ids {
+            self.modules
+                .uninstall(module_id)
+                .map_err(ScopeError::Internal)?;
+        }
+        self.credentials
+            .remove_credential(name)
+            .map_err(ScopeError::Internal)?;
+        Ok(module_ids.len())
+    }
+}
+
+fn scope_admin_event(operation: &str, scope: &str, modules: Option<usize>) {
+    let modules = modules.map_or_else(String::new, |count| format!(",\"modules\":{count}"));
+    eprintln!(
+        "{{\"event\":\"protrus_scope_admin\",\"operation\":\"{operation}\",\"scope\":{}{modules}}}",
+        serde_json::Value::String(scope.to_owned())
+    );
+}
+
+impl<P: DbScopeProvisioner + 'static> ScopeAdminSource for DbScopeAdmin<P> {
+    fn list(&self) -> Result<Vec<ScopeView>, ScopeError> {
+        self.registry()
+            .list_all(self.dialect_id())
+            .map_err(ScopeError::Internal)?
+            .into_iter()
+            .map(|record| self.view(record))
+            .collect()
+    }
+
+    fn get(&self, name: &str) -> Result<Option<ScopeView>, ScopeError> {
+        if !self.registry().is_known(name).map_err(ScopeError::Internal)? {
+            return Ok(None);
+        }
+        let record = self
+            .registry()
+            .load(name)
+            .map_err(ScopeError::Internal)?
+            .unwrap_or(ScopeRecord {
+                name: name.to_owned(),
+                state: ScopeState::Active,
+                dialect_id: Some(self.dialect_id().to_owned()),
+            });
+        self.view(record).map(Some)
+    }
+
+    /// Creates or reopens the scope as ACTIVE; the schema is provisioned on the next deploy.
+    fn create(&self, name: &str) -> Result<ScopeView, ScopeError> {
+        Self::require_name(name)?;
+        validate_scope(name).map_err(ScopeError::InvalidArgument)?;
+        let _guard = self.lock()?;
+        self.save(name, ScopeState::Active)?;
+        self.credentials.open(name).map_err(ScopeError::Internal)?;
+        scope_admin_event("create", name, None);
+        self.current(name)
+    }
+
+    fn close(&self, name: &str) -> Result<ScopeView, ScopeError> {
+        self.require_known(name)?;
+        let _guard = self.lock()?;
+        self.save(name, ScopeState::Closed)?;
+        scope_admin_event("close", name, None);
+        self.current(name)
+    }
+
+    fn open(&self, name: &str) -> Result<ScopeView, ScopeError> {
+        self.require_known(name)?;
+        let _guard = self.lock()?;
+        self.save(name, ScopeState::Active)?;
+        self.credentials.open(name).map_err(ScopeError::Internal)?;
+        scope_admin_event("open", name, None);
+        self.current(name)
+    }
+
+    fn detach(&self, name: &str) -> Result<ScopeView, ScopeError> {
+        self.require_known(name)?;
+        let _guard = self.lock()?;
+        let undeployed = self.take_down_modules(name)?;
+        self.credentials.detach(name).map_err(ScopeError::Internal)?;
+        self.save(name, ScopeState::Detached)?;
+        scope_admin_event("detach", name, Some(undeployed));
+        self.current(name)
+    }
+
+    /// Guarded by `worker.db.allow-destroy` and `confirm == name`; detaches first so no new
+    /// login can open during teardown, then drops the schema and role.
+    fn destroy(&self, name: &str, confirm: Option<&str>) -> Result<(), ScopeError> {
+        self.require_known(name)?;
+        if !self.allow_destroy.load(Ordering::SeqCst) {
+            return Err(ScopeError::StateConflict(
+                "scope destroy is disabled — data deletion requires protean.worker.db.allow-destroy=true (DBA-owned action)".into(),
+            ));
+        }
+        if confirm != Some(name) {
+            return Err(ScopeError::StateConflict(format!(
+                "destroy confirmation mismatch: pass confirm='{name}' to acknowledge irreversible deletion of scope '{name}'"
+            )));
+        }
+        let _guard = self.lock()?;
+        let undeployed = self.take_down_modules(name)?;
+        self.credentials.detach(name).map_err(ScopeError::Internal)?;
+        self.credentials.destroy(name).map_err(ScopeError::Internal)?;
+        self.registry().remove(name).map_err(ScopeError::Internal)?;
+        scope_admin_event("destroy", name, Some(undeployed));
+        if self.registry().seed_names().contains(name) {
+            // Java warns that a seed scope is deployable again at once (as an empty ACTIVE scope).
+            scope_admin_event("destroyed_seed_scope_still_deployable", name, None);
         }
         Ok(())
     }
@@ -411,6 +846,9 @@ mod tests {
 
     struct FakeProvisioner(AtomicUsize);
     impl DbScopeProvisioner for FakeProvisioner {
+        fn dialect_id(&self) -> &'static str {
+            POSTGRES_DIALECT_ID
+        }
         fn provision(&self, scope: &str) -> Result<ProvisionedDbCredentials, String> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(ProvisionedDbCredentials {
@@ -433,7 +871,12 @@ mod tests {
         let root = std::env::temp_dir().join(format!("protrus-db-scope-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let provisioner = Arc::new(FakeProvisioner(AtomicUsize::new(0)));
-        let lifecycle = DbScopeCredentialLifecycle::new(provisioner.clone(), &root).unwrap();
+        let lifecycle = DbScopeCredentialLifecycle::new(
+            provisioner.clone(),
+            &root,
+            Arc::new(ScopeRegistry::new(&root, BTreeSet::new())),
+        )
+        .unwrap();
         let first = lifecycle.ensure("tenant-a").unwrap();
         let second = lifecycle.ensure("tenant-a").unwrap();
         assert_eq!(first, second);
@@ -458,13 +901,225 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+
+    fn temp_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("protrus-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        root
+    }
+
+    #[derive(Default)]
+    struct FakeModules(Mutex<Vec<protrus_core::ModuleRecord>>);
+    impl FakeModules {
+        fn deploy(&self, id: &str, scope: &str) {
+            self.0.lock().unwrap().push(protrus_core::ModuleRecord {
+                module_id: protrus_core::ModuleId::parse(id).unwrap(),
+                revision: protrus_core::Revision(1),
+                scope: Some(scope.into()),
+                artifact_digest: "digest".into(),
+                dependency_generations: vec![],
+                provided_generation: None,
+                observed_binding: None,
+                sticky_reason: None,
+                routes: vec![],
+                pending_cleanup: vec![],
+                desired_state: protrus_core::DesiredState::Active,
+                observed_state: protrus_core::ObservedState::Active,
+            });
+        }
+    }
+    impl ModuleListSource for FakeModules {
+        fn active_modules(&self) -> Result<Vec<protrus_core::ModuleRecord>, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+    }
+    impl UninstallSource for FakeModules {
+        fn uninstall(&self, id: &protrus_core::ModuleId) -> Result<(), String> {
+            self.0.lock().unwrap().retain(|record| &record.module_id != id);
+            Ok(())
+        }
+    }
+
+    fn admin(
+        root: &Path,
+        seed: &[&str],
+    ) -> (Arc<DbScopeAdmin<FakeProvisioner>>, Arc<FakeModules>) {
+        let registry = Arc::new(ScopeRegistry::new(
+            root,
+            seed.iter().map(|name| (*name).to_owned()).collect(),
+        ));
+        let credentials = Arc::new(
+            DbScopeCredentialLifecycle::new(
+                Arc::new(FakeProvisioner(AtomicUsize::new(0))),
+                root.join("secrets"),
+                registry,
+            )
+            .unwrap(),
+        );
+        let modules = Arc::new(FakeModules::default());
+        let admin = DbScopeAdmin::new(credentials, modules.clone()).unwrap();
+        (Arc::new(admin), modules)
+    }
+
+    #[test]
+    fn seed_scopes_are_known_and_active_without_a_record() {
+        let root = temp_root("scope-seed");
+        let registry = ScopeRegistry::new(&root, BTreeSet::from(["default".to_owned()]));
+        assert_eq!(registry.state_of("default").unwrap(), Some(ScopeState::Active));
+        assert!(registry.check_deployable("default", "hello").is_ok());
+        assert_eq!(
+            registry.check_deployable("other", "hello").unwrap_err(),
+            "unknown scope 'other' — declare it in protean.worker.db.scopes or create it via the scope admin API (module 'hello')"
+        );
+        // A name outside the scope rule is never read from disk.
+        assert!(!registry.is_known("../default").unwrap());
+        assert_eq!(
+            registry.list_all(POSTGRES_DIALECT_ID).unwrap(),
+            vec![ScopeRecord {
+                name: "default".into(),
+                state: ScopeState::Active,
+                dialect_id: Some("postgresql".into()),
+            }]
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn first_provision_records_the_scope_active_with_its_dialect() {
+        let root = temp_root("scope-mark-active");
+        let (admin, _) = admin(&root, &["default"]);
+        admin.credentials.ensure("default").unwrap();
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("scopes/default.json")).unwrap()).unwrap();
+        assert_eq!(
+            record,
+            serde_json::json!({"name": "default", "state": "ACTIVE", "dialectId": "postgresql"})
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scope_state_machine_follows_protean_scope_admin_service() {
+        let root = temp_root("scope-admin");
+        let (admin, modules) = admin(&root, &["default"]);
+        let created = admin.create("tenant-a").unwrap();
+        assert_eq!(
+            created,
+            ScopeView {
+                name: "tenant-a".into(),
+                state: ScopeState::Active,
+                dialect_id: Some("postgresql".into()),
+                modules: 0,
+            }
+        );
+        let names: Vec<_> = admin.list().unwrap().into_iter().map(|view| view.name).collect();
+        assert_eq!(names, ["default", "tenant-a"]);
+
+        modules.deploy("hello", "tenant-a");
+        assert_eq!(admin.get("tenant-a").unwrap().unwrap().modules, 1);
+        assert_eq!(admin.close("tenant-a").unwrap().state, ScopeState::Closed);
+        assert_eq!(
+            admin
+                .credentials
+                .registry()
+                .check_deployable("tenant-a", "hello")
+                .unwrap_err(),
+            "scope 'tenant-a' is not ACTIVE (closed/detached) — reopen it via the scope admin API (module 'hello')"
+        );
+        // Closing keeps running modules.
+        assert_eq!(admin.get("tenant-a").unwrap().unwrap().modules, 1);
+        assert_eq!(admin.open("tenant-a").unwrap().state, ScopeState::Active);
+
+        let detached = admin.detach("tenant-a").unwrap();
+        assert_eq!((detached.state, detached.modules), (ScopeState::Detached, 0));
+        assert!(admin.credentials.is_detached("tenant-a"));
+        // `create` reopens a detached scope.
+        assert_eq!(admin.create("tenant-a").unwrap().state, ScopeState::Active);
+        assert!(!admin.credentials.is_detached("tenant-a"));
+
+        assert_eq!(admin.get("missing").unwrap(), None);
+        assert_eq!(
+            admin.close("missing").unwrap_err(),
+            ScopeError::InvalidArgument("unknown scope 'missing'".into())
+        );
+        assert_eq!(
+            admin.create(" ").unwrap_err(),
+            ScopeError::InvalidArgument("scope name must not be blank".into())
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scope_create_rejects_names_outside_the_scope_rule() {
+        let root = temp_root("scope-name-rule");
+        let (admin, _) = admin(&root, &["default"]);
+        assert!(matches!(
+            admin.create("Tenant_A"),
+            Err(ScopeError::InvalidArgument(detail)) if detail.starts_with("scope must start with a lowercase letter")
+        ));
+        assert!(!root.join("scopes/Tenant_A.json").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scope_destroy_is_guarded_by_allow_destroy_and_confirmation() {
+        let root = temp_root("scope-destroy");
+        let (admin, modules) = admin(&root, &["default"]);
+        admin.create("tenant-a").unwrap();
+        modules.deploy("hello", "tenant-a");
+        assert_eq!(
+            admin.destroy("tenant-a", Some("tenant-a")).unwrap_err(),
+            ScopeError::StateConflict(
+                "scope destroy is disabled — data deletion requires protean.worker.db.allow-destroy=true (DBA-owned action)".into()
+            )
+        );
+        let mut config = protrus_config::ConfigRegistry::protean();
+        admin.bind_config(&mut config).unwrap();
+        config
+            .initialize("worker.db.allow-destroy", &serde_json::json!(true))
+            .unwrap();
+        assert_eq!(
+            config.get("protean.worker.db.allow-destroy").unwrap().value(),
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            admin.destroy("tenant-a", Some("tenant-b")).unwrap_err(),
+            ScopeError::StateConflict(
+                "destroy confirmation mismatch: pass confirm='tenant-a' to acknowledge irreversible deletion of scope 'tenant-a'".into()
+            )
+        );
+        assert_eq!(admin.get("tenant-a").unwrap().unwrap().modules, 1);
+        admin.destroy("tenant-a", Some("tenant-a")).unwrap();
+        assert_eq!(admin.get("tenant-a").unwrap(), None);
+        assert!(modules.active_modules().unwrap().is_empty());
+        // A destroyed seed scope is deployable again at once, as Java warns.
+        admin.destroy("default", Some("default")).unwrap();
+        assert_eq!(admin.get("default").unwrap().unwrap().state, ScopeState::Active);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_detach_marker_from_an_earlier_build_becomes_a_detached_record() {
+        let root = temp_root("scope-marker-migration");
+        fs::create_dir_all(root.join("secrets")).unwrap();
+        write_marker(&root.join("secrets/detached-default")).unwrap();
+        let (admin, _) = admin(&root, &["default"]);
+        assert_eq!(admin.get("default").unwrap().unwrap().state, ScopeState::Detached);
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn invalid_scope_is_rejected_before_provisioning() {
         let root =
             std::env::temp_dir().join(format!("protrus-db-scope-invalid-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let provisioner = Arc::new(FakeProvisioner(AtomicUsize::new(0)));
-        let lifecycle = DbScopeCredentialLifecycle::new(provisioner.clone(), &root).unwrap();
+        let lifecycle = DbScopeCredentialLifecycle::new(
+            provisioner.clone(),
+            &root,
+            Arc::new(ScopeRegistry::new(&root, BTreeSet::new())),
+        )
+        .unwrap();
         assert!(lifecycle.ensure("../escape").is_err());
         assert_eq!(provisioner.0.load(Ordering::SeqCst), 0);
         let _ = fs::remove_dir_all(root);
@@ -558,6 +1213,8 @@ mod postgres_integration_tests {
                 }
             })
             .unwrap_or_else(|| panic!("PostgreSQL did not provision scope: {last_error}"));
+        // Java's `detachScope` is a no-op for a role that was never provisioned.
+        provisioner.detach("never-provisioned").unwrap();
         let mut scoped: postgres::Config = first.url.parse().unwrap();
         scoped.user(&first.username).password(&first.password);
         let mut client = scoped.connect(postgres::NoTls).unwrap();

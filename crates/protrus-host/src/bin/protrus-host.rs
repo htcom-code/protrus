@@ -8,6 +8,7 @@ use protrus_host::{
     HostIdentityBootstrapConfig, LiveAutoRestart, OciPairWatchRegistry, OciPairWatchScheduler,
     PairWatchMetrics, PairWatchTelemetry, WorkerProcessBootstrapConfig, WorkerProcessDeployment,
 };
+use protrus_host::db_scope::{DbScopeAdmin, PostgresDbScopeProvisioner};
 use protrus_observe::TraceStore;
 use protrus_web::{AuthenticatedPrincipal, ControlAction, ControlAuthorizer};
 use std::{env, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
@@ -72,17 +73,25 @@ async fn serve_worker(
     let mcp = McpTransport::from_registry(&registry);
     let deployment = WorkerProcessDeployment::from_config(config)?;
     deployment.bind_config(&mut registry)?;
+    let scopes = deployment.scope_admin()?;
+    if let Some(scopes) = &scopes {
+        scopes.bind_config(&mut registry)?;
+    }
     deployment.reconcile_stored()?;
     let traces = protrus_host::trace_surface(
         &mut registry,
         Arc::new(TraceStore::new(1)),
         deployment.service.clone(),
     )?;
-    let application = protrus_web::router_with_worker_dispatch_and_mcp(
-        deployment.service.clone(),
-        deployment.router.clone(),
-        deployment.worker_proxy.clone(),
-        mcp.http,
+    let application = with_scopes(
+        protrus_web::router_with_worker_dispatch_and_mcp(
+            deployment.service.clone(),
+            deployment.router.clone(),
+            deployment.worker_proxy.clone(),
+            mcp.http,
+            authorizer.clone(),
+        ),
+        scopes,
         authorizer.clone(),
     );
     let application = apply_identity(
@@ -123,12 +132,20 @@ async fn serve_oci(
     )?;
     let deployment = bootstrap.into_deployment(protrus_runtime_worker::MAX_PROXY_BODY_BYTES);
     deployment.bind_config(&mut registry)?;
+    let database_credentials = deployment.database_credentials.clone();
     let auto_restart = Arc::new(LiveAutoRestart::default());
     registry.bind("worker.container.auto-restart", auto_restart.clone())?;
     let routes = deployment.router.clone();
     let worker_proxy = deployment.worker_proxy.clone();
     let watches = Arc::new(OciPairWatchRegistry::default());
     let control = Arc::new(deployment.control_plane(watches.clone()));
+    // Scope take-down uninstalls through the control plane so each pair is fenced as retiring.
+    let scopes = database_credentials
+        .map(|credentials| DbScopeAdmin::new(credentials, control.clone()).map(Arc::new))
+        .transpose()?;
+    if let Some(scopes) = &scopes {
+        scopes.bind_config(&mut registry)?;
+    }
     let traces =
         protrus_host::trace_surface(&mut registry, Arc::new(TraceStore::new(1)), control.clone())?;
     let metrics = Arc::new(PairWatchMetrics::default());
@@ -138,11 +155,15 @@ async fn serve_oci(
         watch_interval,
         Arc::new(PairWatchTelemetry::new(metrics)),
     )?;
-    let application = protrus_web::router_with_worker_dispatch_and_mcp(
-        control,
-        routes,
-        worker_proxy,
-        mcp.http,
+    let application = with_scopes(
+        protrus_web::router_with_worker_dispatch_and_mcp(
+            control,
+            routes,
+            worker_proxy,
+            mcp.http,
+            authorizer.clone(),
+        ),
+        scopes,
         authorizer.clone(),
     );
     let application = apply_identity(
@@ -192,6 +213,19 @@ async fn serve_async_wasm(
         identity,
     );
     serve(application, listen_address, mcp).await
+}
+
+/// Protean mounts `/platform/scopes` only under auto-provision, which in Protrus is a configured
+/// `database_provisioning` (design 29).
+fn with_scopes(
+    application: axum::Router,
+    scopes: Option<Arc<DbScopeAdmin<PostgresDbScopeProvisioner>>>,
+    authorizer: Arc<HostControlAuthorizer>,
+) -> axum::Router {
+    match scopes {
+        Some(scopes) => protrus_web::with_scopes(application, scopes, authorizer),
+        None => application,
+    }
 }
 
 /// Protean's `mcp.enabled` mounts `/platform/mcp`; `mcp.stdio` adds stdio only when MCP is

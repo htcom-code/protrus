@@ -164,14 +164,35 @@ trace surface가 붙었을 때만(`with_trace_surface`) `tools/list`에 넣는�
 `UNKNOWN_TOOL`이다. 읽을 store가 없는데 늘 빈 결과를 내는 도구를 공개하지 않기 위한 선택이며, `config.*`가 설정
 레지스트리 유무를 따르는 것과 같은 규칙이다.
 
-### 4.3 아직 구현하지 않은 Java 도구
+### 4.3 scope tools
+
+`protean.scope_list`·`scope_get`·`scope_create`·`scope_open`·`scope_close`·`scope_detach`·`scope_destroy`는 Java
+`ScopeTools`의 이름·인자·결과·annotation을 따르며, `with_scopes`가 붙인 `/platform/scopes`와 **같은**
+`ScopeAdminSource`(host의 `DbScopeAdmin`)를 쓴다. 계약 전체와 non-parity는 [29](29-db-scope-provisioning-contract.md)
+§Scope admin surface에 있다.
+
+| tool | 인자 | 결과 | 권한(problem `action`) |
+| --- | --- | --- | --- |
+| `protean.scope_list` | 없음 | `{scopes}` | `Read` (`READ`) |
+| `protean.scope_get` | `name` | ScopeView | `Read` (`READ`) |
+| `protean.scope_create`·`scope_open`·`scope_close` | `name` | ScopeView | `ManageScope` (`CUSTOM`) |
+| `protean.scope_detach` | `name` | ScopeView | `DetachScope` (`DELETE`) |
+| `protean.scope_destroy` | `name`, `confirm` | `{name, destroyed}` | `DestroyScope` (`DELETE`) |
+
+- Java처럼 MCP가 켜지면 늘 `tools/list`에 있고(trace·config와 달리 surface 유무를 따르지 않는다), 호출은
+  권한 → 선언된 필수 인자(absent·null·blank text면 `INVALID_ARGUMENT` tool problem `'<field>' is required`) →
+  auto-provision gate(service가 없으면 `STATE_CONFLICT` problem) → 실행 순서다. 대상 module은 없다(`id` 인자를
+  authorizer에 넘기지 않는다).
+- service 실패(모르는 scope, destroy guard, provisioner 오류)는 Java dispatcher가 일반 `RuntimeException`을 다루듯
+  code 없는 `isError` text다.
+
+### 4.4 아직 구현하지 않은 Java 도구
 
 Java `McpConfiguration`의 아래 도구는 아직 Rust에 없다. 제외 결정이 아니라 **순차 구현 대상**이다(§4 원칙).
 구현 전까지 호출하면 `UNKNOWN_TOOL`이고, 같은 이름에 다른 의미를 임시로 붙이지 않는다(AGENTS 4).
 
 | Java 도구 | Java 의미 | Rust 현황 | 구현에 필요한 것 |
 | --- | --- | --- | --- |
-| `protean.scope_list`, `scope_get`, `scope_create`, `scope_open`, `scope_close`, `scope_detach`, `scope_destroy` | `ScopeAdminService`(auto-provision 켜짐)의 scope CRUD. 꺼져 있으면 `STATE_CONFLICT` | host 라이브러리 연산 `open/detach/destroy_database_scope`만 있다([29](29-db-scope-provisioning-contract.md)). `ScopeView{name, state, dialectId, modules}` 목록·조회, `create`·`close`, REST `/platform/scopes`가 없고, 이 연산은 `protrus-web`의 `ControlPlaneSource`에서 닿지 않는다 | Java `ScopeAdminController`·`ScopeAdminService` 대조 → scope 상태 모델과 `/platform/scopes` REST → 같은 서비스 위에 MCP 7종 |
 | `protean.list_runtimes` | `ModulePlatform.runtimes()`: runtime별 `runtimeId·mode·scope·state(LIVE/RETIRING)·sinceEpochMs·moduleIds`, module 없는 warm runtime 포함 | module별 `runtime_id`만 있다. runtime 목록·상태·시작 시각을 가진 registry와 `GET /platform/runtimes`가 없다 | backend별 runtime registry(worker·OCI pair·in-process) → REST → MCP. 활성 module을 `runtimeId`로 묶은 근사로 대신하지 않는다 — 빈 runtime과 RETIRING이 이 도구의 목적이다 |
 | `protean.deploy_shared_lib`, `list_shared_libs`, `get_shared_lib`, `remove_shared_lib` | `SharedLibStore`에 native jar를 올려 parent-tier generation 게시 | jar·parent ClassLoader 대신 library module generation이 있다([12](12-protean-parity-matrix.md) "이식(ABI로 대체)"). core `GenerationRegistry`는 의존 추적만 하고 게시 저장소·API가 없다 | 대체 개념(서명된 library artifact의 generation 게시·조회·제거)의 저장소와 REST를 설계하고, 도구는 그 의미로 같은 이름에 붙인다. 입력은 jar가 아니라 signed artifact — deploy와 같은 non-parity |
 | `protean.get_module_source` | 서버의 Java source file map | — | 기술적 불가(§4 `.../source`). 유일한 제외 |

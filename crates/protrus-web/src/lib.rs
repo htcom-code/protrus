@@ -33,6 +33,9 @@ use std::sync::{
 use std::time::Duration;
 use tokio::sync::{Mutex, broadcast};
 
+mod scope;
+pub use scope::{ScopeAdminSource, ScopeError, ScopeState, ScopeView, scope_router, with_scopes};
+
 #[derive(Serialize, Deserialize)]
 pub struct RouteInput {
     pub method: String,
@@ -149,6 +152,12 @@ pub enum ControlAction {
     Rollback,
     /// Changing runtime configuration (Protean's `config.set`, a CUSTOM action).
     Configure,
+    /// Creating, opening, or closing a DB scope (Protean's `scope_create/open/close`, CUSTOM).
+    ManageScope,
+    /// Undeploying a scope's modules and dropping its login, data kept (`scope_detach`, DELETE).
+    DetachScope,
+    /// Irreversibly dropping a scope's schema (`scope_destroy`, DELETE).
+    DestroyScope,
 }
 
 /// Protean's `ModuleActionAuthorizer`: the host's policy, asked before every control command and
@@ -702,6 +711,7 @@ async fn mcp_post(
     principal: Option<axum::Extension<AuthenticatedPrincipal>>,
     config: Option<axum::Extension<Arc<protrus_config::ConfigService>>>,
     traces: Option<axum::Extension<Arc<ConsoleStreamHub>>>,
+    scopes: Option<axum::Extension<Arc<dyn ScopeAdminSource>>>,
     headers: HeaderMap,
     Json(message): Json<Value>,
 ) -> Response {
@@ -821,6 +831,21 @@ async fn mcp_post(
                 arguments,
             )
         }
+        "tools/call"
+            if message
+                .pointer("/params/name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| scope::MCP_SCOPE_TOOLS.contains(&name)) =>
+        {
+            let arguments = message.pointer("/params/arguments").filter(|arguments| !arguments.is_null());
+            scope::mcp_scope_call(
+                scopes.as_ref().map(|scopes| scopes.0.as_ref()),
+                &*authorizer,
+                principal.as_ref().map(|principal| &principal.0),
+                message["params"]["name"].as_str().unwrap_or_default(),
+                arguments,
+            )
+        }
         "tools/call" => {
             let protocol_problem = protocol_error;
             let Some(name) = message.pointer("/params/name").and_then(Value::as_str) else {
@@ -872,6 +897,8 @@ async fn mcp_post(
         if config.is_some() {
             tools.extend(mcp_config_tools());
         }
+        // Java registers the scope tools whenever MCP is on and gates each call instead.
+        tools.extend(scope::mcp_scope_tools());
     }
     if notification {
         return StatusCode::ACCEPTED.into_response();
@@ -1659,13 +1686,20 @@ fn mcp_tool_action(name: &str) -> Option<(ControlAction, &'static str)> {
         "protean.approve_module" => (ControlAction::Approve, "APPROVE"),
         "protean.reject_module" => (ControlAction::Reject, "APPROVE"),
         "config.set" => (ControlAction::Configure, "CUSTOM"),
+        "protean.scope_list" | "protean.scope_get" => (ControlAction::Read, "READ"),
+        "protean.scope_create" | "protean.scope_open" | "protean.scope_close" => {
+            (ControlAction::ManageScope, "CUSTOM")
+        }
+        "protean.scope_detach" => (ControlAction::DetachScope, "DELETE"),
+        "protean.scope_destroy" => (ControlAction::DestroyScope, "DELETE"),
         _ => return None,
     })
 }
 
 /// Java's dispatcher choke point: every tool, reads included, is authorized before it reads its
 /// arguments. The target module is the `id` argument read as Jackson's `asText`, as
-/// `McpTool.targetModuleId` does, so it may name no module or one that does not exist.
+/// `McpTool.targetModuleId` does, so it may name no module or one that does not exist. Scope
+/// tools have no target module.
 fn mcp_authorize(
     authorizer: &dyn ControlAuthorizer,
     principal: Option<&AuthenticatedPrincipal>,
@@ -1673,7 +1707,12 @@ fn mcp_authorize(
     arguments: Option<&Value>,
 ) -> Option<Value> {
     let (action, java_action) = mcp_tool_action(name)?;
-    let module_id = arguments.and_then(|arguments| arguments.get("id")).and_then(jackson_text);
+    // `ScopeTools.targetModuleId` is null: scope tools name a scope, not a module.
+    let module_id = if scope::MCP_SCOPE_TOOLS.contains(&name) {
+        None
+    } else {
+        arguments.and_then(|arguments| arguments.get("id")).and_then(jackson_text)
+    };
     let reason = authorizer.authorize(principal, action, module_id.as_deref()).err()?;
     let reason = if reason.is_empty() { "authorizer denied" } else { &reason };
     Some(mcp_tool_problem(
@@ -3461,16 +3500,7 @@ async fn config_patch(
         ControlAction::Configure,
         None,
     ) {
-        return problem_response(
-            StatusCode::FORBIDDEN,
-            json!({
-                "type": "urn:protean:error:forbidden",
-                "title": "Forbidden",
-                "status": 403,
-                "code": "FORBIDDEN",
-                "detail": detail
-            }),
-        );
+        return forbidden_problem(&detail);
     }
     // Java audits REST changes under the fixed actor "rest".
     let result = state.service.apply(patch, "rest");
@@ -3494,6 +3524,19 @@ fn invalid_argument_problem(detail: &str, extra: Value) -> Response {
         body.extend(extra.clone());
     }
     problem_response(StatusCode::BAD_REQUEST, body)
+}
+
+fn forbidden_problem(detail: &str) -> Response {
+    problem_response(
+        StatusCode::FORBIDDEN,
+        json!({
+            "type": "urn:protean:error:forbidden",
+            "title": "Forbidden",
+            "status": 403,
+            "code": "FORBIDDEN",
+            "detail": detail
+        }),
+    )
 }
 
 fn problem_response(status: StatusCode, body: Value) -> Response {
@@ -5405,6 +5448,245 @@ mod tests {
         assert_eq!(result["outcomes"][0]["outcome"], "APPLIED_LIVE");
         assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
     }
+
+    /// A scope service with fixed answers: `tenant-a` is known, `boom` fails inside the provisioner.
+    struct Scopes;
+    impl ScopeAdminSource for Scopes {
+        fn list(&self) -> Result<Vec<ScopeView>, ScopeError> {
+            Ok(vec![self.get("tenant-a")?.unwrap()])
+        }
+        fn get(&self, name: &str) -> Result<Option<ScopeView>, ScopeError> {
+            Ok((name == "tenant-a").then(|| ScopeView {
+                name: name.into(),
+                state: ScopeState::Active,
+                dialect_id: Some("postgresql".into()),
+                modules: 2,
+            }))
+        }
+        fn create(&self, name: &str) -> Result<ScopeView, ScopeError> {
+            if name.trim().is_empty() {
+                return Err(ScopeError::InvalidArgument("scope name must not be blank".into()));
+            }
+            Ok(ScopeView {
+                name: name.into(),
+                state: ScopeState::Active,
+                dialect_id: Some("postgresql".into()),
+                modules: 0,
+            })
+        }
+        fn close(&self, name: &str) -> Result<ScopeView, ScopeError> {
+            let mut view = self
+                .get(name)?
+                .ok_or_else(|| ScopeError::InvalidArgument(format!("unknown scope '{name}'")))?;
+            view.state = ScopeState::Closed;
+            Ok(view)
+        }
+        fn open(&self, name: &str) -> Result<ScopeView, ScopeError> {
+            self.get(name)?
+                .ok_or_else(|| ScopeError::InvalidArgument(format!("unknown scope '{name}'")))
+        }
+        fn detach(&self, name: &str) -> Result<ScopeView, ScopeError> {
+            if name == "boom" {
+                return Err(ScopeError::Internal("admin DB connection refused".into()));
+            }
+            let mut view = self.open(name)?;
+            view.state = ScopeState::Detached;
+            view.modules = 0;
+            Ok(view)
+        }
+        fn destroy(&self, name: &str, confirm: Option<&str>) -> Result<(), ScopeError> {
+            self.open(name)?;
+            if confirm != Some(name) {
+                return Err(ScopeError::StateConflict(format!(
+                    "destroy confirmation mismatch: pass confirm='{name}' to acknowledge irreversible deletion of scope '{name}'"
+                )));
+            }
+            Ok(())
+        }
+    }
+    fn post_scope(path: &str, body: &str) -> Request<Body> {
+        Request::post(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    }
+    #[tokio::test]
+    async fn scope_rest_contract() {
+        let app = || scope_router(Arc::new(Scopes), Arc::new(PermissiveControlAuthorizer));
+        let tenant = json!({"name": "tenant-a", "state": "ACTIVE", "dialectId": "postgresql", "modules": 2});
+
+        let (status, list) = send(app(), Request::get("/platform/scopes").body(Body::empty()).unwrap()).await;
+        assert_eq!((status, list), (StatusCode::OK, json!([tenant])));
+        let (status, found) = send(app(), Request::get("/platform/scopes/tenant-a").body(Body::empty()).unwrap()).await;
+        assert_eq!((status, found), (StatusCode::OK, tenant));
+        let missing = app()
+            .oneshot(Request::get("/platform/scopes/missing").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let body = http_body_util::BodyExt::collect(missing.into_body()).await.unwrap().to_bytes();
+        assert!(body.is_empty());
+
+        let created = app().oneshot(post_scope("/platform/scopes", r#"{"name":"tenant-b"}"#)).await.unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        assert_eq!(created.headers()[LOCATION], "/platform/scopes/tenant-b");
+        let (status, blank) = send(app(), post_scope("/platform/scopes", r#"{"name":null}"#)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            blank,
+            json!({"type": "urn:protean:error:invalid-argument", "title": "Invalid argument", "status": 400,
+                   "code": "INVALID_ARGUMENT", "detail": "scope name must not be blank"})
+        );
+
+        let (status, closed) = send(app(), post_scope("/platform/scopes/tenant-a/close", "")).await;
+        assert_eq!((status, &closed["state"]), (StatusCode::OK, &json!("CLOSED")));
+        let (status, unknown) = send(app(), post_scope("/platform/scopes/ghost/open", "")).await;
+        assert_eq!((status, &unknown["detail"]), (StatusCode::BAD_REQUEST, &json!("unknown scope 'ghost'")));
+        let (status, failed) = send(app(), post_scope("/platform/scopes/boom/detach", "")).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!((&failed["code"], &failed["status"]), (&json!("INTERNAL_ERROR"), &json!(500)));
+
+        let (status, unconfirmed) = send(app(), post_scope("/platform/scopes/tenant-a/destroy", "")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            unconfirmed["detail"],
+            "Required request parameter 'confirm' for method parameter type String is not present"
+        );
+        let (status, mismatch) =
+            send(app(), post_scope("/platform/scopes/tenant-a/destroy?confirm=tenant-b", "")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            (&mismatch["code"], &mismatch["title"]),
+            (&json!("STATE_CONFLICT"), &json!("State conflict"))
+        );
+        let (status, destroyed) =
+            send(app(), post_scope("/platform/scopes/tenant-a/destroy?confirm=tenant-a", "")).await;
+        assert_eq!((status, destroyed), (StatusCode::OK, json!({"name": "tenant-a", "destroyed": true})));
+    }
+    #[tokio::test]
+    async fn scope_rest_changes_are_authorized_and_reads_are_not() {
+        let authorizer = Arc::new(DenyAndRecordAuthorizer(std::sync::Mutex::new(Vec::new())));
+        let app = || scope_router(Arc::new(Scopes), authorizer.clone());
+        let (status, _) = send(app(), Request::get("/platform/scopes").body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        for (request, action) in [
+            (post_scope("/platform/scopes", r#"{"name":"tenant-b"}"#), ControlAction::ManageScope),
+            (post_scope("/platform/scopes/tenant-a/close", ""), ControlAction::ManageScope),
+            (post_scope("/platform/scopes/tenant-a/open", ""), ControlAction::ManageScope),
+            (post_scope("/platform/scopes/tenant-a/detach", ""), ControlAction::DetachScope),
+            (post_scope("/platform/scopes/tenant-a/destroy?confirm=tenant-a", ""), ControlAction::DestroyScope),
+        ] {
+            let (status, problem) = send(app(), request).await;
+            assert_eq!((status, &problem["code"]), (StatusCode::FORBIDDEN, &json!("FORBIDDEN")));
+            assert_eq!(authorizer.0.lock().unwrap().pop(), Some((None, action, None)));
+        }
+        assert!(authorizer.0.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn mcp_scope_tools_follow_protean_scope_tools() {
+        let without = || router_with_mcp(Arc::new(Source), true);
+        let with = || {
+            with_scopes(
+                router_with_mcp(Arc::new(Source), true),
+                Arc::new(Scopes),
+                Arc::new(PermissiveControlAuthorizer),
+            )
+        };
+        let (_, listed) = send(
+            without(),
+            Request::post("/platform/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#))
+                .unwrap(),
+        )
+        .await;
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        let tool = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap().clone();
+        assert_eq!(
+            tool("protean.scope_list")["annotations"],
+            json!({"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false})
+        );
+        assert_eq!(tool("protean.scope_destroy")["inputSchema"]["required"], json!(["name", "confirm"]));
+        assert_eq!(tool("protean.scope_destroy")["annotations"]["destructiveHint"], true);
+        assert_eq!(tool("protean.scope_detach")["annotations"]["destructiveHint"], false);
+
+        // The argument contract comes before the auto-provision gate.
+        for arguments in [json!({}), json!({"name": null}), json!({"name": "  "})] {
+            let (_, missing) = send(without(), mcp_call("protean.scope_get", arguments)).await;
+            assert_eq!(missing["result"]["isError"], true);
+            assert_eq!(missing["result"]["structuredContent"]["code"], "INVALID_ARGUMENT");
+            assert_eq!(missing["result"]["content"][0]["text"], "[INVALID_ARGUMENT] 'name' is required");
+        }
+        let (_, off) = send(without(), mcp_call("protean.scope_list", json!({}))).await;
+        assert_eq!(off["result"]["structuredContent"]["code"], "STATE_CONFLICT");
+        assert_eq!(
+            off["result"]["content"][0]["text"],
+            "[STATE_CONFLICT] scope tools require worker.db.auto-provision=true — auto-provision is disabled, so there are no scopes to manage"
+        );
+
+        let (_, list) = send(with(), mcp_call("protean.scope_list", json!({}))).await;
+        assert_eq!(list["result"]["content"][0]["text"], "Known scopes: 1");
+        assert_eq!(list["result"]["structuredContent"]["scopes"][0]["dialectId"], "postgresql");
+        let (_, found) = send(with(), mcp_call("protean.scope_get", json!({"name": "tenant-a"}))).await;
+        assert_eq!(found["result"]["content"][0]["text"], "Scope tenant-a (ACTIVE)");
+        assert_eq!(found["result"]["structuredContent"]["modules"], 2);
+        // Service failures are code-less isError text.
+        let (_, unknown) = send(with(), mcp_call("protean.scope_get", json!({"name": "ghost"}))).await;
+        assert_eq!(
+            unknown["result"],
+            json!({"content": [{"type": "text", "text": "unknown scope 'ghost'"}], "isError": true})
+        );
+        // A non-text name passes the field check but reads as blank text.
+        let (_, object) = send(with(), mcp_call("protean.scope_get", json!({"name": {}}))).await;
+        assert_eq!(object["result"]["content"][0]["text"], "'name' is required");
+        assert!(object["result"].get("structuredContent").is_none());
+
+        let (_, created) = send(with(), mcp_call("protean.scope_create", json!({"name": "tenant-b"}))).await;
+        assert_eq!(created["result"]["content"][0]["text"], "Scope tenant-b created/opened (ACTIVE)");
+        let (_, closed) = send(with(), mcp_call("protean.scope_close", json!({"name": "tenant-a"}))).await;
+        assert_eq!(closed["result"]["content"][0]["text"], "Scope tenant-a closed (new deploys rejected)");
+        let (_, detached) = send(with(), mcp_call("protean.scope_detach", json!({"name": "tenant-a"}))).await;
+        assert_eq!(detached["result"]["content"][0]["text"], "Scope tenant-a detached (data retained)");
+        let (_, unconfirmed) = send(with(), mcp_call("protean.scope_destroy", json!({"name": "tenant-a"}))).await;
+        assert_eq!(unconfirmed["result"]["content"][0]["text"], "[INVALID_ARGUMENT] 'confirm' is required");
+        let (_, mismatch) = send(
+            with(),
+            mcp_call("protean.scope_destroy", json!({"name": "tenant-a", "confirm": "tenant-b"})),
+        )
+        .await;
+        assert_eq!(mismatch["result"]["isError"], true);
+        assert!(mismatch["result"].get("structuredContent").is_none());
+        let (_, destroyed) = send(
+            with(),
+            mcp_call("protean.scope_destroy", json!({"name": "tenant-a", "confirm": "tenant-a"})),
+        )
+        .await;
+        assert_eq!(
+            destroyed["result"]["content"][0]["text"],
+            "Scope tenant-a destroyed (database dropped, irreversible)"
+        );
+        assert_eq!(destroyed["result"]["structuredContent"], json!({"name": "tenant-a", "destroyed": true}));
+    }
+    #[tokio::test]
+    async fn scope_tools_authorize_with_java_action_names() {
+        let authorizer = Arc::new(DenyAndRecordAuthorizer(std::sync::Mutex::new(Vec::new())));
+        let app = || router_with_mcp_and_authorizer(Arc::new(Source), true, authorizer.clone());
+        for (tool, action, java_action) in [
+            ("protean.scope_list", ControlAction::Read, "READ"),
+            ("protean.scope_get", ControlAction::Read, "READ"),
+            ("protean.scope_create", ControlAction::ManageScope, "CUSTOM"),
+            ("protean.scope_open", ControlAction::ManageScope, "CUSTOM"),
+            ("protean.scope_close", ControlAction::ManageScope, "CUSTOM"),
+            ("protean.scope_detach", ControlAction::DetachScope, "DELETE"),
+            ("protean.scope_destroy", ControlAction::DestroyScope, "DELETE"),
+        ] {
+            // Authorization precedes the argument check, and an `id` is not a target module.
+            let (_, denied) = send(app(), mcp_call(tool, json!({"id": "hello"}))).await;
+            assert_eq!(denied["result"]["structuredContent"]["code"], "PERMISSION_DENIED", "{tool}");
+            assert_eq!(denied["result"]["structuredContent"]["action"], java_action, "{tool}");
+            assert_eq!(authorizer.0.lock().unwrap().pop(), Some((None, action, None)), "{tool}");
+        }
+    }
     fn mcp_call(name: &str, arguments: Value) -> Request<Body> {
         Request::post("/platform/mcp")
             .header("content-type", "application/json")
@@ -5429,7 +5711,9 @@ mod tests {
         .await;
         let tools = listed["result"]["tools"].as_array().unwrap();
         let names: Vec<_> = tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
-        assert_eq!(names, MCP_MODULE_TOOLS);
+        // Scope tools are listed even without a scope service, as Java registers them.
+        assert_eq!(names[..MCP_MODULE_TOOLS.len()], MCP_MODULE_TOOLS);
+        assert_eq!(names[MCP_MODULE_TOOLS.len()..], scope::MCP_SCOPE_TOOLS);
         let uninstall = tools.iter().find(|tool| tool["name"] == "protean.uninstall_module").unwrap();
         assert_eq!(uninstall["inputSchema"]["required"], json!(["id"]));
 
@@ -5503,19 +5787,12 @@ mod tests {
         assert_eq!(unknown["error"]["code"], -32602);
         assert_eq!(unknown["error"]["data"]["code"], "UNKNOWN_TOOL");
         assert_eq!(unknown["error"]["message"], "[UNKNOWN_TOOL] unknown tool: protean.nope");
-        // Java tools with no Rust concept behind them stay unregistered (design 17 §4.3).
+        // Java tools with no Rust concept behind them stay unregistered (design 17 §4.4).
         for absent in [
             "protean.deploy_shared_lib",
             "protean.list_shared_libs",
             "protean.get_shared_lib",
             "protean.remove_shared_lib",
-            "protean.scope_list",
-            "protean.scope_get",
-            "protean.scope_create",
-            "protean.scope_open",
-            "protean.scope_close",
-            "protean.scope_detach",
-            "protean.scope_destroy",
             "protean.list_runtimes",
             "protean.get_module_source",
         ] {
@@ -5781,7 +6058,13 @@ mod tests {
         let app = || with_trace_surface(router_with_mcp(Arc::new(Source), true), hub.clone());
         let call = |name: &str, arguments: Value| send(app(), mcp_call(name, arguments));
         let (_, listed) = send(app(), list()).await;
-        assert!(names(&listed).ends_with(&MCP_TRACE_TOOLS.map(str::to_owned)));
+        // Java registers the scope tools last.
+        let tail: Vec<String> = MCP_TRACE_TOOLS
+            .iter()
+            .chain(&scope::MCP_SCOPE_TOOLS)
+            .map(|name| (*name).to_owned())
+            .collect();
+        assert!(names(&listed).ends_with(&tail));
         let (_, off) = call("protean.query_traces", json!({})).await;
         assert_eq!(off["result"]["structuredContent"], json!({"enabled": false, "traces": []}));
         assert_eq!(

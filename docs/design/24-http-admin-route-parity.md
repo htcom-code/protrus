@@ -31,6 +31,10 @@ administration routes:
 | `POST /platform/modules/{id}/reject?approver=` | exposed | supplied actor is recorded in durable audit; authentication integration remains a host concern |
 | `DELETE /platform/modules/{id}` | exposed | standard lifecycle error-to-Problem mapping |
 
+`ScopeAdminController` routes (`GET/POST /platform/scopes`, `GET /platform/scopes/{name}`,
+`POST /platform/scopes/{name}/{close,open,detach,destroy}`) are exposed by `with_scopes` when the
+host provisions DB scopes. Their statuses, bodies, and non-parity are in design 29 §Scope admin surface.
+
 `GET /platform/traces`, `GET /platform/traces/metrics`, and `GET /platform/traces/stream` belong
 to `TraceAdminController`, not to the deployment audit store. The stream uses one host ticker,
 bounded fan-out, and the `ready → trace → metrics → modules → summary` initial-event order,

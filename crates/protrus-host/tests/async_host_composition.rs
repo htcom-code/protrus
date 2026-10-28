@@ -13,7 +13,9 @@ use protrus_host::{
     AsyncWasmBootstrapConfig, AsyncWasmDeployment, DatabaseProvisioningBootstrapConfig,
     DockerOciBootstrap, HostBootstrapConfig, WorkerProcessBootstrapConfig, WorkerProcessDeployment,
 };
+use protrus_host::db_scope::DbScopeAdmin;
 use protrus_router::RouteKey;
+use protrus_web::{ScopeAdminSource, ScopeState};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -1599,7 +1601,8 @@ fn signed_worker_postgres_scope_routes_and_reuses_data_after_host_restart() {
     );
     std::fs::write(stored_artifact, artifact_bytes).unwrap();
 
-    restarted.detach_database_scope("test").unwrap();
+    let scopes = restarted.scope_admin().unwrap().unwrap();
+    assert_eq!(scopes.detach("test").unwrap().state, ScopeState::Detached);
     assert!(!directory.0.join("scope-secrets/scope-test.json").exists());
     let missing = runtime
         .block_on(
@@ -1609,7 +1612,7 @@ fn signed_worker_postgres_scope_routes_and_reuses_data_after_host_restart() {
         )
         .unwrap();
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
-    restarted.open_database_scope("test").unwrap();
+    assert_eq!(scopes.open("test").unwrap().state, ScopeState::Active);
     let renewed = restarted
         .database_credentials
         .as_ref()
@@ -1629,7 +1632,8 @@ fn signed_worker_postgres_scope_routes_and_reuses_data_after_host_restart() {
         .unwrap();
     assert_eq!(row.get::<_, Vec<u8>>(0), b"worker-db-ok");
 
-    restarted.destroy_database_scope("test").unwrap();
+    scopes.set_allow_destroy(true);
+    scopes.destroy("test", Some("test")).unwrap();
 }
 
 struct OciDockerCleanup {
@@ -2139,7 +2143,12 @@ fn signed_oci_postgres_scope_routes_and_reuses_data_after_host_restart() {
     );
     std::fs::write(stored_artifact, artifact_bytes).unwrap();
 
-    restarted.detach_database_scope("test").unwrap();
+    let scopes = DbScopeAdmin::new(
+        restarted.database_credentials.clone().unwrap(),
+        restarted.service.clone(),
+    )
+    .unwrap();
+    assert_eq!(scopes.detach("test").unwrap().state, ScopeState::Detached);
     assert!(!directory.0.join("scope-secrets/scope-test.json").exists());
     assert!(
         !directory
@@ -2151,7 +2160,7 @@ fn signed_oci_postgres_scope_routes_and_reuses_data_after_host_restart() {
         .block_on(route(&restarted).oneshot(request()))
         .unwrap();
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
-    restarted.open_database_scope("test").unwrap();
+    assert_eq!(scopes.open("test").unwrap().state, ScopeState::Active);
     let renewed = restarted
         .database_credentials
         .as_ref()
@@ -2170,7 +2179,8 @@ fn signed_oci_postgres_scope_routes_and_reuses_data_after_host_restart() {
         .query_one("SELECT payload FROM records WHERE id = 1", &[])
         .unwrap();
     assert_eq!(row.get::<_, Vec<u8>>(0), b"worker-db-ok");
-    restarted.destroy_database_scope("test").unwrap();
+    scopes.set_allow_destroy(true);
+    scopes.destroy("test", Some("test")).unwrap();
 }
 
 #[test]

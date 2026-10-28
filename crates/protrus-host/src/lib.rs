@@ -15,7 +15,7 @@ pub use runtime_config::{
     approval_cell, config_flag, config_registry, config_service, reject_legacy_setting_fields,
     trace_surface,
 };
-use db_scope::{DbScopeCredentialLifecycle, PostgresDbScopeProvisioner};
+use db_scope::{DbScopeAdmin, DbScopeCredentialLifecycle, PostgresDbScopeProvisioner, ScopeRegistry};
 
 use protrus_gate::{CapabilityPolicyGate, DeploymentService, GatePipeline, SignatureGate};
 use protrus_observe::TraceStore;
@@ -620,7 +620,6 @@ pub struct VerifiedOciLaunchPolicy {
     pub trusted_signers: BTreeMap<String, VerifyingKey>,
     pub control_secret: Arc<dyn ControlSecretSource>,
     pub database_credentials: Option<Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>,
-    pub allowed_database_scopes: BTreeSet<String>,
     pub container_db_host: String,
 }
 
@@ -666,11 +665,12 @@ impl OciLaunchResolver for VerifiedOciLaunchPolicy {
         if signed.bundle.manifest.scope != record.scope {
             return Err("signed OCI artifact scope does not match deployment record".into());
         }
-        if let Some(scope) = record.scope.as_deref()
-            && self.database_credentials.is_some()
-            && !self.allowed_database_scopes.contains(scope)
+        if let (Some(scope), Some(credentials)) =
+            (record.scope.as_deref(), self.database_credentials.as_ref())
         {
-            return Err("signed OCI artifact requests an unregistered database scope".into());
+            credentials
+                .registry()
+                .check_deployable(scope, record.module_id.as_str())?;
         }
         if !granted_capabilities.is_subset(&self.allowed_capabilities) {
             return Err("signed OCI artifact requests a disallowed capability".into());
@@ -814,11 +814,7 @@ impl DockerOciBootstrap {
         config.validate()?;
         let trusted_signers = config.trusted_signers()?;
         let database_credentials =
-            build_db_scope_credentials(config.database_provisioning.as_ref())?;
-        let allowed_database_scopes = config
-            .database_provisioning
-            .as_ref()
-            .map_or_else(BTreeSet::new, |database| database.allowed_scopes.clone());
+            build_db_scope_credentials(config.database_provisioning.as_ref(), &config.state_root)?;
         let artifacts: Arc<dyn ArtifactRepository> = Arc::new(
             protrus_artifact::FsArtifactRepository::new(&config.state_root),
         );
@@ -857,7 +853,6 @@ impl DockerOciBootstrap {
             trusted_signers: trusted_signers.clone(),
             control_secret,
             database_credentials,
-            allowed_database_scopes,
             container_db_host: config
                 .database_provisioning
                 .as_ref()
@@ -930,35 +925,6 @@ impl DockerOciDeployment {
     pub fn bind_config(&self, registry: &mut protrus_config::ConfigRegistry) -> Result<(), String> {
         registry.bind("gate.approval.required", approval_cell(self.service.clone()))
     }
-    pub fn open_database_scope(&self, scope: &str) -> Result<(), String> {
-        self.database_credentials
-            .as_ref()
-            .ok_or_else(|| "database auto-provision is not configured".to_owned())?
-            .open(scope)
-    }
-
-    /// Takes down every active module bound to the scope before disabling its DB login.
-    pub fn detach_database_scope(&self, scope: &str) -> Result<(), String> {
-        let credentials = self
-            .database_credentials
-            .as_ref()
-            .ok_or_else(|| "database auto-provision is not configured".to_owned())?;
-        uninstall_scope_modules(self.service.as_ref(), scope)?;
-        credentials.detach(scope)
-    }
-
-    /// Detaches first, then irreversibly removes the schema and role. Caller must enforce the
-    /// operator's destroy policy and confirmation contract before invoking this method.
-    pub fn destroy_database_scope(&self, scope: &str) -> Result<(), String> {
-        let credentials = self
-            .database_credentials
-            .as_ref()
-            .ok_or_else(|| "database auto-provision is not configured".to_owned())?;
-        uninstall_scope_modules(self.service.as_ref(), scope)?;
-        credentials.detach(scope)?;
-        credentials.destroy(scope)
-    }
-
     /// Registers an already-activated pair for crash recovery. Intentional
     /// drain must call `mark_pair_retiring` before the deployment service
     /// stops the pair, matching Protean's retiring fence.
@@ -1052,6 +1018,7 @@ fn validate_database_provisioning(
 
 fn build_db_scope_credentials(
     database: Option<&DatabaseProvisioningBootstrapConfig>,
+    state_root: &std::path::Path,
 ) -> Result<Option<Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>, String> {
     database
         .map(|database| {
@@ -1063,29 +1030,15 @@ fn build_db_scope_credentials(
                 database.admin_user.clone(),
                 password.trim_end_matches(['\r', '\n']).to_owned(),
             )?);
-            DbScopeCredentialLifecycle::new(provisioner, &database.secret_directory).map(Arc::new)
+            // The bootstrap's allowed scopes are the seed (Protean's `worker.db.scopes`).
+            let registry = Arc::new(ScopeRegistry::new(
+                state_root,
+                database.allowed_scopes.clone(),
+            ));
+            DbScopeCredentialLifecycle::new(provisioner, &database.secret_directory, registry)
+                .map(Arc::new)
         })
         .transpose()
-}
-
-fn uninstall_scope_modules<S, B>(
-    service: &DeploymentService<S, B>,
-    scope: &str,
-) -> Result<(), String>
-where
-    S: protrus_core::ModuleStore,
-    B: RuntimeBackend,
-{
-    for record in service
-        .active_modules()?
-        .into_iter()
-        .filter(|record| record.scope.as_deref() == Some(scope))
-    {
-        service
-            .uninstall(&record.module_id)
-            .map_err(|error| error.to_string())?;
-    }
-    Ok(())
 }
 
 impl WorkerProcessBootstrapConfig {
@@ -1132,7 +1085,6 @@ pub struct VerifiedWorkerLaunchPolicy {
     pub artifacts: Arc<dyn ArtifactRepository>,
     pub trusted_signers: BTreeMap<String, VerifyingKey>,
     pub database_credentials: Option<Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>,
-    pub allowed_database_scopes: BTreeSet<String>,
     pub stream_bridges: AsyncStreamBridgeRegistry,
 }
 
@@ -1161,11 +1113,12 @@ impl WorkerProcessResolver for VerifiedWorkerLaunchPolicy {
         {
             return Err("signed worker artifact does not match deployment record".into());
         }
-        if let Some(scope) = record.scope.as_deref()
-            && self.database_credentials.is_some()
-            && !self.allowed_database_scopes.contains(scope)
+        if let (Some(scope), Some(credentials)) =
+            (record.scope.as_deref(), self.database_credentials.as_ref())
         {
-            return Err("signed worker artifact requests an unregistered database scope".into());
+            credentials
+                .registry()
+                .check_deployable(scope, record.module_id.as_str())?;
         }
         let granted_capabilities: BTreeSet<_> = signed
             .bundle
@@ -1291,11 +1244,7 @@ impl WorkerProcessDeployment {
         let artifacts: Arc<dyn ArtifactRepository> =
             Arc::new(FsArtifactRepository::new(&config.state_root));
         let database_credentials =
-            build_db_scope_credentials(config.database_provisioning.as_ref())?;
-        let allowed_database_scopes = config
-            .database_provisioning
-            .as_ref()
-            .map_or_else(BTreeSet::new, |database| database.allowed_scopes.clone());
+            build_db_scope_credentials(config.database_provisioning.as_ref(), &config.state_root)?;
         let stream_bridges = AsyncStreamBridgeRegistry::default();
         let resolver = VerifiedWorkerLaunchPolicy {
             worker_program: config.worker_program,
@@ -1307,7 +1256,6 @@ impl WorkerProcessDeployment {
             artifacts: artifacts.clone(),
             trusted_signers: trusted_signers.clone(),
             database_credentials: database_credentials.clone(),
-            allowed_database_scopes,
             stream_bridges: stream_bridges.clone(),
         };
         let router = Arc::new(RouteRegistry::default());
@@ -1349,30 +1297,12 @@ impl WorkerProcessDeployment {
         Ok(())
     }
 
-    pub fn detach_database_scope(&self, scope: &str) -> Result<(), String> {
-        let credentials = self
-            .database_credentials
-            .as_ref()
-            .ok_or_else(|| "database auto-provision is not configured".to_owned())?;
-        uninstall_scope_modules(self.service.as_ref(), scope)?;
-        credentials.detach(scope)
-    }
-
-    pub fn open_database_scope(&self, scope: &str) -> Result<(), String> {
+    /// Protean's scope admin service over this deployment, when DB provisioning is configured.
+    pub fn scope_admin(&self) -> Result<Option<Arc<DbScopeAdmin<PostgresDbScopeProvisioner>>>, String> {
         self.database_credentials
-            .as_ref()
-            .ok_or_else(|| "database auto-provision is not configured".to_owned())?
-            .open(scope)
-    }
-
-    pub fn destroy_database_scope(&self, scope: &str) -> Result<(), String> {
-        let credentials = self
-            .database_credentials
-            .as_ref()
-            .ok_or_else(|| "database auto-provision is not configured".to_owned())?;
-        uninstall_scope_modules(self.service.as_ref(), scope)?;
-        credentials.detach(scope)?;
-        credentials.destroy(scope)
+            .clone()
+            .map(|credentials| DbScopeAdmin::new(credentials, self.service.clone()).map(Arc::new))
+            .transpose()
     }
 
     pub fn application(&self) -> axum::Router {
@@ -2793,7 +2723,6 @@ mod tests {
             trusted_signers,
             control_secret: Arc::new(|| Ok(b"host-secret".to_vec())),
             database_credentials: None,
-            allowed_database_scopes: BTreeSet::new(),
             container_db_host: "host.docker.internal".into(),
         }
     }

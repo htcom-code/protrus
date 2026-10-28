@@ -105,10 +105,11 @@ argument names are Protean's: the module tools `protean.list_modules`,
 `POST /platform/modules`; `patch_module` and `reload_module_resources` take
 `id` plus the `PATCH /platform/modules/{id}` body, signed candidate included;
 `rollback_module`'s `version` is the revision number that `get_module` reports
-as `version`. The trace tools read the same ring and metrics as
-`/platform/traces*`, so the `trace.*` keys govern both. Protean's shared-lib,
-scope, `list_runtimes`, and `get_module_source` tools are not served (design
-17 §4.3); calling them returns `UNKNOWN_TOOL`.
+as `version`. The trace tools and the `protean://traces` resource (newest 50
+traces) read the same ring and metrics as `/platform/traces*`, so the
+`trace.*` keys govern both. Protean's scope, `list_runtimes`, and shared-lib
+tools are not implemented yet (design 17 §4.3) and return `UNKNOWN_TOOL`
+until they are; `get_module_source` has no Wasm equivalent.
 
 ## Request traces
 

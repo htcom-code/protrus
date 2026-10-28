@@ -14,8 +14,19 @@ resources/prompts catalog까지만 다룬다. Rust에서는 `router_with_mcp(sou
 `router(source)`는 endpoint를 등록하지 않는다. host 바이너리는 모든 `execution_mode`에서 부트스트랩
 `config` map의 `mcp.enabled`/`mcp.stdio`(Protean과 같은 key, 기본 off)로 이를 켠다. tool 이름은 Protean과 같은
 `protean.*`이고, 설정 레지스트리가 있으면 Protean처럼 `config.list`/`config.get`/`config.set`도 등록한다(설계 30). 이 slice는 session 발급/검증, GET SSE replay, DELETE 종료까지
-지원하며, read-only resources/prompts 기본 catalog도 제공한다. stdio, authorization metadata,
-subscriptions, progress/cancel은 아직 노출하지 않는다. 명시된
+지원하며, read-only resources/prompts 기본 catalog도 제공한다. stdio는 host 바이너리가 같은 router로 제공한다.
+
+Java `McpDispatcher`에 있고 Rust에 아직 없는 기능은 제외가 아니라 **순차 구현 대상**이다(§4 원칙): tools·resources·
+prompts list의 cursor pagination, `logging/setLevel`, `completion/complete`, `resources/subscribe`·`unsubscribe`와
+`notifications/resources/updated`, tool progress와 `notifications/cancelled`, `mcp.strict-schema`의 input schema 검증과
+output schema 적합성 검사, protected resource metadata, list-changed 알림. 그 전까지 이 method들은 Java가 모르는
+method와 같게 `METHOD_NOT_FOUND`다.
+
+JSON-RPC envelope은 Java dispatcher처럼 `id`와 `method`만 읽는다(`jsonrpc` member는 검사하지 않는다). protocol
+error는 Java `ErrorCode` 표의 JSON-RPC code·title을 쓰고 `error.data`에 `status` 없는 problem을 싣는다:
+`method`가 없으면 `-32600 MALFORMED_REQUEST`, 모르는 method는 `-32601 METHOD_NOT_FOUND`, 인자 오류는
+`-32602 INVALID_ARGUMENT`, store 실패는 `-32603 INTERNAL_ERROR`. tool `arguments`가 object가 아니어도 거부하지
+않는다 — Java처럼 그 안에 field가 없는 것으로 읽는다. 명시된
 `MCP-Protocol-Version` header는
 `2025-11-25`만 허용하고, 다른 값은 HTTP 400 `application/problem+json`으로 거부한다.
 
@@ -53,6 +64,10 @@ server→client request는 `srv:<monotonic-id>` correlation id, pending future, 
 | progress/cancel/meta | operation stage progress, cooperative cancellation registry, request/result metadata propagation |
 | logging | negotiated level과 server notification; secret redaction |
 
+`resources/read`는 Java `McpResources.resolve`를 따른다: `protean://modules/{id}/{kind}`를 첫 `/`에서 나누고 `kind`는
+정확히 `versions`·`routes`만 받는다. 없는 module의 versions는 빈 배열, routes는 `module not found: <id>`
+`INVALID_ARGUMENT`이고, 그 밖의 uri는 `unknown resource uri: <uri>`다.
+
 현재 resources slice는 Java `McpResources`의 static `protean://modules`·`protean://traces`와 durable
 `protean://modules/{id}/versions`, `protean://modules/{id}/routes` templates를 이식한다. `protean://traces`는 Java
 `traceStore.recent(50, null)`처럼 최신 50건의 bare array이고, §4.2 도구와 같은 trace surface를 읽으므로
@@ -70,17 +85,29 @@ Protean `mcp/tools`의 module 도구를 같은 이름·인자 이름으로 이�
 
 | tool | 인자 | 결과 | 권한(problem `action`) |
 | --- | --- | --- | --- |
-| `protean.list_modules` | — | `{modules}` | 검사 없음 (`READ`) |
-| `protean.get_module` | `id` | ModuleStatus | 검사 없음 (`READ`) |
-| `protean.module_versions` | `id` | `{versions}` | 검사 없음 (`READ`) |
+| `protean.list_modules` | `query`, `mode`, `trustTier`, `limit`, `cursor` (모두 선택) | `{modules, nextCursor?}` | `Read` (`READ`) |
+| `protean.get_module` | `id` | ModuleStatus | `Read` (`READ`) |
+| `protean.module_versions` | `id` | `{versions}` | `Read` (`READ`) |
 | `protean.deploy_module` | signed artifact envelope | ModuleStatus | `Deploy` (`DEPLOY`) |
-| `protean.update_module` | signed artifact envelope | ModuleStatus | `Deploy` (`UPDATE`) |
-| `protean.patch_module` | `id` + signed patch envelope | ModuleStatus | `Deploy` (`UPDATE`) |
-| `protean.reload_module_resources` | `id` + signed patch envelope | ModuleStatus | `Deploy` (`UPDATE`) |
+| `protean.update_module` | signed artifact envelope | ModuleStatus | `Update` (`UPDATE`) |
+| `protean.patch_module` | `id` + signed patch envelope | ModuleStatus | `Update` (`UPDATE`) |
+| `protean.reload_module_resources` | `id` + signed patch envelope | ModuleStatus | `Update` (`UPDATE`) |
 | `protean.rollback_module` | `id`, `version` | ModuleStatus | `Rollback` (`UPDATE`) |
 | `protean.uninstall_module` | `id` | text | `Uninstall` (`DELETE`) |
 | `protean.approve_module` | `id`, `approver` | ModuleStatus | `Approve` (`APPROVE`) |
 | `protean.reject_module` | `id`, `approver` | text | `Reject` (`APPROVE`) |
+
+**권한**: Java dispatcher처럼 **모든** tool(read·trace·`config.*` 포함)이 인자를 읽기 전에 host의
+`ControlAuthorizer::authorize(principal, action, module_id)`를 거친다. `module_id`는 Java `McpTool.targetModuleId`처럼
+`id` 인자를 Jackson `asText`로 읽은 값이다(없거나 null이면 `None`, 존재 여부는 확인하지 않는다). 거부 사유가 빈
+문자열이면 Java처럼 `authorizer denied`로 답한다. 무엇을 허용할지는 라이브러리가 아니라 host가 정한다 — 기본
+`PermissiveControlAuthorizer`는 모두 허용하고, host 바이너리는 read를 REST `GET`처럼 열고 변경에는 설정된 identity를
+요구한다. REST 변경 명령도 같은 authorizer에 대상 module id를 넘기며, `PUT`·`PATCH`·reload-resources는 `Update`다.
+
+`list_modules`는 Java `ListModulesTool`과 같다: 활성 module을 `query`(id·controllerFqcn 부분 일치, 대소문자 무시)·
+`mode`(정확히 일치)·`trustTier`(대소문자 무시, 모르는 값은 `INVALID_ARGUMENT` tool result)로 거르고 id 순으로
+정렬해, `limit`(기본 50·최대 200·0은 무제한·음수는 기본값)과 opaque `cursor`(offset의 URL-safe Base64, padding 없음;
+깨지면 처음부터)로 나눈다. 남은 것이 있으면 `nextCursor`와 `N module(s) (of T, more available)`을 준다.
 
 오류는 Java `McpDispatcher`의 세 갈래를 따른다. 필수 인자가 없거나 비어 있으면(absent·null·blank가 같은
 경우) JSON-RPC `-32602` `[INVALID_ARGUMENT] <tool>: <field> is required`와 `error.data` problem을 낸다.
@@ -91,10 +118,11 @@ get·versions·update·patch·reload·uninstall은 Java처럼 실행 전에 존�
 
 patch·reload는 REST `PATCH /platform/modules/{id}`·`POST .../reload-resources`와 같은 검사 함수(`prepare_patch`)를
 쓴다. signed candidate가 저장된 base artifact에 delta를 적용한 결과와 정확히 같아야 하고, reload는 `resources/`
-아래 경로만 바꿀 수 있다. 이 검사 실패는 Java에서 overlay 실패가 그렇듯 code 없는 `isError` text다(존재하지
+아래 경로만 바꿀 수 있다. Java `ModulePatch.apply`는 실패하지 않으므로 이 검사들에는 Java 대응 code가 없다 —
+Java dispatcher가 code 없는 `RuntimeException`을 다루는 길을 따라 code 없는 `isError` text로 답한다(존재하지
 않는 module만 `MODULE_NOT_FOUND`). envelope 자체가 역직렬화되지 않거나 route가 틀리면 deploy처럼
-`INVALID_ARGUMENT` protocol error다. 같은 정리로 REST PATCH·reload-resources도 `PUT`처럼 `Deploy` 권한을
-거친다 — 이전에는 authorizer를 건너뛰어 deploy가 거부된 principal도 patch로 새 revision을 올릴 수 있었다.
+`INVALID_ARGUMENT` protocol error다. REST PATCH·reload-resources도 `PUT`처럼 `Update` 권한을 거친다 — 이전에는
+authorizer를 건너뛰어 변경이 거부된 principal도 patch로 새 revision을 올릴 수 있었다.
 
 **non-parity**
 
@@ -105,8 +133,7 @@ patch·reload는 REST `PATCH /platform/modules/{id}`·`POST .../reload-resources
 | reload 의미 | 컨텍스트 재구성 없이 classpath resource를 제자리 교체 | `resources/`만 바뀐 새 revision을 활성화 | REST와 같다([24](24-http-admin-route-parity.md)). 결과는 새 revision이며 rollback 대상이 된다 |
 | rollback `version` | history의 version label | revision 번호(문자열·숫자). `get_module`·`module_versions`의 `version`이 그 값 | REST `?version=`과 같다. 숫자가 아니면 `INVALID_ARGUMENT` |
 | `module_versions` 항목 | `ModuleVersion{seq, version, savedAtMillis, desiredState}` | REST `/versions`와 같은 ModuleStatus | `version`·`desiredState`는 같은 이름. `seq`·`savedAtMillis`는 store가 시각을 기록하지 않아 없다 |
-| READ 권한 | authorizer가 `READ`를 판정 | `ControlAction`에 read가 없어 검사하지 않음 | REST GET과 같다. read 권한 분리는 host authz 설계 때 함께 다룬다 |
-| update 권한 | `UPDATE` | `ControlAction::Deploy`(REST `PUT`과 같음). problem의 `action`은 Java 이름 `UPDATE` | 거부 사유 문자열은 같다 |
+| rollback·reject 권한 | `UPDATE`·`APPROVE`로 판정 | host에는 더 좁은 `Rollback`·`Reject`가 간다. problem의 `action`은 Java 이름 | host가 Java처럼 묶고 싶으면 두 action을 같은 규칙으로 판정하면 된다 |
 
 이 PR 이전의 `protean.uninstall_module`은 `module_id`를 받았다. Java와 같게 `id`로 바꿨으며 `module_id`는
 별칭으로 남기지 않는다(AGENTS 4).
@@ -115,15 +142,17 @@ patch·reload는 REST `PATCH /platform/modules/{id}`·`POST .../reload-resources
 
 `protean.query_traces`·`protean.module_metrics`는 Java `QueryTracesTool`·`ModuleMetricsTool`의 이름·인자·결과를
 따르며, `with_trace_surface`가 붙인 `/platform/traces*`와 **같은** `TraceStore`·`TraceMetrics`를 읽는다. 그래서
-`trace.*` 설정 키(설계 30)가 REST와 MCP에 함께 적용된다. 둘 다 read라 Rust에서는 권한 검사를 하지 않는다(§4.1).
+`trace.*` 설정 키(설계 30)가 REST와 MCP에 함께 적용된다. 둘 다 `Read`(`READ`)로 권한을 거친다(§4.1).
 
 | tool | 인자 | 결과 |
 | --- | --- | --- |
 | `protean.query_traces` | `moduleId`, `errorsOnly`, `status`, `minLatencyMs`, `since`, `beforeSeq`, `limit` (모두 선택) | `{enabled, traces[]}` newest-first |
 | `protean.module_metrics` | `moduleId` (선택) | `{enabled, metrics[]}` |
 
-- `limit`은 기본 50, 최대 500, 0 이하는 기본값이다. 인자 해석은 Jackson과 같다: 정수 필터는 JSON number만 읽고
-  (문자열은 미설정), `errorsOnly`는 `true`·0 아닌 수·문자열 `"true"`, 빈 `moduleId`는 미설정이다.
+- `limit`은 기본 50, 최대 500, 0 이하는 기본값이다. 인자 해석은 Jackson 2.21로 실측한 값과 같다: 정수 필터는
+  JSON number만 읽고(문자열은 미설정) 소수는 버림, `asInt` 필드(`status`·`limit`)는 Java `(int)`처럼 32비트로
+  감싼다(2^32+200은 200). `errorsOnly`는 `true`·0 아닌 정수·trim 후 `"true"`만 참이고 소수(`2.5`)·`"TRUE"`는
+  거짓이다. 빈 `moduleId`는 미설정이다.
 - 음수 하한(`minLatencyMs`·`since`)은 아무것도 거르지 않고, 음수 `beforeSeq`나 HTTP status 범위 밖의 `status`는
   Java의 signed 비교처럼 아무것도 고르지 않는다.
 - `enabled`는 항상 있다. `query_traces`는 `trace.enabled`, `module_metrics`는 Java `TraceMetrics.enabled()`처럼
@@ -160,10 +189,12 @@ server는 notification/request를 조용히 보내지 않고 deterministic proto
 
 ## 5. debug
 
-Protean의 JDI `debug.*` tools는 JVM code redefine까지 제공한다. Protrus는 같은 tool name/semantic parity를
-약속하지 않는다. 대신 MCP debug extension은 default off이며, WASM trap/source-map/stack, worker status,
-bounded diagnostic snapshot만 P8에서 설계한다. code evaluation, arbitrary memory read, live redefine은 별도
-threat-model/PoC 없이 노출하지 않는다. tool exposure와 execution enable은 별도 config gate다.
+Protean의 `debug.*` tools는 JDI로 JVM에 붙어 breakpoint·evaluate·redefine을 한다. Java에서도 도구는 늘 등록되고
+실행은 `protean.mcp.debug.enabled`(기본 off)가 막으며, 켤지는 소비자가 정한다. Protrus는 JVM이 없어 JDI 의미가
+성립하지 않는다(기술적 불가 — `mcp.debug.*` 키가 설계 30에서 `jvm`으로 분류된 이유). 그러나 디버그 기능 자체는
+제외가 아니라 **순차 구현 대상**이다: Wasm trap/backtrace·source map·worker 상태·bounded snapshot부터 Java처럼
+도구 등록과 실행 gate(`mcp.debug.enabled`)를 나누어 이식하고, evaluate·redefine에 해당하는 기능은 Wasm 런타임이
+제공하는 수단을 조사해 같은 순서로 붙인다. 노출 여부는 Java와 같이 소비자의 설정과 authorizer가 정한다.
 
 ## 6. acceptance tests
 

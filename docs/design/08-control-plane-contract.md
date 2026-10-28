@@ -58,8 +58,9 @@ v1에서 제공하지 않는다. `PUT`은 `If-Match` 없이는 current active re
 
 ## 4. MCP surface
 
-MCP는 기본 비활성이다. 활성화해도 host authentication/authorization이 없으면 mutation tool을 자동으로
-노출하지 않는다. 도구 이름은 transport-independent command schema로 매핑된다.
+MCP는 기본 비활성이다(`mcp.enabled`). 켜면 모든 도구가 등록되고, 누가 무엇을 호출할 수 있는지는 라이브러리가
+아니라 host가 주입한 `ControlAuthorizer`가 도구마다 판정한다(설계 17 §4.1). 도구 이름은 transport-independent
+command schema로 매핑된다.
 
 | MCP tool | 도메인 동작 | 위험 등급 |
 | --- | --- | --- |

@@ -1859,6 +1859,7 @@ version = "0.1.0"
 dependencies = [
  "async-stream",
  "axum",
+ "base64",
  "futures-core",
  "http-body-util",
  "protrus-artifact",

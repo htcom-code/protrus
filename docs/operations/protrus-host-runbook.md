@@ -97,11 +97,18 @@ MCP is off by default in every `execution_mode`, as Protean's
 unless `mcp.enabled` is on, as in Protean). Both need a restart. Tool names and
 argument names are Protean's: the module tools `protean.list_modules`,
 `get_module`, `module_versions`, `deploy_module`, `update_module`,
-`rollback_module`, `uninstall_module`, `approve_module`, `reject_module` (a
-module is named by `id`), and `config.list`, `config.get`, `config.set`.
+`patch_module`, `reload_module_resources`, `rollback_module`,
+`uninstall_module`, `approve_module`, `reject_module` (a module is named by
+`id`), the trace tools `protean.query_traces` and `protean.module_metrics`, and
+`config.list`, `config.get`, `config.set`.
 `deploy_module` and `update_module` take the same signed artifact envelope as
-`POST /platform/modules`; `rollback_module`'s `version` is the revision number
-that `get_module` reports as `version`.
+`POST /platform/modules`; `patch_module` and `reload_module_resources` take
+`id` plus the `PATCH /platform/modules/{id}` body, signed candidate included;
+`rollback_module`'s `version` is the revision number that `get_module` reports
+as `version`. The trace tools read the same ring and metrics as
+`/platform/traces*`, so the `trace.*` keys govern both. Protean's shared-lib,
+scope, `list_runtimes`, and `get_module_source` tools are not served (design
+17 §4.3); calling them returns `UNKNOWN_TOOL`.
 
 ## Request traces
 

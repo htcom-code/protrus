@@ -22,8 +22,8 @@ administration routes:
 | `POST /platform/modules` | exposed | canonical signed-artifact input replaces Java `ModuleDescriptor`; returns 201 + `Location` and the Rust `ModuleStatus` projection |
 | `POST /platform/modules/from-manifest` | exposed | YAML representation of Rust's complete signed deployment envelope; does not accept Java source/controller manifests or sign server-side |
 | `PUT /platform/modules/{id}` | exposed | complete newly signed artifact replacement; path/body IDs must match and an existing module is required |
-| `PATCH /platform/modules/{id}` | exposed | base digest + file delta + an exactly matching newly signed complete candidate; server never signs a patch |
-| `POST /platform/modules/{id}/reload-resources` | exposed | `resources/`-only delta plus matching signed candidate; activates a new revision rather than Java's in-place reload |
+| `PATCH /platform/modules/{id}` | exposed | base digest + file delta + an exactly matching newly signed complete candidate; server never signs a patch. Authorized as `Deploy`, like `PUT` |
+| `POST /platform/modules/{id}/reload-resources` | exposed | `resources/`-only delta plus matching signed candidate; activates a new revision rather than Java's in-place reload. Authorized as `Deploy`, like `PUT` |
 | `GET /platform/modules/{id}/versions` | exposed | Rust uses durable numeric revisions rather than Java author versions |
 | `GET /platform/modules/{id}/routes` | exposed | route-registry projection; component dispatch lifecycle is available through the opt-in host composition |
 | `POST /platform/modules/{id}/rollback?version=` | exposed | Rust `version` is the durable numeric revision, not Java's author version string |

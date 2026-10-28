@@ -272,6 +272,50 @@ pub trait RuntimeBackend: Send + Sync {
     fn runtime_id(&self, _record: &ModuleRecord) -> Option<String> {
         None
     }
+    /// Protean's isolation mode name for the modules this backend runs: `in-process`, `worker`,
+    /// or `container`. Module status and `/platform/runtimes` report it.
+    fn isolation_mode(&self) -> &'static str {
+        IN_PROCESS_MODE
+    }
+    /// The separately addressable runtimes this backend currently holds (Protean's
+    /// `IsolationStrategy.runtimes()`), with `module_ids` left empty for the deployment owner
+    /// to fill. The host process itself (`main`) is reported by the owner, not here.
+    fn runtimes(&self) -> Vec<RuntimeInfo> {
+        Vec::new()
+    }
+}
+
+/// Protean's `in-process` isolation mode, which hosts modules in the host process (`main`).
+pub const IN_PROCESS_MODE: &str = "in-process";
+/// Protean's runtime id for the host process.
+pub const MAIN_RUNTIME_ID: &str = "main";
+
+/// Protean's `RuntimeInfo.State`: `LIVE` accepts modules; `RETIRING` is draining before teardown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RuntimeState {
+    Live,
+    Retiring,
+}
+
+/// One runtime that can host modules (Protean's `RuntimeInfo`). `runtime_id` is the same
+/// opaque value module status reports and joins the two views.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeInfo {
+    pub runtime_id: String,
+    pub mode: String,
+    pub scope: Option<String>,
+    pub state: RuntimeState,
+    pub since_epoch_ms: u64,
+    pub module_ids: Vec<String>,
+}
+
+/// Milliseconds since the Unix epoch on the host clock, for `RuntimeInfo::since_epoch_ms`.
+pub fn epoch_millis_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
 /// Shared host composition may retain a runtime backend for supervision while
@@ -297,6 +341,14 @@ impl<T: RuntimeBackend + ?Sized> RuntimeBackend for Arc<T> {
 
     fn runtime_id(&self, record: &ModuleRecord) -> Option<String> {
         (**self).runtime_id(record)
+    }
+
+    fn isolation_mode(&self) -> &'static str {
+        (**self).isolation_mode()
+    }
+
+    fn runtimes(&self) -> Vec<RuntimeInfo> {
+        (**self).runtimes()
     }
 }
 

@@ -73,6 +73,10 @@ impl TryFrom<DeployInput> for protrus_gate::DeployRequest {
 pub trait ModuleStatusSource: Send + Sync {
     fn module(&self, id: &ModuleId) -> Result<Option<ModuleRecord>, String>;
     fn runtime_id(&self, _record: &ModuleRecord) -> Option<String> { None }
+    /// Protean's isolation mode for these modules, reported as `ModuleStatus.mode`.
+    fn isolation_mode(&self) -> &'static str { protrus_core::IN_PROCESS_MODE }
+    /// Protean `ModulePlatform.runtimes()`, behind `GET /platform/runtimes` and `list_runtimes`.
+    fn runtimes(&self) -> Result<Vec<protrus_core::RuntimeInfo>, String> { Ok(vec![]) }
 }
 pub trait ModuleListSource: Send + Sync {
     fn active_modules(&self) -> Result<Vec<ModuleRecord>, String>;
@@ -269,6 +273,12 @@ impl<S: ModuleStatusSource> ModuleStatusSource for ControlPlane<S> {
     fn runtime_id(&self, record: &ModuleRecord) -> Option<String> {
         self.status.runtime_id(record)
     }
+    fn isolation_mode(&self) -> &'static str {
+        self.status.isolation_mode()
+    }
+    fn runtimes(&self) -> Result<Vec<protrus_core::RuntimeInfo>, String> {
+        self.status.runtimes()
+    }
 }
 
 impl<S, B> ModuleStatusSource for DeploymentService<S, B>
@@ -281,6 +291,12 @@ where
     }
     fn runtime_id(&self, record: &ModuleRecord) -> Option<String> {
         DeploymentService::runtime_id(self, record)
+    }
+    fn isolation_mode(&self) -> &'static str {
+        DeploymentService::isolation_mode(self)
+    }
+    fn runtimes(&self) -> Result<Vec<protrus_core::RuntimeInfo>, String> {
+        DeploymentService::runtimes(self).map_err(|error| error.to_string())
     }
 }
 impl<S, B> ModuleListSource for DeploymentService<S, B>
@@ -660,6 +676,7 @@ pub fn router_with_mcp_and_authorizer(
 ) -> Router {
     let router = Router::new()
         .route("/platform/modules", get(modules).post(deploy))
+        .route("/platform/runtimes", get(runtimes))
         .route(
             "/platform/modules/from-manifest",
             post(deploy_from_manifest),
@@ -1222,9 +1239,10 @@ fn mcp_protocol_problem(id: Value, code: &str, detail: &str) -> Value {
     }})
 }
 
-const MCP_MODULE_TOOLS: [&str; 11] = [
+const MCP_MODULE_TOOLS: [&str; 12] = [
     "protean.list_modules",
     "protean.get_module",
+    "protean.list_runtimes",
     "protean.module_versions",
     "protean.deploy_module",
     "protean.update_module",
@@ -1355,6 +1373,42 @@ fn mcp_module_tools() -> Vec<Value> {
             "inputSchema": id_only,
             "outputSchema": status,
             "annotations": {"readOnlyHint": true}
+        }),
+        json!({
+            "name": "protean.list_runtimes",
+            "title": "List Runtimes",
+            "description": "Lists the runtimes that host modules (main JVM / worker JVMs / worker containers) with their scope, state (LIVE|RETIRING), uptime, and hosted module ids — including runtimes hosting nothing, which list_modules cannot reveal. Group modules by runtimeId to see how they were packed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "description": "Exact match on isolation mode (in-process|worker|container). All if omitted"},
+                    "scope": {"type": "string", "description": "Exact match on the DB scope a runtime is bound to. All if omitted"}
+                },
+                "additionalProperties": false
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "runtimes": {
+                        "type": "array",
+                        "description": "One entry per live runtime",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "runtimeId": {"type": "string", "description": "Opaque host id, joins to a module's runtimeId (main | worker:<uuid> | container:<name>)"},
+                                "mode": {"type": "string", "description": "in-process | worker | container"},
+                                "scope": {"type": "string", "description": "DB scope this runtime is bound to; null when auto-provision is off"},
+                                "state": {"type": "string", "description": "LIVE | RETIRING"},
+                                "sinceEpochMs": {"type": "integer", "description": "Start time (epoch ms) for uptime"},
+                                "moduleIds": {"type": "array", "description": "Modules hosted here; empty when warm/retiring", "items": {"type": "string"}}
+                            },
+                            "required": ["runtimeId", "mode", "state", "sinceEpochMs", "moduleIds"]
+                        }
+                    }
+                },
+                "required": ["runtimes"]
+            },
+            "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false}
         }),
         json!({
             "name": "protean.module_versions",
@@ -1672,6 +1726,7 @@ fn mcp_tool_action(name: &str) -> Option<(ControlAction, &'static str)> {
     Some(match name {
         "protean.list_modules"
         | "protean.get_module"
+        | "protean.list_runtimes"
         | "protean.module_versions"
         | "protean.query_traces"
         | "protean.module_metrics"
@@ -1722,6 +1777,28 @@ fn mcp_authorize(
     ))
 }
 
+/// Java's `ListRuntimesTool`: runtimes filtered by exact `mode`/`scope`, sorted by mode then
+/// runtime id, wrapped under `runtimes` because structured content must be an object.
+fn mcp_list_runtimes(source: &dyn ControlPlaneSource, arguments: Option<&Value>) -> Result<Value, Value> {
+    let mode = mcp_optional(arguments, "mode");
+    let scope = mcp_optional(arguments, "scope");
+    let mut matched: Vec<_> = source
+        .runtimes()
+        .map_err(|error| mcp_tool_error(&error))?
+        .into_iter()
+        .filter(|runtime| mode.as_ref().is_none_or(|mode| *mode == runtime.mode))
+        .filter(|runtime| scope.is_none() || scope == runtime.scope)
+        .collect();
+    matched.sort_by(|a, b| a.mode.cmp(&b.mode).then_with(|| a.runtime_id.cmp(&b.runtime_id)));
+    let hosting_nothing = matched.iter().filter(|runtime| runtime.module_ids.is_empty()).count();
+    let summary = if hosting_nothing == 0 {
+        format!("{} runtime(s)", matched.len())
+    } else {
+        format!("{} runtime(s), {hosting_nothing} hosting no modules", matched.len())
+    };
+    Ok(mcp_tool_ok(summary, json!({"runtimes": matched})))
+}
+
 /// Runs one module tool. `Err` is the `INVALID_ARGUMENT` detail Java raises as a protocol error;
 /// every other outcome, failures included, is a tool result.
 fn mcp_module_call(
@@ -1751,6 +1828,7 @@ fn mcp_module_call(
             mcp_existing_module(source, &id)
                 .map(|(_, record)| mcp_tool_ok(format!("Module {id}"), json!(status(record))))
         }
+        "protean.list_runtimes" => mcp_list_runtimes(source, arguments),
         "protean.module_versions" => {
             let id = required("id")?;
             mcp_existing_module(source, &id)
@@ -2804,7 +2882,7 @@ pub fn console_initial_events(
     ]
 }
 impl ModuleStatus {
-    fn from_record(record: ModuleRecord, runtime_id: Option<String>) -> Self {
+    fn from_record(record: ModuleRecord, runtime_id: Option<String>, mode: &'static str) -> Self {
         let desired_state = match record.desired_state {
             protrus_core::DesiredState::Inactive => "INACTIVE",
             protrus_core::DesiredState::PendingApproval => "PENDING_APPROVAL",
@@ -2816,7 +2894,7 @@ impl ModuleStatus {
             trust_tier: "TRUSTED",
             desired_state,
             controller_fqcn: None,
-            mode: "rust",
+            mode,
             needs_shared_beans: false,
             bridged_interfaces: vec![],
             runtime_id: if record.observed_state == protrus_core::ObservedState::Active {
@@ -2834,7 +2912,7 @@ impl ModuleStatus {
 
 fn module_status(source: &dyn ModuleStatusSource, record: ModuleRecord) -> ModuleStatus {
     let runtime_id = source.runtime_id(&record);
-    ModuleStatus::from_record(record, runtime_id)
+    ModuleStatus::from_record(record, runtime_id, source.isolation_mode())
 }
 
 async fn modules(
@@ -2852,6 +2930,22 @@ async fn modules(
                 }),
             )
         })
+}
+
+/// Protean `RuntimeAdminController.list`: every live runtime, warm and retiring ones included, in
+/// the order the platform reports them. Read-only and, like the other reads, not authorized.
+async fn runtimes(
+    State(WebState { source, .. }): State<WebState>,
+) -> Result<Json<Vec<protrus_core::RuntimeInfo>>, (StatusCode, Json<ErrorBody>)> {
+    source.runtimes().map(Json).map_err(|message| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorBody {
+                code: "status_unavailable",
+                message,
+            }),
+        )
+    })
 }
 
 /// Protean-compatible REST fallback for the Console live trace view.
@@ -3655,6 +3749,23 @@ mod tests {
                 observed_state: ObservedState::Active,
             }))
         }
+        fn runtimes(&self) -> Result<Vec<protrus_core::RuntimeInfo>, String> {
+            let runtime = |id: &str, mode: &str, scope: Option<&str>, state, modules: &[&str]| {
+                protrus_core::RuntimeInfo {
+                    runtime_id: id.into(),
+                    mode: mode.into(),
+                    scope: scope.map(Into::into),
+                    state,
+                    since_epoch_ms: 1_000,
+                    module_ids: modules.iter().map(|id| id.to_string()).collect(),
+                }
+            };
+            Ok(vec![
+                runtime("main", "in-process", None, protrus_core::RuntimeState::Live, &[]),
+                runtime("worker-b", "worker", Some("orders"), protrus_core::RuntimeState::Live, &["hello"]),
+                runtime("worker-a", "worker", Some("billing"), protrus_core::RuntimeState::Retiring, &[]),
+            ])
+        }
     }
     impl ModuleListSource for Source {
         fn active_modules(&self) -> Result<Vec<ModuleRecord>, String> {
@@ -4198,7 +4309,7 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json[0]["id"], "hello");
         assert_eq!(json[0]["desiredState"], "ACTIVE");
-        assert_eq!(json[0]["mode"], "rust");
+        assert_eq!(json[0]["mode"], "in-process");
     }
     #[tokio::test]
     async fn deploy_returns_the_protean_created_location() {
@@ -5195,6 +5306,7 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             None,
+            protrus_core::IN_PROCESS_MODE,
         )];
         let events = console_initial_events(
             &traces,
@@ -5793,7 +5905,6 @@ mod tests {
             "protean.list_shared_libs",
             "protean.get_shared_lib",
             "protean.remove_shared_lib",
-            "protean.list_runtimes",
             "protean.get_module_source",
         ] {
             assert!(!names.contains(&absent), "{absent}");
@@ -5801,6 +5912,72 @@ mod tests {
             assert_eq!(unknown["error"]["data"]["code"], "UNKNOWN_TOOL", "{absent}");
         }
     }
+    #[tokio::test]
+    async fn runtimes_route_and_tool_follow_protean_runtime_admin() {
+        // REST returns the platform's list as-is, with Java's field names and a null scope.
+        let (status, listed) = send(
+            router(Arc::new(Source)),
+            Request::get("/platform/runtimes").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            listed[0],
+            json!({"runtimeId": "main", "mode": "in-process", "scope": null, "state": "LIVE", "sinceEpochMs": 1000, "moduleIds": []})
+        );
+        assert_eq!(listed[1]["moduleIds"], json!(["hello"]));
+        assert_eq!(listed[2]["state"], "RETIRING");
+
+        let app = || router_with_mcp(Arc::new(Source), true);
+        let call = |arguments: Value| send(app(), mcp_call("protean.list_runtimes", arguments));
+        let ids = |result: &Value| -> Vec<String> {
+            result["result"]["structuredContent"]["runtimes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|runtime| runtime["runtimeId"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        // Sorted by mode, then runtime id; runtimes hosting nothing are counted in the summary.
+        let (_, all) = call(json!({})).await;
+        assert_eq!(ids(&all), ["main", "worker-a", "worker-b"]);
+        assert_eq!(all["result"]["content"][0]["text"], "3 runtime(s), 2 hosting no modules");
+        let (_, workers) = call(json!({"mode": "worker"})).await;
+        assert_eq!(ids(&workers), ["worker-a", "worker-b"]);
+        let (_, scoped) = call(json!({"scope": "orders"})).await;
+        assert_eq!(ids(&scoped), ["worker-b"]);
+        assert_eq!(scoped["result"]["content"][0]["text"], "1 runtime(s)");
+        let (_, none) = call(json!({"mode": "container"})).await;
+        assert_eq!(ids(&none), Vec::<String>::new());
+        assert_eq!(none["result"]["content"][0]["text"], "0 runtime(s)");
+
+        let (_, listed) = send(
+            app(),
+            Request::post("/platform/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#))
+                .unwrap(),
+        )
+        .await;
+        let tool = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "protean.list_runtimes")
+            .unwrap()
+            .clone();
+        assert_eq!(tool["title"], "List Runtimes");
+        assert_eq!(
+            tool["annotations"],
+            json!({"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false})
+        );
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        assert_eq!(
+            tool["outputSchema"]["properties"]["runtimes"]["items"]["required"],
+            json!(["runtimeId", "mode", "state", "sinceEpochMs", "moduleIds"])
+        );
+    }
+
     #[test]
     fn mcp_list_modules_filters_and_pages_as_protean() {
         let record = Source.module(&ModuleId::parse("hello").unwrap()).unwrap().unwrap();

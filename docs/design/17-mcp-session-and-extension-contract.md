@@ -87,6 +87,7 @@ Protean `mcp/tools`의 module 도구를 같은 이름·인자 이름으로 이�
 | --- | --- | --- | --- |
 | `protean.list_modules` | `query`, `mode`, `trustTier`, `limit`, `cursor` (모두 선택) | `{modules, nextCursor?}` | `Read` (`READ`) |
 | `protean.get_module` | `id` | ModuleStatus | `Read` (`READ`) |
+| `protean.list_runtimes` | `mode`, `scope` (모두 선택) | `{runtimes}` | `Read` (`READ`) |
 | `protean.module_versions` | `id` | `{versions}` | `Read` (`READ`) |
 | `protean.deploy_module` | signed artifact envelope | ModuleStatus | `Deploy` (`DEPLOY`) |
 | `protean.update_module` | signed artifact envelope | ModuleStatus | `Update` (`UPDATE`) |
@@ -137,6 +138,12 @@ authorizer를 건너뛰어 변경이 거부된 principal도 patch로 새 revisio
 
 이 PR 이전의 `protean.uninstall_module`은 `module_id`를 받았다. Java와 같게 `id`로 바꿨으며 `module_id`는
 별칭으로 남기지 않는다(AGENTS 4).
+
+`protean.list_runtimes`는 Java `ListRuntimesTool`이다. `GET /platform/runtimes`와 같은 `ModulePlatform.runtimes()`
+목록을 `mode`·`scope` 정확 일치로 거르고 mode → `runtimeId` 순으로 정렬해 `{runtimes}`로 감싼다. text는
+`N runtime(s)`이고 module 없는 runtime이 있으면 `, M hosting no modules`가 붙는다. annotation은 Java
+`McpToolAnnotations.readOnly()` 그대로(`readOnlyHint`·`idempotentHint: true`·`openWorldHint: false`)다. runtime 목록의
+출처와 non-parity는 [24](24-http-admin-route-parity.md) §Runtime admin surface.
 
 ### 4.2 trace tools
 
@@ -193,7 +200,6 @@ Java `McpConfiguration`의 아래 도구는 아직 Rust에 없다. 제외 결정
 
 | Java 도구 | Java 의미 | Rust 현황 | 구현에 필요한 것 |
 | --- | --- | --- | --- |
-| `protean.list_runtimes` | `ModulePlatform.runtimes()`: runtime별 `runtimeId·mode·scope·state(LIVE/RETIRING)·sinceEpochMs·moduleIds`, module 없는 warm runtime 포함 | module별 `runtime_id`만 있다. runtime 목록·상태·시작 시각을 가진 registry와 `GET /platform/runtimes`가 없다 | backend별 runtime registry(worker·OCI pair·in-process) → REST → MCP. 활성 module을 `runtimeId`로 묶은 근사로 대신하지 않는다 — 빈 runtime과 RETIRING이 이 도구의 목적이다 |
 | `protean.deploy_shared_lib`, `list_shared_libs`, `get_shared_lib`, `remove_shared_lib` | `SharedLibStore`에 native jar를 올려 parent-tier generation 게시 | jar·parent ClassLoader 대신 library module generation이 있다([12](12-protean-parity-matrix.md) "이식(ABI로 대체)"). core `GenerationRegistry`는 의존 추적만 하고 게시 저장소·API가 없다 | 대체 개념(서명된 library artifact의 generation 게시·조회·제거)의 저장소와 REST를 설계하고, 도구는 그 의미로 같은 이름에 붙인다. 입력은 jar가 아니라 signed artifact — deploy와 같은 non-parity |
 | `protean.get_module_source` | 서버의 Java source file map | — | 기술적 불가(§4 `.../source`). 유일한 제외 |
 

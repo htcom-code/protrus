@@ -821,9 +821,32 @@ async fn signed_worker_deployment_composes_ready_endpoint_into_host_route_and_dr
         reported.artifact_digest
     );
     let source: std::sync::Arc<dyn protrus_web::ControlPlaneSource> = deployment.service.clone();
-    assert!(source.runtime_id(&reported).is_some());
+    let runtime_id = source.runtime_id(&reported).unwrap();
     assert_status_equivalence(source, deployment.application(), &reported).await;
     assert_worker_environment_is_cleared(&reported.module_id);
+
+    // `/platform/runtimes`: the host process plus the worker, which hosts the module status names.
+    let (status, modules) = get(deployment.application(), "/platform/modules").await;
+    assert_eq!(status, StatusCode::OK);
+    let modules: serde_json::Value = serde_json::from_slice(&modules).unwrap();
+    assert_eq!(modules[0]["mode"], "worker");
+    let runtimes = |deployment: &WorkerProcessDeployment| {
+        let application = deployment.application();
+        async move {
+            let (status, body) = get(application, "/platform/runtimes").await;
+            assert_eq!(status, StatusCode::OK);
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+        }
+    };
+    let listed = runtimes(&deployment).await;
+    assert_eq!(listed.as_array().unwrap().len(), 2, "{listed}");
+    assert_eq!(listed[0]["runtimeId"], "main");
+    assert_eq!(listed[0]["moduleIds"], serde_json::json!([]));
+    assert_eq!(listed[1]["runtimeId"], runtime_id.as_str());
+    assert_eq!(listed[1]["mode"], "worker");
+    assert_eq!(listed[1]["state"], "LIVE");
+    assert!(listed[1]["sinceEpochMs"].as_u64().unwrap() > 0);
+    assert_eq!(listed[1]["moduleIds"], serde_json::json!(["hello"]));
 
     deployment
         .service
@@ -835,6 +858,10 @@ async fn signed_worker_deployment_composes_ready_endpoint_into_host_route_and_dr
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    // A stopped worker leaves the list; only the host process remains.
+    let listed = runtimes(&deployment).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed[0]["runtimeId"], "main");
 }
 
 #[tokio::test]
@@ -2544,6 +2571,11 @@ async fn wasm_status_reports_the_main_runtime(provisioning_on: bool) {
         .unwrap();
     assert_eq!(reported.artifact_digest, digest);
     assert_eq!(source.runtime_id(&reported).as_deref(), Some("main"));
+    assert_eq!(source.isolation_mode(), "in-process");
+    let runtimes = source.runtimes().unwrap();
+    assert_eq!(runtimes.len(), 1);
+    assert_eq!(runtimes[0].runtime_id, "main");
+    assert_eq!(runtimes[0].module_ids, ["hello"]);
     assert_status_equivalence(source, deployment.router(), &reported).await;
 }
 

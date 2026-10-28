@@ -1502,7 +1502,20 @@ macro_rules! delegate_control_read {
         }
     };
 }
-delegate_control_read!(ModuleStatusSource, module, (id: &ModuleId) -> Result<Option<ModuleRecord>, String>);
+impl ModuleStatusSource for DockerOciControlPlane {
+    fn module(&self, id: &ModuleId) -> Result<Option<ModuleRecord>, String> {
+        self.service.module(id)
+    }
+    fn runtime_id(&self, record: &ModuleRecord) -> Option<String> {
+        ModuleStatusSource::runtime_id(self.service.as_ref(), record)
+    }
+    fn isolation_mode(&self) -> &'static str {
+        ModuleStatusSource::isolation_mode(self.service.as_ref())
+    }
+    fn runtimes(&self) -> Result<Vec<protrus_core::RuntimeInfo>, String> {
+        ModuleStatusSource::runtimes(self.service.as_ref())
+    }
+}
 delegate_control_read!(ModuleListSource, active_modules, () -> Result<Vec<ModuleRecord>, String>);
 delegate_control_read!(ModuleRouteSource, routes, (id: &ModuleId) -> Result<Vec<RouteInfo>, String>);
 delegate_control_read!(ModuleHistorySource, history, (id: &ModuleId) -> Result<Vec<ModuleRecord>, String>);
@@ -1594,6 +1607,8 @@ pub struct OciRuntimeFactory<E: OciEngine + Clone, R: OciLaunchResolver> {
     resolver: R,
     data_plane: Option<(Arc<WorkerHttpProxy>, usize)>,
     runtimes: Mutex<BTreeMap<RuntimeKey, OciHttpWorkerRuntime<E>>>,
+    /// `/platform/runtimes` view of each pair: LIVE once prepared, RETIRING while it drains.
+    listing: Mutex<BTreeMap<RuntimeKey, protrus_core::RuntimeInfo>>,
 }
 
 impl<E: OciEngine + Clone, R: OciLaunchResolver> OciRuntimeFactory<E, R> {
@@ -1603,6 +1618,7 @@ impl<E: OciEngine + Clone, R: OciLaunchResolver> OciRuntimeFactory<E, R> {
             resolver,
             data_plane: None,
             runtimes: Mutex::new(BTreeMap::new()),
+            listing: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -1640,7 +1656,14 @@ impl<E: OciEngine + Clone, R: OciLaunchResolver> OciRuntimeFactory<E, R> {
         if let Some(runtime) = runtime {
             let _ = runtime.drain_and_stop(record);
         }
+        self.unlist(record);
         Ok(())
+    }
+
+    fn unlist(&self, record: &ModuleRecord) {
+        if let Ok(mut listing) = self.listing.lock() {
+            listing.remove(&RuntimeKey::from_record(record));
+        }
     }
 
     fn runtime_error(phase: &'static str, error: impl ToString) -> RuntimeError {
@@ -1689,6 +1712,21 @@ impl<E: OciEngine + Clone, R: OciLaunchResolver> RuntimeBackend for OciRuntimeFa
             None => runtime,
         };
         runtime.prepare(record)?;
+        if let (Some(runtime_id), Ok(mut listing)) =
+            (runtime.runtime_id(record), self.listing.lock())
+        {
+            listing.insert(
+                key.clone(),
+                protrus_core::RuntimeInfo {
+                    runtime_id,
+                    mode: runtime.isolation_mode().into(),
+                    scope: record.scope.clone(),
+                    state: protrus_core::RuntimeState::Live,
+                    since_epoch_ms: protrus_core::epoch_millis_now(),
+                    module_ids: vec![],
+                },
+            );
+        }
         runtimes.insert(key, runtime);
         Ok(())
     }
@@ -1724,7 +1762,14 @@ impl<E: OciEngine + Clone, R: OciLaunchResolver> RuntimeBackend for OciRuntimeFa
             .ok_or_else(|| {
                 Self::runtime_error("oci_stop", "runtime does not exist for module revision")
             })?;
-        runtime.drain_and_stop(record)
+        if let Ok(mut listing) = self.listing.lock()
+            && let Some(info) = listing.get_mut(&RuntimeKey::from_record(record))
+        {
+            info.state = protrus_core::RuntimeState::Retiring;
+        }
+        let result = runtime.drain_and_stop(record);
+        self.unlist(record);
+        result
     }
 
     fn runtime_id(&self, record: &ModuleRecord) -> Option<String> {
@@ -1733,6 +1778,17 @@ impl<E: OciEngine + Clone, R: OciLaunchResolver> RuntimeBackend for OciRuntimeFa
             .ok()?
             .get(&RuntimeKey::from_record(record))
             .and_then(|runtime| runtime.runtime_id(record))
+    }
+
+    fn isolation_mode(&self) -> &'static str {
+        protrus_runtime_oci::CONTAINER_MODE
+    }
+
+    fn runtimes(&self) -> Vec<protrus_core::RuntimeInfo> {
+        self.listing
+            .lock()
+            .map(|listing| listing.values().cloned().collect())
+            .unwrap_or_default()
     }
 }
 

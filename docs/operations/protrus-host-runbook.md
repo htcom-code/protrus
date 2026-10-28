@@ -109,9 +109,11 @@ argument names are Protean's: the module tools `protean.list_modules`,
 `rollback_module`'s `version` is the revision number that `get_module` reports
 as `version`. The trace tools and the `protean://traces` resource (newest 50
 traces) read the same ring and metrics as `/platform/traces*`, so the
-`trace.*` keys govern both. Protean's `list_runtimes` and shared-lib tools are
-not implemented yet (design 17 §4.4) and return `UNKNOWN_TOOL` until they are;
-`get_module_source` has no Wasm equivalent.
+`trace.*` keys govern both. `list_runtimes` and `GET /platform/runtimes` list
+`main` plus each worker or container with its scope, `LIVE`/`RETIRING` state,
+start time, and hosted module ids (design 24 §Runtime admin surface). Protean's
+shared-lib tools are not implemented yet (design 17 §4.4) and return
+`UNKNOWN_TOOL` until they are; `get_module_source` has no Wasm equivalent.
 
 The scope tools and `/platform/scopes` manage DB scopes when the bootstrap
 has `database_provisioning` (Protrus's auto-provision; design 29). The REST

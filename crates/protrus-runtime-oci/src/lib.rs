@@ -774,6 +774,10 @@ impl<E: OciEngine> RuntimeBackend for OciHttpWorkerRuntime<E> {
     fn runtime_id(&self, _record: &ModuleRecord) -> Option<String> {
         Some(format!("container:{}", self.container.runtime_id))
     }
+
+    fn isolation_mode(&self) -> &'static str {
+        CONTAINER_MODE
+    }
 }
 
 impl<E: OciEngine> OciSupervisor<E> {
@@ -795,6 +799,9 @@ impl<E: OciEngine> OciSupervisor<E> {
         Ok(self.engine.is_running(container)?)
     }
 }
+
+/// Protean's mode name for a worker-container runtime.
+pub const CONTAINER_MODE: &str = "container";
 
 /// Host-owned callback for restoring deployments from persisted, signed
 /// records. OCI crash handling deliberately cannot accept a direct runtime
@@ -1023,6 +1030,10 @@ impl<E: OciEngine> RuntimeBackend for OciWorkerRuntime<E> {
 
     fn runtime_id(&self, _record: &ModuleRecord) -> Option<String> {
         Some(format!("container:{}", self.container.runtime_id))
+    }
+
+    fn isolation_mode(&self) -> &'static str {
+        CONTAINER_MODE
     }
 }
 

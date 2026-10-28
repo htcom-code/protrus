@@ -35,6 +35,8 @@ administration routes:
 `POST /platform/scopes/{name}/{close,open,detach,destroy}`) are exposed by `with_scopes` when the
 host provisions DB scopes. Their statuses, bodies, and non-parity are in design 29 §Scope admin surface.
 
+`RuntimeAdminController`'s `GET /platform/runtimes` is exposed on every topology (§Runtime admin surface).
+
 `GET /platform/traces`, `GET /platform/traces/metrics`, and `GET /platform/traces/stream` belong
 to `TraceAdminController`, not to the deployment audit store. The stream uses one host ticker,
 bounded fan-out, and the `ready → trace → metrics → modules → summary` initial-event order,
@@ -58,7 +60,44 @@ threshold is not yet preserved.
 ## Module status non-parity
 
 Rust has no Java controller FQCN, Spring shared-bean wiring, or Java RPC bridge. `ModuleStatus`
-therefore sets `controllerFqcn=null`, `needsSharedBeans=false`, `bridgedInterfaces=[]`, and
-`mode="rust"`. Every Protrus artifact is signature-gated, so `trustTier="TRUSTED"`. Its `version`
+therefore sets `controllerFqcn=null`, `needsSharedBeans=false`, and `bridgedInterfaces=[]`.
+`mode` is the topology's isolation mode (`in-process` for Wasm, `worker`, `container`), which
+`list_modules`' `mode` filter and `/platform/runtimes` use. Earlier builds reported the constant
+`"rust"`, which matched none of Java's mode names. Every Protrus artifact is signature-gated, so `trustTier="TRUSTED"`. Its `version`
 is the durable numeric revision rather than Java's author-supplied version string; Rust-specific
 `observedState`, `artifactDigest`, `dependencyGenerations`, and `stickyReason` are additive fields.
+
+## Runtime admin surface
+
+### Source evidence
+
+`web/RuntimeAdminController` maps `GET /platform/runtimes` to `ModulePlatform.runtimes()`, a read-only list of
+`isolation/RuntimeInfo` `{runtimeId, mode, scope, state, sinceEpochMs, moduleIds}` (`state` is `LIVE` or `RETIRING`;
+`scope` is null without auto-provision). Each `IsolationStrategy.runtimes()` reports its runtimes with empty
+membership: `InProcessIsolation` always reports `main`, and the worker and container strategies report every pooled
+worker, warm and retiring ones included. The platform then fills `moduleIds` by grouping the store's active modules on
+`runtimeId(moduleId)`, so the list cannot disagree with module status. `ListRuntimesTool` filters by exact `mode` and
+`scope`, sorts by mode then id, and wraps the list as `{runtimes}`. Tests: `WorkerPoolTest.runtimes_report_a_worker_that_hosts_no_modules`.
+
+### Adopted parity
+
+- `RuntimeBackend::runtimes()` is `IsolationStrategy.runtimes()`. The worker-process factory and the OCI factory
+  record each runtime when it is prepared (start time, the record's scope) and report it `RETIRING` while
+  `drain_and_stop` runs, then drop it. `DeploymentService::runtimes()` adds `main` (`in-process`, the service's start
+  time) and fills `moduleIds` from the active modules whose status `runtimeId` it is.
+- `RuntimeBackend::isolation_mode()` names the topology's mode (`in-process`, `worker`, `container`); module status
+  reports it as `mode`.
+- REST returns the list in platform order; reads are not authorized, as for the other `GET /platform/*` routes.
+- The OCI control plane now forwards `runtimeId` from the deployment service. It previously dropped it, so OCI module
+  status reported no `runtimeId`.
+
+### Non-parity
+
+| Java | Rust | User impact | Verification |
+| --- | --- | --- | --- |
+| A worker pool packs a scope's modules into shared workers, so a LIVE worker can host nothing (warm) | One runtime per module revision; there is no pool, so a LIVE runtime always hosts its module. Runtimes hosting nothing are `main` on worker and OCI hosts and `RETIRING` runtimes | "Hosting no modules" means a draining runtime or the host process, never a warm worker | `runtimes_report_main_and_backend_runtimes_with_membership_by_runtime_id` |
+| `main` hosts in-process modules | `main` is listed on every topology; on worker and OCI hosts it runs no modules | Same list shape on every host | worker integration (`signed_worker_deployment_composes_ready_endpoint_into_host_route_and_drains`) |
+| `worker:<uuid>` | The worker's handshake id, `worker-<pid>-<nonce>`; containers are `container:<name>` as in Java | `runtimeId` stays opaque and joins to module status | same |
+| `scope` is null without auto-provision | `scope` is the module record's scope | A scoped module on a host without provisioning shows its scope | — |
+| A runtime list cannot fail | A store read failure is a 500 `status_unavailable` body, as `GET /platform/modules` | — | — |
+

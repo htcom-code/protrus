@@ -7,6 +7,7 @@
 use arc_swap::ArcSwap;
 use protrus_core::{
     GenerationId, ModuleId, ModuleRecord, ObservedBinding, ObservedState, Revision, RuntimeBackend,
+    RuntimeInfo, RuntimeState,
     RuntimeError,
 };
 use serde::{Deserialize, Serialize};
@@ -1328,6 +1329,10 @@ impl<C: WorkerControl + WorkerBridgeControl> WorkerRuntimeBackend<C> {
 }
 
 impl<C: WorkerControl> RuntimeBackend for WorkerRuntimeBackend<C> {
+    fn isolation_mode(&self) -> &'static str {
+        WORKER_MODE
+    }
+
     fn prepare(&self, record: &ModuleRecord) -> Result<(), RuntimeError> {
         self.mutate(record, MutationKind::Prepare, ObservedState::Preparing)
     }
@@ -1531,6 +1536,26 @@ struct ActiveProcessRuntime {
     target: Arc<dyn WorkerHttpTarget>,
     record: ModuleRecord,
     runtime_id: String,
+    since_epoch_ms: u64,
+}
+
+/// Protean's mode name for a worker-process runtime.
+pub const WORKER_MODE: &str = "worker";
+
+fn process_runtime_info(
+    runtime_id: &str,
+    record: &ModuleRecord,
+    since_epoch_ms: u64,
+    state: RuntimeState,
+) -> RuntimeInfo {
+    RuntimeInfo {
+        runtime_id: runtime_id.to_owned(),
+        mode: WORKER_MODE.into(),
+        scope: record.scope.clone(),
+        state,
+        since_epoch_ms,
+        module_ids: vec![],
+    }
 }
 
 /// Production process-backed `RuntimeBackend`. Prepare launches a host-selected worker,
@@ -1543,6 +1568,8 @@ pub struct WorkerProcessRuntimeFactory<R: WorkerProcessResolver> {
     supervisor: Arc<WorkerSupervisor>,
     proxy: Arc<WorkerHttpProxy>,
     runtimes: Mutex<BTreeMap<ProcessRuntimeKey, ActiveProcessRuntime>>,
+    /// Runtimes pulled from service and still draining, reported as `RETIRING` until stopped.
+    retiring: Mutex<BTreeMap<ProcessRuntimeKey, RuntimeInfo>>,
 }
 
 #[cfg(unix)]
@@ -1553,6 +1580,7 @@ impl<R: WorkerProcessResolver> WorkerProcessRuntimeFactory<R> {
             supervisor: Arc::new(WorkerSupervisor::default()),
             proxy,
             runtimes: Mutex::new(BTreeMap::new()),
+            retiring: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -1679,6 +1707,7 @@ impl<R: WorkerProcessResolver> RuntimeBackend for WorkerProcessRuntimeFactory<R>
                 target,
                 record: record.clone(),
                 runtime_id,
+                since_epoch_ms: protrus_core::epoch_millis_now(),
             },
         );
         Ok(())
@@ -1718,6 +1747,17 @@ impl<R: WorkerProcessResolver> RuntimeBackend for WorkerProcessRuntimeFactory<R>
             .lock()
             .map_err(|_| Self::runtime_error("worker_runtime", "runtime map lock poisoned"))?
             .remove(&Self::key(record));
+        if let (Some(runtime), Ok(mut retiring)) = (&runtime, self.retiring.lock()) {
+            retiring.insert(
+                Self::key(record),
+                process_runtime_info(
+                    &runtime.runtime_id,
+                    &runtime.record,
+                    runtime.since_epoch_ms,
+                    RuntimeState::Retiring,
+                ),
+            );
+        }
         self.proxy.remove(&record.module_id, &record.revision);
         let control_result = runtime
             .as_ref()
@@ -1732,6 +1772,9 @@ impl<R: WorkerProcessResolver> RuntimeBackend for WorkerProcessRuntimeFactory<R>
             .resolver
             .retire(record)
             .map_err(|error| Self::runtime_error("worker_retire", error));
+        if let Ok(mut retiring) = self.retiring.lock() {
+            retiring.remove(&Self::key(record));
+        }
         control_result.and(process_result).and(retire_result)
     }
 
@@ -1741,6 +1784,34 @@ impl<R: WorkerProcessResolver> RuntimeBackend for WorkerProcessRuntimeFactory<R>
             .ok()?
             .get(&Self::key(record))
             .map(|runtime| runtime.runtime_id.clone())
+    }
+
+    fn isolation_mode(&self) -> &'static str {
+        WORKER_MODE
+    }
+
+    fn runtimes(&self) -> Vec<RuntimeInfo> {
+        let mut runtimes: Vec<_> = self
+            .runtimes
+            .lock()
+            .map(|runtimes| {
+                runtimes
+                    .values()
+                    .map(|runtime| {
+                        process_runtime_info(
+                            &runtime.runtime_id,
+                            &runtime.record,
+                            runtime.since_epoch_ms,
+                            RuntimeState::Live,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Ok(retiring) = self.retiring.lock() {
+            runtimes.extend(retiring.values().cloned());
+        }
+        runtimes
     }
 }
 

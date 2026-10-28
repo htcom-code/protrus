@@ -417,12 +417,8 @@ impl AsyncWasmDeployment {
             )
             .with_data_plane_activation(activation),
         );
-        let outcomes = service
-            .reconcile_stored()
+        startup_reconcile(&service)
             .map_err(|error| format!("async Wasm startup reconcile failed: {error}"))?;
-        if let Some(error) = outcomes.into_iter().find_map(Result::err) {
-            return Err(format!("async Wasm startup activation failed: {error}"));
-        }
         Ok(Self {
             service,
             invocations,
@@ -1286,19 +1282,17 @@ impl WorkerProcessDeployment {
         })
     }
 
-    pub fn reconcile_stored(&self) -> Result<(), String> {
-        let outcomes = self
-            .service
-            .reconcile_stored()
-            .map_err(|error| error.to_string())?;
-        if let Some(error) = outcomes.into_iter().find_map(Result::err) {
-            return Err(error.to_string());
-        }
-        Ok(())
+    /// Startup recovery: redeploys the stored ACTIVE modules and returns how many came back. As
+    /// Protean's `ModulePlatform.reconcile` does, a module that fails is logged and skipped (left
+    /// DEGRADED with its reason); only a store failure stops startup.
+    pub fn reconcile_stored(&self) -> Result<usize, String> {
+        startup_reconcile(&self.service)
     }
 
     /// Protean's scope admin service over this deployment, when DB provisioning is configured.
-    pub fn scope_admin(&self) -> Result<Option<Arc<DbScopeAdmin<PostgresDbScopeProvisioner>>>, String> {
+    pub fn scope_admin(
+        &self,
+    ) -> Result<Option<Arc<DbScopeAdmin<PostgresDbScopeProvisioner>>>, String> {
         self.database_credentials
             .clone()
             .map(|credentials| DbScopeAdmin::new(credentials, self.service.clone()).map(Arc::new))
@@ -2128,6 +2122,34 @@ impl PairWatchEventSink for PairWatchTelemetry {
             }
         }
     }
+}
+
+/// Protean `ModulePlatform.reconcile`: each module failure is logged and skipped so one bad
+/// module (for example one whose scope is CLOSED) cannot keep the host from starting. The
+/// deployment service has already recorded the failed module as DEGRADED with its reason.
+fn startup_reconcile<S: ModuleStore, B: RuntimeBackend>(
+    service: &DeploymentService<S, B>,
+) -> Result<usize, String> {
+    let outcomes = service
+        .reconcile_stored()
+        .map_err(|error| error.to_string())?;
+    let total = outcomes.len();
+    let mut recovered = 0;
+    for outcome in outcomes {
+        match outcome {
+            Ok(_) => recovered += 1,
+            Err(error) => eprintln!(
+                "{{\"event\":\"protrus_reconcile_skipped\",\"error\":{}}}",
+                json_string(&error.to_string())
+            ),
+        }
+    }
+    if total > 0 {
+        eprintln!(
+            "{{\"event\":\"protrus_reconcile\",\"recovered\":{recovered},\"total\":{total}}}"
+        );
+    }
+    Ok(recovered)
 }
 
 fn json_string(value: &str) -> String {
@@ -3034,5 +3056,40 @@ mod tests {
             .reconcile_stored()
             .unwrap_err();
         assert!(error.contains("signed artifact"), "{error}");
+    }
+
+    #[test]
+    fn startup_reconcile_skips_a_failing_module_as_protean_does() {
+        let store = Store::default();
+        let failing = ModuleId::parse("host-fixture").unwrap();
+        store
+            .save(&ModuleRecord {
+                module_id: failing.clone(),
+                revision: Revision(1),
+                scope: None,
+                artifact_digest: "sha256:fixture".into(),
+                dependency_generations: vec![],
+                provided_generation: None,
+                observed_binding: None,
+                sticky_reason: None,
+                routes: vec![],
+                pending_cleanup: vec![],
+                desired_state: DesiredState::Active,
+                observed_state: ObservedState::Preparing,
+            })
+            .unwrap();
+        let service = DeploymentService::new(
+            store,
+            Backend,
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::new(vec![Arc::new(SignatureGate::new(BTreeMap::new()))]),
+        );
+
+        // Startup survives the failure; the module stays ACTIVE-desired but DEGRADED with its reason.
+        assert_eq!(startup_reconcile(&service).unwrap(), 0);
+        let record = service.module_record(&failing).unwrap().unwrap();
+        assert_eq!(record.desired_state, DesiredState::Active);
+        assert_eq!(record.observed_state, ObservedState::Degraded);
+        assert!(record.sticky_reason.is_some());
     }
 }

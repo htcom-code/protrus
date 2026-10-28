@@ -1488,9 +1488,34 @@ fn signed_worker_postgres_scope_routes_and_reuses_data_after_host_restart() {
         b"worker-db-ok".as_slice()
     );
 
+    // A CLOSED scope rejects its module on restart, but, as in Protean's reconcile, the host
+    // still starts and leaves the module DEGRADED until the scope is reopened.
+    let scopes = deployment.scope_admin().unwrap().unwrap();
+    assert_eq!(scopes.close("test").unwrap().state, ScopeState::Closed);
+    drop(scopes);
     drop(deployment);
+    let closed = WorkerProcessDeployment::from_config(config.clone()).unwrap();
+    assert_eq!(closed.reconcile_stored().unwrap(), 0);
+    let skipped = |id: &str| {
+        let record = closed
+            .service
+            .module_record(&ModuleId::parse(id).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.observed_state, ObservedState::Degraded);
+        record.sticky_reason.unwrap()
+    };
+    let library = skipped("library");
+    assert!(library.contains("is not ACTIVE"), "{library}");
+    // The dependent fails too: its library generation was never republished.
+    skipped("hello");
+    let scopes = closed.scope_admin().unwrap().unwrap();
+    assert_eq!(scopes.open("test").unwrap().state, ScopeState::Active);
+    drop(scopes);
+    drop(closed);
+
     let restarted = WorkerProcessDeployment::from_config(config).unwrap();
-    restarted.reconcile_stored().unwrap();
+    assert_eq!(restarted.reconcile_stored().unwrap(), 2);
     let credentials: serde_json::Value = serde_json::from_slice(
         &std::fs::read(directory.0.join("scope-secrets/scope-test.json")).unwrap(),
     )

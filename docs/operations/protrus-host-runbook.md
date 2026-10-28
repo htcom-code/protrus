@@ -124,6 +124,12 @@ disables its login (data kept). `destroy` drops the schema and role
 irreversibly and needs both `worker.db.allow-destroy: true` (a live key) and
 `confirm` equal to the scope name.
 
+A host restarted while a scope is CLOSED still starts. Startup skips each
+module it cannot redeploy, as Protean does, and logs a
+`protrus_reconcile_skipped` event plus a `protrus_reconcile` summary
+(`recovered`/`total`). Skipped modules stay DEGRADED with the reason in
+`/platform/modules`; reopen the scope and restart to bring them back.
+
 Every MCP tool call is authorized, as in Protean. The host binary lets reads
 (`list_modules`, `get_module`, `module_versions`, the trace tools,
 `config.list`, `config.get`, `scope_list`, `scope_get`) through as it does `GET /platform/*`, and

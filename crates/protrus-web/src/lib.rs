@@ -743,7 +743,11 @@ async fn mcp_post(
                 "mimeType": "application/json"
             }
         ]}),
-        "resources/read" => match mcp_read_resource(&*source, message.get("params")) {
+        "resources/read" => match mcp_read_resource(
+            &*source,
+            traces.as_deref().map(Arc::as_ref),
+            message.get("params"),
+        ) {
             Ok(resource) => resource,
             Err(detail) => {
                 return if notification {
@@ -858,6 +862,21 @@ async fn mcp_post(
             };
         }
     };
+    // Java lists the trace resource right after the module list.
+    if method == "resources/list"
+        && traces.is_some()
+        && let Some(resources) = result["resources"].as_array_mut()
+    {
+        resources.insert(
+            1,
+            json!({
+                "uri": "protean://traces",
+                "name": "traces",
+                "description": "Recent runtime request traces",
+                "mimeType": "application/json"
+            }),
+        );
+    }
     if method == "tools/list"
         && let Some(tools) = result["tools"].as_array_mut()
     {
@@ -1792,8 +1811,13 @@ fn mcp_list_modules(source: &dyn ControlPlaneSource) -> Result<Vec<ModuleStatus>
         .map(|records| records.into_iter().map(|record| module_status(source, record)).collect())
 }
 
+/// Java's `McpResources.read`. `protean://traces` is the trace surface's newest 50 traces, as
+/// Java's `traceStore.recent(50, null)`; it exists only where that surface is mounted.
+const MCP_TRACE_RESOURCE_LIMIT: usize = 50;
+
 fn mcp_read_resource(
     source: &dyn ControlPlaneSource,
+    traces: Option<&ConsoleStreamHub>,
     params: Option<&Value>,
 ) -> Result<Value, String> {
     let uri = params
@@ -1802,6 +1826,12 @@ fn mcp_read_resource(
         .ok_or_else(|| "resources/read: uri required".to_owned())?;
     let payload = if uri == "protean://modules" {
         serde_json::to_value(mcp_list_modules(source)?).map_err(|error| error.to_string())?
+    } else if let (true, Some(hub)) = (uri == "protean://traces", traces) {
+        serde_json::to_value(hub.traces().recent(TraceQuery {
+            limit: MCP_TRACE_RESOURCE_LIMIT,
+            ..TraceQuery::default()
+        }))
+        .map_err(|error| error.to_string())?
     } else if let Some(id) = uri
         .strip_prefix("protean://modules/")
         .and_then(|path| path.strip_suffix("/versions"))
@@ -5552,6 +5582,28 @@ mod tests {
             hub.traces().set_enabled(true);
             assert_eq!(seqs(&result), expected, "{arguments}");
         }
+        let rpc = |mut body: Value| {
+            body["jsonrpc"] = json!("2.0");
+            body["id"] = json!(1);
+            Request::post("/platform/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        hub.traces().set_enabled(false);
+        let (_, resources) = send(app(), rpc(json!({"method": "resources/list"}))).await;
+        assert_eq!(resources["result"]["resources"][1]["uri"], "protean://traces");
+        let read = || rpc(json!({"method": "resources/read", "params": {"uri": "protean://traces"}}));
+        let (_, read_back) = send(app(), read()).await;
+        let rows: Value =
+            serde_json::from_str(read_back["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 3, "a bare array, newest first");
+        assert_eq!(rows[0]["seq"], 3);
+        let (_, bare_list) = send(bare(), rpc(json!({"method": "resources/list"}))).await;
+        assert_eq!(bare_list["result"]["resources"].as_array().unwrap().len(), 1);
+        let (_, bare_read) = send(bare(), read()).await;
+        assert_eq!(bare_read["error"]["message"], "unknown resource uri");
+        hub.traces().set_enabled(true);
         let (_, counted) = call("protean.query_traces", json!({"limit": 2})).await;
         assert_eq!(counted["result"]["structuredContent"]["enabled"], true);
         assert_eq!(counted["result"]["content"][0]["text"], "2 trace(s)");

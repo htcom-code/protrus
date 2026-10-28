@@ -53,14 +53,16 @@ server→client request는 `srv:<monotonic-id>` correlation id, pending future, 
 | progress/cancel/meta | operation stage progress, cooperative cancellation registry, request/result metadata propagation |
 | logging | negotiated level과 server notification; secret redaction |
 
-현재 resources slice는 Java `McpResources`의 static `protean://modules`와 durable
-`protean://modules/{id}/versions`, `protean://modules/{id}/routes` templates를 이식한다. Java source
-resource는 server-side Java source file map을 반환하지만 Protrus artifact의 `component.wasm`는 source로
-역변환할 수 없고 그 의미를 갖지 않는다. 따라서 `.../source`는 **non-parity**로 공개하지 않는다. Trace
-resource도 MCP source에 `TraceStore` snapshot authority가 주입되는 시점까지 공개하지 않는다. 사용자 영향은
-MCP client가 source/traces 대신 기존 `/platform` diagnostics surface를 사용해야 한다는 점이며, 이후 노출은
-source authority·snapshot size limit·authorization 검증을 포함한 별도 contract test를 전제로 한다. trace store는
-§4.2 도구로 MCP에 닿았지만 `protean://traces` resource는 아직 이 조건(크기 제한 계약)을 채우지 않아 공개하지 않는다.
+현재 resources slice는 Java `McpResources`의 static `protean://modules`·`protean://traces`와 durable
+`protean://modules/{id}/versions`, `protean://modules/{id}/routes` templates를 이식한다. `protean://traces`는 Java
+`traceStore.recent(50, null)`처럼 최신 50건의 bare array이고, §4.2 도구와 같은 trace surface를 읽으므로
+`with_trace_surface`가 붙은 router에서만 list·read된다.
+
+Protrus는 라이브러리다. 어떤 표면을 공개할지는 소비자가 정하며(MCP 자체가 `mcp.enabled` opt-in이고 인증·권한은
+host의 `ControlAuthorizer`), 라이브러리는 Java가 가진 기능을 전부 제공한다. 기능을 빼는 사유는 기술적 불가나
+원칙 위반뿐이고, 일이 크면 제외가 아니라 순차 구현이다. Java source resource(`.../source`)는 server-side Java
+source file map인데 Protrus artifact의 `component.wasm`은 source로 역변환할 수 없어 그 의미가 성립하지 않는다 —
+이것이 유일한 **non-parity** resource다. MCP client는 artifact 내용을 deploy 때 보낸 signed artifact로 확인한다.
 
 ### 4.1 module tools
 
@@ -133,22 +135,20 @@ trace surface가 붙었을 때만(`with_trace_surface`) `tools/list`에 넣는�
 `UNKNOWN_TOOL`이다. 읽을 store가 없는데 늘 빈 결과를 내는 도구를 공개하지 않기 위한 선택이며, `config.*`가 설정
 레지스트리 유무를 따르는 것과 같은 규칙이다.
 
-### 4.3 등록하지 않는 Java 도구
+### 4.3 아직 구현하지 않은 Java 도구
 
-Java `McpConfiguration`의 아래 도구는 Rust 플랫폼에 같은 개념이나 그 개념을 노출하는 control-plane 표면이 없어
-등록하지 않는다. 이름을 비워 두는 것이 계약이다 — 호출하면 `UNKNOWN_TOOL`이고, 같은 이름의 대체 의미로 공개하지
-않는다(AGENTS 4). 각 행의 "노출 조건"이 채워질 때 별도 contract와 함께 연다.
+Java `McpConfiguration`의 아래 도구는 아직 Rust에 없다. 제외 결정이 아니라 **순차 구현 대상**이다(§4 원칙).
+구현 전까지 호출하면 `UNKNOWN_TOOL`이고, 같은 이름에 다른 의미를 임시로 붙이지 않는다(AGENTS 4).
 
-| Java 도구 | Java 의미 | Rust 현황 | 노출 조건 |
+| Java 도구 | Java 의미 | Rust 현황 | 구현에 필요한 것 |
 | --- | --- | --- | --- |
-| `protean.deploy_shared_lib`, `list_shared_libs`, `get_shared_lib`, `remove_shared_lib` | `SharedLibStore`에 native jar(Base64)를 올리고 parent-tier ClassLoader generation을 게시 | jar·parent ClassLoader가 없다. 공유 코드는 WIT package/interface와 library module generation으로 대체한다([12](12-protean-parity-matrix.md) "shared-lib generation: 이식(ABI로 대체)", "LIBRARY typed sharing: 대체"). core의 `GenerationRegistry`는 in-process 의존 추적이며 바이트 저장소·게시 API가 아니다. REST `/platform/shared-libs`도 없다 | 서명된 library artifact 게시 계약이 생기면 그 계약 위에 새 도구로 설계한다. jar 업로드 의미로는 열지 않는다 |
-| `protean.scope_list`, `scope_get`, `scope_create`, `scope_open`, `scope_close`, `scope_detach`, `scope_destroy` | `ScopeAdminService`(auto-provision 켜짐)의 scope CRUD. 꺼져 있으면 `STATE_CONFLICT` | DB scope는 이식 대상이지만([29](29-db-scope-provisioning-contract.md)) host 라이브러리 연산 `open/detach/destroy_database_scope`만 있다. `ScopeView{name, state, dialectId, modules}` 목록·조회, `create`·`close` 의미, REST `/platform/scopes`가 없고, 이 연산은 `protrus-web`의 `ControlPlaneSource`에서 닿지 않는다 | 설계 29가 미룬 `/platform/scopes` REST 계약(상태 모델·destroy 확인·권한)을 먼저 정하고, MCP는 그 위에 같은 이름으로 붙인다 |
-| `protean.list_runtimes` | `ModulePlatform.runtimes()`: runtime별 `runtimeId·mode·scope·state(LIVE/RETIRING)·sinceEpochMs·moduleIds`, 아무 module도 없는 warm runtime 포함 | module별 `runtime_id`만 있다(`ModuleStatus.runtimeId`). runtime 목록·상태·시작 시각을 가진 registry와 REST `GET /platform/runtimes`가 없다([08](08-control-plane-contract.md)에는 계획만 있다) | backend가 runtime registry를 노출하면 REST와 함께 연다. 활성 module을 `runtimeId`로 묶어 흉내 내지 않는다 — 빈 runtime과 RETIRING을 보여 주는 것이 Java 도구의 목적이라 그 근사는 틀린 답이다 |
-| `protean.get_module_source` | 서버의 Java source file map | `component.wasm`은 source로 역변환되지 않는다 | §4 resources의 `.../source`와 같은 이유로 공개하지 않는다 |
+| `protean.scope_list`, `scope_get`, `scope_create`, `scope_open`, `scope_close`, `scope_detach`, `scope_destroy` | `ScopeAdminService`(auto-provision 켜짐)의 scope CRUD. 꺼져 있으면 `STATE_CONFLICT` | host 라이브러리 연산 `open/detach/destroy_database_scope`만 있다([29](29-db-scope-provisioning-contract.md)). `ScopeView{name, state, dialectId, modules}` 목록·조회, `create`·`close`, REST `/platform/scopes`가 없고, 이 연산은 `protrus-web`의 `ControlPlaneSource`에서 닿지 않는다 | Java `ScopeAdminController`·`ScopeAdminService` 대조 → scope 상태 모델과 `/platform/scopes` REST → 같은 서비스 위에 MCP 7종 |
+| `protean.list_runtimes` | `ModulePlatform.runtimes()`: runtime별 `runtimeId·mode·scope·state(LIVE/RETIRING)·sinceEpochMs·moduleIds`, module 없는 warm runtime 포함 | module별 `runtime_id`만 있다. runtime 목록·상태·시작 시각을 가진 registry와 `GET /platform/runtimes`가 없다 | backend별 runtime registry(worker·OCI pair·in-process) → REST → MCP. 활성 module을 `runtimeId`로 묶은 근사로 대신하지 않는다 — 빈 runtime과 RETIRING이 이 도구의 목적이다 |
+| `protean.deploy_shared_lib`, `list_shared_libs`, `get_shared_lib`, `remove_shared_lib` | `SharedLibStore`에 native jar를 올려 parent-tier generation 게시 | jar·parent ClassLoader 대신 library module generation이 있다([12](12-protean-parity-matrix.md) "이식(ABI로 대체)"). core `GenerationRegistry`는 의존 추적만 하고 게시 저장소·API가 없다 | 대체 개념(서명된 library artifact의 generation 게시·조회·제거)의 저장소와 REST를 설계하고, 도구는 그 의미로 같은 이름에 붙인다. 입력은 jar가 아니라 signed artifact — deploy와 같은 non-parity |
+| `protean.get_module_source` | 서버의 Java source file map | — | 기술적 불가(§4 `.../source`). 유일한 제외 |
 
-사용자 영향: 이 도구를 쓰던 agent는 Rust host에서 `UNKNOWN_TOOL`을 받는다. migration은 shared-lib는 library module
-배포(`deploy_module`), runtime 배치는 `list_modules`의 `runtimeId`, scope 운영은 host 라이브러리 연산으로 대신한다.
-검증 조건: `tools/list`에 위 이름이 없고 호출이 `UNKNOWN_TOOL`인 것 — 노출할 때는 그 계약 test가 이 행을 대체한다.
+검증 조건: 구현 전에는 `tools/list`에 위 이름이 없고 호출이 `UNKNOWN_TOOL`이다. 각 도구를 구현할 때 그 계약
+test가 해당 행을 대체한다.
 
 `create-module` prompt는 Java controller/source input이 아니라 complete signed artifact deployment envelope을
 안내한다. 이는 Protrus가 서버 컴파일이나 서버 서명을 제공하지 않는 [12 parity 결정](12-protean-parity-matrix.md)의

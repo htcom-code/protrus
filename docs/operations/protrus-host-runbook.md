@@ -99,22 +99,36 @@ argument names are Protean's: the module tools `protean.list_modules`,
 `get_module`, `module_versions`, `deploy_module`, `update_module`,
 `patch_module`, `reload_module_resources`, `rollback_module`,
 `uninstall_module`, `approve_module`, `reject_module` (a module is named by
-`id`), the trace tools `protean.query_traces` and `protean.module_metrics`, and
-`config.list`, `config.get`, `config.set`.
+`id`), the trace tools `protean.query_traces` and `protean.module_metrics`,
+`config.list`, `config.get`, `config.set`, and the scope tools
+`protean.scope_list`, `scope_get`, `scope_create`, `scope_open`,
+`scope_close`, `scope_detach`, `scope_destroy` (a scope is named by `name`).
 `deploy_module` and `update_module` take the same signed artifact envelope as
 `POST /platform/modules`; `patch_module` and `reload_module_resources` take
 `id` plus the `PATCH /platform/modules/{id}` body, signed candidate included;
 `rollback_module`'s `version` is the revision number that `get_module` reports
 as `version`. The trace tools and the `protean://traces` resource (newest 50
 traces) read the same ring and metrics as `/platform/traces*`, so the
-`trace.*` keys govern both. Protean's scope, `list_runtimes`, and shared-lib
-tools are not implemented yet (design 17 §4.3) and return `UNKNOWN_TOOL`
-until they are; `get_module_source` has no Wasm equivalent.
+`trace.*` keys govern both. Protean's `list_runtimes` and shared-lib tools are
+not implemented yet (design 17 §4.4) and return `UNKNOWN_TOOL` until they are;
+`get_module_source` has no Wasm equivalent.
+
+The scope tools and `/platform/scopes` manage DB scopes when the bootstrap
+has `database_provisioning` (Protrus's auto-provision; design 29). The REST
+routes are mounted only then; the tools are always listed and answer
+`STATE_CONFLICT` without it. Known scopes are the bootstrap `allowed_scopes`
+plus any created through the API, recorded under `<state_root>/scopes/`. A
+module deploys only to a known ACTIVE scope: `close` stops new deploys,
+`open` or `create` reactivates, `detach` undeploys the scope's modules and
+disables its login (data kept). `destroy` drops the schema and role
+irreversibly and needs both `worker.db.allow-destroy: true` (a live key) and
+`confirm` equal to the scope name.
 
 Every MCP tool call is authorized, as in Protean. The host binary lets reads
 (`list_modules`, `get_module`, `module_versions`, the trace tools,
-`config.list`, `config.get`) through as it does `GET /platform/*`, and
-requires the configured identity (or local stdio) for every change. An
+`config.list`, `config.get`, `scope_list`, `scope_get`) through as it does `GET /platform/*`, and
+requires the configured identity (or local stdio) for every change, including
+`/platform/scopes` changes. An
 embedder that wants a different policy supplies its own `ControlAuthorizer`,
 which receives the action and the target module id.
 

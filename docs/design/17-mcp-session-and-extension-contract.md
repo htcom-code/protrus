@@ -9,7 +9,7 @@ observability이고 replay id를 쓰지 않는다. MCP session은 client-specifi
 Protean source/test parity의 최소 transport 근거는 `POST /platform/mcp` JSON-RPC와 protocol version
 `2025-11-25` initialize 응답이다. `protean.mcp.enabled` 기본값은 off이며, 비활성 상태에서는 dispatcher
 bean과 endpoint를 함께 노출하지 않는다. 따라서 Protrus도 `/platform/mcp` 외 namespace나 활성화 기본값을
-임의로 추가하지 않는다. 현재 adapter slice는 이 transport boundary, stateless POST, single read-only tool,
+임의로 추가하지 않는다. 현재 adapter slice는 이 transport boundary, stateless POST, module tools(§4.1),
 resources/prompts catalog까지만 다룬다. Rust에서는 `router_with_mcp(source, true)`로만 opt-in하며, 기존
 `router(source)`는 endpoint를 등록하지 않는다. host 바이너리는 모든 `execution_mode`에서 부트스트랩
 `config` map의 `mcp.enabled`/`mcp.stdio`(Protean과 같은 key, 기본 off)로 이를 켠다. tool 이름은 Protean과 같은
@@ -60,6 +60,43 @@ resource는 server-side Java source file map을 반환하지만 Protrus artifact
 resource도 MCP source에 `TraceStore` snapshot authority가 주입되는 시점까지 공개하지 않는다. 사용자 영향은
 MCP client가 source/traces 대신 기존 `/platform` diagnostics surface를 사용해야 한다는 점이며, 이후 노출은
 source authority·snapshot size limit·authorization 검증을 포함한 별도 contract test를 전제로 한다.
+
+### 4.1 module tools
+
+Protean `mcp/tools`의 module 도구를 같은 이름·인자 이름으로 이식한다. 대상 module은 Java처럼 `id`로 받는다.
+
+| tool | 인자 | 결과 | 권한(problem `action`) |
+| --- | --- | --- | --- |
+| `protean.list_modules` | — | `{modules}` | 검사 없음 (`READ`) |
+| `protean.get_module` | `id` | ModuleStatus | 검사 없음 (`READ`) |
+| `protean.module_versions` | `id` | `{versions}` | 검사 없음 (`READ`) |
+| `protean.deploy_module` | signed artifact envelope | ModuleStatus | `Deploy` (`DEPLOY`) |
+| `protean.update_module` | signed artifact envelope | ModuleStatus | `Deploy` (`UPDATE`) |
+| `protean.rollback_module` | `id`, `version` | ModuleStatus | `Rollback` (`UPDATE`) |
+| `protean.uninstall_module` | `id` | text | `Uninstall` (`DELETE`) |
+| `protean.approve_module` | `id`, `approver` | ModuleStatus | `Approve` (`APPROVE`) |
+| `protean.reject_module` | `id`, `approver` | text | `Reject` (`APPROVE`) |
+
+오류는 Java `McpDispatcher`의 세 갈래를 따른다. 필수 인자가 없거나 비어 있으면(absent·null·blank가 같은
+경우) JSON-RPC `-32602` `[INVALID_ARGUMENT] <tool>: <field> is required`와 `error.data` problem을 낸다.
+권한 거부는 tool result `PERMISSION_DENIED` problem(`action`, `tool` 확장), 대상이 없으면
+`MODULE_NOT_FOUND` problem(`moduleId` 확장)이다. 그 밖의 도메인 실패는 code 없는 `isError` text다.
+get·versions·update·uninstall은 Java처럼 실행 전에 존재를 확인하고, approve·reject·rollback은 domain 실패로
+돌려준다. module id 형식이 틀리면 Java에서 조회가 비는 것과 같게 `MODULE_NOT_FOUND`로 답한다.
+
+**non-parity**
+
+| 항목 | Protean | Protrus | 사용자 영향·migration |
+| --- | --- | --- | --- |
+| deploy/update 입력 | `files[]` 또는 `manifest` source | REST `POST`/`PUT /platform/modules`와 같은 signed artifact envelope | 서버 컴파일·서명이 없다는 [12](12-protean-parity-matrix.md) 결정의 연장. agent는 서명된 artifact를 만들어 보낸다 |
+| rollback `version` | history의 version label | revision 번호(문자열·숫자). `get_module`·`module_versions`의 `version`이 그 값 | REST `?version=`과 같다. 숫자가 아니면 `INVALID_ARGUMENT` |
+| `module_versions` 항목 | `ModuleVersion{seq, version, savedAtMillis, desiredState}` | REST `/versions`와 같은 ModuleStatus | `version`·`desiredState`는 같은 이름. `seq`·`savedAtMillis`는 store가 시각을 기록하지 않아 없다 |
+| READ 권한 | authorizer가 `READ`를 판정 | `ControlAction`에 read가 없어 검사하지 않음 | REST GET과 같다. read 권한 분리는 host authz 설계 때 함께 다룬다 |
+| update 권한 | `UPDATE` | `ControlAction::Deploy`(REST `PUT`과 같음). problem의 `action`은 Java 이름 `UPDATE` | 거부 사유 문자열은 같다 |
+
+이 PR 이전의 `protean.uninstall_module`은 `module_id`를 받았다. Java와 같게 `id`로 바꿨으며 `module_id`는
+별칭으로 남기지 않는다(AGENTS 4). `patch_module`, `reload_module_resources`, `query_traces`, `module_metrics`,
+shared-lib·scope·runtime 도구는 아직 등록하지 않는다.
 
 `create-module` prompt는 Java controller/source input이 아니라 complete signed artifact deployment envelope을
 안내한다. 이는 Protrus가 서버 컴파일이나 서버 서명을 제공하지 않는 [12 parity 결정](12-protean-parity-matrix.md)의

@@ -111,6 +111,13 @@ traces) read the same ring and metrics as `/platform/traces*`, so the
 tools are not implemented yet (design 17 §4.3) and return `UNKNOWN_TOOL`
 until they are; `get_module_source` has no Wasm equivalent.
 
+Every MCP tool call is authorized, as in Protean. The host binary lets reads
+(`list_modules`, `get_module`, `module_versions`, the trace tools,
+`config.list`, `config.get`) through as it does `GET /platform/*`, and
+requires the configured identity (or local stdio) for every change. An
+embedder that wants a different policy supplies its own `ControlAuthorizer`,
+which receives the action and the target module id.
+
 ## Request traces
 
 Every `execution_mode` serves Protean's trace surface: `GET /platform/traces`

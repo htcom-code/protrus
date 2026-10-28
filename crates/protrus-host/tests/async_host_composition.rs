@@ -541,6 +541,7 @@ impl protrus_web::ControlAuthorizer for AllowAll {
         &self,
         _: Option<&protrus_web::AuthenticatedPrincipal>,
         _: protrus_web::ControlAction,
+        _: Option<&str>,
     ) -> Result<(), String> {
         Ok(())
     }

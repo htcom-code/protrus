@@ -366,13 +366,17 @@ impl HostControlAuthorizer {
     }
 }
 
+/// The host binary's policy: reads are as open over MCP as `GET /platform/*` is over REST, and
+/// every change needs the configured identity (or local stdio).
 impl ControlAuthorizer for HostControlAuthorizer {
     fn authorize(
         &self,
         principal: Option<&AuthenticatedPrincipal>,
-        _action: ControlAction,
+        action: ControlAction,
+        _module_id: Option<&str>,
     ) -> Result<(), String> {
-        if principal.is_some_and(|principal| {
+        if action == ControlAction::Read
+            || principal.is_some_and(|principal| {
             principal.0 == "stdio-local" || self.principal.as_deref() == Some(&principal.0)
         }) {
             Ok(())

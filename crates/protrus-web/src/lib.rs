@@ -133,9 +133,16 @@ impl<
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthenticatedPrincipal(pub String);
 
+/// What a control-plane call does, so the embedding host can decide who may do it. Protean's
+/// `ModuleAction` has the same axis; Rust keeps rollback and reject as their own actions, and MCP
+/// reports each under Java's name (`UPDATE`, `APPROVE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlAction {
+    /// Reading module, trace, or configuration state over MCP (Protean's `READ`).
+    Read,
     Deploy,
+    /// Replacing an existing module: `PUT`, `PATCH`, reload-resources (Protean's `UPDATE`).
+    Update,
     Uninstall,
     Approve,
     Reject,
@@ -144,11 +151,15 @@ pub enum ControlAction {
     Configure,
 }
 
+/// Protean's `ModuleActionAuthorizer`: the host's policy, asked before every control command and
+/// every MCP tool call. `module_id` is the target as the caller named it (MCP's `id` argument, as
+/// Java's `McpTool.targetModuleId`), or `None` when the call names no module.
 pub trait ControlAuthorizer: Send + Sync {
     fn authorize(
         &self,
         principal: Option<&AuthenticatedPrincipal>,
         action: ControlAction,
+        module_id: Option<&str>,
     ) -> Result<(), String>;
 }
 
@@ -158,6 +169,7 @@ impl ControlAuthorizer for PermissiveControlAuthorizer {
         &self,
         _principal: Option<&AuthenticatedPrincipal>,
         _action: ControlAction,
+        _module_id: Option<&str>,
     ) -> Result<(), String> {
         Ok(())
     }
@@ -165,6 +177,8 @@ impl ControlAuthorizer for PermissiveControlAuthorizer {
 
 enum ControlCommand {
     Deploy(protrus_gate::DeployRequest),
+    /// A deploy that replaces an existing module, authorized as `Update`.
+    Update(protrus_gate::DeployRequest),
     Uninstall(ModuleId),
     Approve { id: ModuleId, approver: String },
     Reject { id: ModuleId, approver: String },
@@ -181,10 +195,20 @@ impl ControlCommand {
     fn action(&self) -> ControlAction {
         match self {
             Self::Deploy(_) => ControlAction::Deploy,
+            Self::Update(_) => ControlAction::Update,
             Self::Uninstall(_) => ControlAction::Uninstall,
             Self::Approve { .. } => ControlAction::Approve,
             Self::Reject { .. } => ControlAction::Reject,
             Self::Rollback { .. } => ControlAction::Rollback,
+        }
+    }
+    fn module_id(&self) -> &ModuleId {
+        match self {
+            Self::Deploy(request) | Self::Update(request) => &request.record.module_id,
+            Self::Uninstall(id)
+            | Self::Approve { id, .. }
+            | Self::Reject { id, .. }
+            | Self::Rollback { id, .. } => id,
         }
     }
 }
@@ -195,7 +219,7 @@ fn dispatch_control_command(
     principal: Option<&AuthenticatedPrincipal>,
     command: ControlCommand,
 ) -> Result<ControlCommandResult, String> {
-    authorizer.authorize(principal, command.action())?;
+    authorizer.authorize(principal, command.action(), Some(command.module_id().as_str()))?;
     execute_control_command(source, command)
 }
 
@@ -206,7 +230,9 @@ fn execute_control_command(
     command: ControlCommand,
 ) -> Result<ControlCommandResult, String> {
     match command {
-        ControlCommand::Deploy(request) => source.deploy(request).map(ControlCommandResult::Module),
+        ControlCommand::Deploy(request) | ControlCommand::Update(request) => {
+            source.deploy(request).map(ControlCommandResult::Module)
+        }
         ControlCommand::Uninstall(id) => {
             source.uninstall(&id)?;
             Ok(ControlCommandResult::Uninstalled)
@@ -690,19 +716,19 @@ async fn mcp_post(
     {
         return mcp_problem(version);
     }
-    if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Json(jsonrpc_error(
-            message.get("id").cloned().unwrap_or(Value::Null),
-            -32600,
-            "invalid request",
-        ))
-        .into_response();
-    }
+    // Java's dispatcher reads `id` and `method` only; it does not check the `jsonrpc` member.
     let id = message.get("id").cloned().unwrap_or(Value::Null);
     let notification = message.get("id").is_none() || message["id"].is_null();
-    let method = message.get("method").and_then(Value::as_str);
-    let Some(method) = method else {
-        return Json(jsonrpc_error(id, -32600, "invalid request")).into_response();
+    let protocol_error = |code: &str, detail: &str| {
+        if notification {
+            StatusCode::ACCEPTED.into_response()
+        } else {
+            Json(mcp_protocol_problem(id.clone(), code, detail)).into_response()
+        }
+    };
+    let method = message.get("method").and_then(jackson_text);
+    let Some(method) = method.as_deref() else {
+        return protocol_error("MALFORMED_REQUEST", "malformed request: missing method");
     };
     if let Some(session_id) = session_id.as_deref()
         && method != "initialize"
@@ -749,13 +775,7 @@ async fn mcp_post(
             message.get("params"),
         ) {
             Ok(resource) => resource,
-            Err(detail) => {
-                return if notification {
-                    StatusCode::ACCEPTED.into_response()
-                } else {
-                    Json(jsonrpc_error(id, -32602, &detail)).into_response()
-                };
-            }
+            Err((code, detail)) => return protocol_error(code, &detail),
         },
         "prompts/list" => json!({"prompts": [{
             "name": "create-module",
@@ -768,13 +788,7 @@ async fn mcp_post(
         }]}),
         "prompts/get" => match mcp_create_module_prompt(message.get("params")) {
             Ok(prompt) => prompt,
-            Err(detail) => {
-                return if notification {
-                    StatusCode::ACCEPTED.into_response()
-                } else {
-                    Json(jsonrpc_error(id, -32602, &detail)).into_response()
-                };
-            }
+            Err(detail) => return protocol_error("INVALID_ARGUMENT", &detail),
         },
         "tools/list" => json!({"tools": mcp_module_tools()}),
         "tools/call"
@@ -784,20 +798,12 @@ async fn mcp_post(
                     .and_then(Value::as_str)
                     .is_some_and(|name| MCP_TRACE_TOOLS.contains(&name)) =>
         {
-            let arguments = message.pointer("/params/arguments");
-            if arguments.is_some_and(|arguments| !arguments.is_null() && !arguments.is_object()) {
-                return if notification {
-                    StatusCode::ACCEPTED.into_response()
-                } else {
-                    Json(mcp_protocol_problem(id, "INVALID_ARGUMENT", "invalid tool arguments"))
-                        .into_response()
-                };
-            }
-            mcp_trace_call(
-                traces.as_ref().expect("guarded by the match arm"),
-                message["params"]["name"].as_str().unwrap_or_default(),
-                arguments,
-            )
+            let arguments = message.pointer("/params/arguments").filter(|arguments| !arguments.is_null());
+            let name = message["params"]["name"].as_str().unwrap_or_default();
+            mcp_authorize(&*authorizer, principal.as_ref().map(|principal| &principal.0), name, arguments)
+                .unwrap_or_else(|| {
+                    mcp_trace_call(traces.as_ref().expect("guarded by the match arm"), name, arguments)
+                })
         }
         "tools/call"
             if config.is_some()
@@ -806,14 +812,7 @@ async fn mcp_post(
                     Some("config.list" | "config.get" | "config.set")
                 ) =>
         {
-            let arguments = message.pointer("/params/arguments");
-            if arguments.is_some_and(|arguments| !arguments.is_null() && !arguments.is_object()) {
-                return if notification {
-                    StatusCode::ACCEPTED.into_response()
-                } else {
-                    Json(jsonrpc_error(id, -32602, "invalid tool arguments")).into_response()
-                };
-            }
+            let arguments = message.pointer("/params/arguments").filter(|arguments| !arguments.is_null());
             mcp_config_call(
                 config.as_ref().expect("guarded by the match arm"),
                 &*authorizer,
@@ -823,29 +822,22 @@ async fn mcp_post(
             )
         }
         "tools/call" => {
-            let protocol_problem = |code: &str, detail: &str| {
-                if notification {
-                    StatusCode::ACCEPTED.into_response()
-                } else {
-                    Json(mcp_protocol_problem(id.clone(), code, detail)).into_response()
-                }
-            };
+            let protocol_problem = protocol_error;
             let Some(name) = message.pointer("/params/name").and_then(Value::as_str) else {
                 return protocol_problem("INVALID_ARGUMENT", "tools/call: name required");
             };
             if !MCP_MODULE_TOOLS.contains(&name) {
                 return protocol_problem("UNKNOWN_TOOL", &format!("unknown tool: {name}"));
             }
-            let arguments = message.pointer("/params/arguments");
-            if arguments.is_some_and(|arguments| !arguments.is_null() && !arguments.is_object()) {
-                return protocol_problem("INVALID_ARGUMENT", "invalid tool arguments");
-            }
+            // Java substitutes `{}` for absent or null arguments and reads fields from whatever
+            // else arrives, so a non-object simply has none of them.
+            let arguments = message.pointer("/params/arguments").filter(|arguments| !arguments.is_null());
             match mcp_module_call(
                 &*source,
                 &*authorizer,
                 principal.as_ref().map(|principal| &principal.0),
                 name,
-                arguments.filter(|arguments| !arguments.is_null()),
+                arguments,
             ) {
                 Ok(result) => result,
                 Err(detail) => return protocol_problem("INVALID_ARGUMENT", &detail),
@@ -854,13 +846,7 @@ async fn mcp_post(
         method if method.starts_with("notifications/") => {
             return StatusCode::ACCEPTED.into_response();
         }
-        _ => {
-            return if notification {
-                StatusCode::ACCEPTED.into_response()
-            } else {
-                Json(jsonrpc_error(id, -32601, "method not found")).into_response()
-            };
-        }
+        _ => return protocol_error("METHOD_NOT_FOUND", &format!("method not found: {method}")),
     };
     // Java lists the trace resource right after the module list.
     if method == "resources/list"
@@ -1057,6 +1043,9 @@ fn mcp_config_call(
     name: &str,
     arguments: Option<&Value>,
 ) -> Value {
+    if let Some(denied) = mcp_authorize(authorizer, principal, name, arguments) {
+        return denied;
+    }
     match name {
         "config.list" => {
             let configs = service.list();
@@ -1066,11 +1055,8 @@ fn mcp_config_call(
             )
         }
         "config.get" => {
-            let key = arguments
-                .and_then(|arguments| arguments.get("key"))
-                .and_then(Value::as_str)
-                .filter(|key| !key.trim().is_empty());
-            let Some(key) = key else {
+            let key = mcp_optional(arguments, "key");
+            let Some(key) = key.as_deref() else {
                 return mcp_tool_problem("INVALID_ARGUMENT", "'key' is required", json!({}));
             };
             match service.get(key) {
@@ -1096,13 +1082,6 @@ fn mcp_config_call(
                     json!({}),
                 );
             };
-            if let Err(reason) = authorizer.authorize(principal, ControlAction::Configure) {
-                return mcp_tool_problem(
-                    "PERMISSION_DENIED",
-                    &reason,
-                    json!({"action": "CUSTOM", "tool": name}),
-                );
-            }
             // Java audits MCP changes as `mcp:<principal|anonymous>`.
             let actor = format!(
                 "mcp:{}",
@@ -1145,14 +1124,35 @@ fn mcp_tool_ok(text: String, structured: Value) -> Value {
     })
 }
 
+/// Java's `ErrorCode` table for the codes this adapter raises: the JSON-RPC code a protocol error
+/// carries (`None` when the code only appears in tool results) and the fixed problem title.
+fn mcp_error_code(code: &str) -> (Option<i32>, &'static str) {
+    match code {
+        "MALFORMED_REQUEST" => (Some(-32600), "Malformed JSON-RPC request"),
+        "INVALID_ARGUMENT" => (Some(-32602), "Invalid argument"),
+        "UNKNOWN_TOOL" => (Some(-32602), "Unknown tool"),
+        "METHOD_NOT_FOUND" => (Some(-32601), "Method not found"),
+        "MODULE_NOT_FOUND" => (None, "Module not found"),
+        "PERMISSION_DENIED" => (None, "Permission denied"),
+        "STATE_CONFLICT" => (None, "State conflict"),
+        _ => (Some(-32603), "Internal error"),
+    }
+}
+
+/// Jackson's `asText(null)`: a scalar's text, `""` for an object or array, `None` for null.
+fn jackson_text(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::String(text) => Some(text.clone()),
+        Value::Number(_) | Value::Bool(_) => Some(value.to_string()),
+        Value::Array(_) | Value::Object(_) => Some(String::new()),
+    }
+}
+
 /// A stable-code tool error: Java's `McpToolResult.error(code, detail)`, whose RFC 9457 problem
 /// becomes `structuredContent` and whose text carries the `[CODE]` prefix.
 fn mcp_tool_problem(code: &str, detail: &str, extensions: Value) -> Value {
-    let title = match code {
-        "PERMISSION_DENIED" => "Permission denied",
-        "MODULE_NOT_FOUND" => "Module not found",
-        _ => "Invalid argument",
-    };
+    let (_, title) = mcp_error_code(code);
     let mut problem = json!({
         "type": format!("urn:protean:error:{}", code.to_ascii_lowercase().replace('_', "-")),
         "title": title,
@@ -1182,12 +1182,9 @@ fn mcp_tool_error(text: &str) -> Value {
 /// A protocol-level failure: Java's `McpDispatcher.error` for an `McpException` with a stable
 /// code, whose problem becomes `error.data` and whose message carries the `[CODE]` prefix.
 fn mcp_protocol_problem(id: Value, code: &str, detail: &str) -> Value {
-    let title = match code {
-        "UNKNOWN_TOOL" => "Unknown tool",
-        _ => "Invalid argument",
-    };
+    let (rpc_code, title) = mcp_error_code(code);
     json!({"jsonrpc": "2.0", "id": id, "error": {
-        "code": -32602,
+        "code": rpc_code.unwrap_or(-32603),
         "message": format!("[{code}] {detail}"),
         "data": {
             "type": format!("urn:protean:error:{}", code.to_ascii_lowercase().replace('_', "-")),
@@ -1299,9 +1296,29 @@ fn mcp_module_tools() -> Vec<Value> {
         json!({
             "name": "protean.list_modules",
             "title": "List Modules",
-            "description": "Retrieves the status list of deployed modules.",
-            "inputSchema": {"type": "object", "properties": {}},
-            "outputSchema": {"type": "object", "properties": {"modules": {"type": "array", "items": status}}, "required": ["modules"]},
+            "description": "Retrieves the status list of deployed (ACTIVE) modules (id, version, status, isolation mode). Filter with query/mode/trustTier and page with limit/cursor (all optional).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Partial match on id or controllerFqcn (case-insensitive). All if omitted"},
+                    "mode": {"type": "string", "description": "Exact match on isolation mode (in-process|worker|container). All if omitted"},
+                    "trustTier": {
+                        "type": "string",
+                        "description": "Trust tier to keep (case-insensitive). An unrecognized value is rejected, not answered with an empty list. All if omitted",
+                        "enum": ["TRUSTED", "UNTRUSTED"]
+                    },
+                    "limit": {"type": "integer", "description": format!("Maximum number to return (default {MCP_LIST_DEFAULT_LIMIT}, max {MCP_LIST_MAX_LIMIT}, 0 = all/unbounded)")},
+                    "cursor": {"type": "string", "description": "nextCursor from the previous response (continuation). From the start if omitted"}
+                }
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "modules": {"type": "array", "items": status},
+                    "nextCursor": {"type": "string", "description": "Cursor for the next page (absent on the last page)"}
+                },
+                "required": ["modules"]
+            },
             "annotations": {"readOnlyHint": true}
         }),
         json!({
@@ -1395,12 +1412,7 @@ fn mcp_module_tools() -> Vec<Value> {
 /// Java's `ToolArgs.require`: absent, null, and blank are one case. Scalars read as their text,
 /// as Jackson's `asText` does.
 fn mcp_required(arguments: Option<&Value>, tool: &str, field: &str) -> Result<String, String> {
-    let text = match arguments.and_then(|arguments| arguments.get(field)) {
-        Some(Value::String(text)) => Some(text.clone()),
-        Some(Value::Number(number)) => Some(number.to_string()),
-        Some(Value::Bool(flag)) => Some(flag.to_string()),
-        _ => None,
-    };
+    let text = arguments.and_then(|arguments| arguments.get(field)).and_then(jackson_text);
     text.filter(|text| !text.trim().is_empty())
         .ok_or_else(|| format!("{tool}: {field} is required"))
 }
@@ -1455,8 +1467,8 @@ fn mcp_patch_failure(tool: &str, id: &str, failure: PatchFailure) -> Value {
 }
 
 const MCP_TRACE_TOOLS: [&str; 2] = ["protean.query_traces", "protean.module_metrics"];
-const MCP_TRACE_DEFAULT_LIMIT: i64 = 50;
-const MCP_TRACE_MAX_LIMIT: i64 = 500;
+const MCP_TRACE_DEFAULT_LIMIT: i32 = 50;
+const MCP_TRACE_MAX_LIMIT: i32 = 500;
 
 /// Protean's `QueryTracesTool` and `ModuleMetricsTool`, listed only where the trace surface is
 /// mounted (Java always has a `TraceStore`; a Rust router without one has nothing to read).
@@ -1544,14 +1556,31 @@ fn mcp_trace_tools() -> [Value; 2] {
     ]
 }
 
-/// Runs a trace tool. Both are reads, which Rust does not authorize (§4.1), and neither has a
-/// required argument, so every outcome is a tool result.
+/// Jackson's `asLong` for a field Java reads only when `isNumber()`: an integer converts as Java's
+/// `(long)` cast does (wrapping past 64 bits), a fraction truncates toward zero, anything else is
+/// unset.
+fn jackson_long(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_u64().map(|value| value as i64))
+        .or_else(|| value.as_f64().map(|value| value as i64))
+}
+
+/// Jackson's `asInt` for a number: an integer wraps as Java's `(int)` cast does, while a fraction
+/// saturates, as `(int)` on a double does.
+fn jackson_int(value: &Value) -> Option<i32> {
+    match value {
+        Value::Number(number) if number.is_f64() => number.as_f64().map(|value| value as i32),
+        _ => jackson_long(value).map(|value| value as i32),
+    }
+}
+
+/// Runs a trace tool once it is authorized. Neither has a required argument, so every outcome is
+/// a tool result.
 fn mcp_trace_call(hub: &ConsoleStreamHub, name: &str, arguments: Option<&Value>) -> Value {
     let argument = |field: &str| arguments.and_then(|arguments| arguments.get(field));
-    // Jackson's `asInt`/`asLong`: only a JSON number counts, and a fraction truncates.
-    let number = |field: &str| {
-        argument(field).and_then(|value| value.as_i64().or_else(|| value.as_f64().map(|value| value as i64)))
-    };
+    let long = |field: &str| argument(field).and_then(jackson_long);
+    let int = |field: &str| argument(field).and_then(jackson_int);
     let module_id = mcp_optional(arguments, "moduleId");
     if name == "protean.module_metrics" {
         let metrics = hub.metrics();
@@ -1571,21 +1600,22 @@ fn mcp_trace_call(hub: &ConsoleStreamHub, name: &str, arguments: Option<&Value>)
             json!({"enabled": true, "metrics": snapshots}),
         );
     }
-    let limit = match number("limit") {
+    let limit = match int("limit") {
         Some(limit) if limit > 0 => limit.min(MCP_TRACE_MAX_LIMIT),
         _ => MCP_TRACE_DEFAULT_LIMIT,
     };
-    // Jackson's `asBoolean(false)`: true, a non-zero number, or the text "true".
+    // Jackson's `asBoolean(false)`: true, a non-zero integer, or the text "true" once trimmed. A
+    // fractional number is false.
     let errors_only = match argument("errorsOnly") {
         Some(Value::Bool(flag)) => *flag,
-        Some(Value::Number(_)) => number("errorsOnly").is_some_and(|value| value != 0),
+        Some(Value::Number(number)) if !number.is_f64() => long("errorsOnly") != Some(0),
         Some(Value::String(text)) => text.trim() == "true",
         _ => false,
     };
     // A negative bound excludes nothing, as it does over Java's signed longs; a negative cursor
     // and a status no response can carry exclude everything.
-    let lower_bound = |field: &str| number(field).map(|value| value.max(0) as u64);
-    let status = number("status").map(u16::try_from);
+    let lower_bound = |field: &str| long(field).map(|value| value.max(0) as u64);
+    let status = int("status").map(u16::try_from);
     let traces = hub.traces();
     let matched = if matches!(status, Some(Err(_))) {
         Vec::new()
@@ -1609,6 +1639,50 @@ fn mcp_trace_call(hub: &ConsoleStreamHub, name: &str, arguments: Option<&Value>)
     mcp_tool_ok(summary, json!({"enabled": enabled, "traces": matched}))
 }
 
+/// Each built-in tool's `McpTool.action()`: the Rust action the host authorizes and the Java
+/// action name a denial reports.
+fn mcp_tool_action(name: &str) -> Option<(ControlAction, &'static str)> {
+    Some(match name {
+        "protean.list_modules"
+        | "protean.get_module"
+        | "protean.module_versions"
+        | "protean.query_traces"
+        | "protean.module_metrics"
+        | "config.list"
+        | "config.get" => (ControlAction::Read, "READ"),
+        "protean.deploy_module" => (ControlAction::Deploy, "DEPLOY"),
+        "protean.update_module" | "protean.patch_module" | "protean.reload_module_resources" => {
+            (ControlAction::Update, "UPDATE")
+        }
+        "protean.rollback_module" => (ControlAction::Rollback, "UPDATE"),
+        "protean.uninstall_module" => (ControlAction::Uninstall, "DELETE"),
+        "protean.approve_module" => (ControlAction::Approve, "APPROVE"),
+        "protean.reject_module" => (ControlAction::Reject, "APPROVE"),
+        "config.set" => (ControlAction::Configure, "CUSTOM"),
+        _ => return None,
+    })
+}
+
+/// Java's dispatcher choke point: every tool, reads included, is authorized before it reads its
+/// arguments. The target module is the `id` argument read as Jackson's `asText`, as
+/// `McpTool.targetModuleId` does, so it may name no module or one that does not exist.
+fn mcp_authorize(
+    authorizer: &dyn ControlAuthorizer,
+    principal: Option<&AuthenticatedPrincipal>,
+    name: &str,
+    arguments: Option<&Value>,
+) -> Option<Value> {
+    let (action, java_action) = mcp_tool_action(name)?;
+    let module_id = arguments.and_then(|arguments| arguments.get("id")).and_then(jackson_text);
+    let reason = authorizer.authorize(principal, action, module_id.as_deref()).err()?;
+    let reason = if reason.is_empty() { "authorizer denied" } else { &reason };
+    Some(mcp_tool_problem(
+        "PERMISSION_DENIED",
+        reason,
+        json!({"action": java_action, "tool": name}),
+    ))
+}
+
 /// Runs one module tool. `Err` is the `INVALID_ARGUMENT` detail Java raises as a protocol error;
 /// every other outcome, failures included, is a tool result.
 fn mcp_module_call(
@@ -1619,26 +1693,8 @@ fn mcp_module_call(
     arguments: Option<&Value>,
 ) -> Result<Value, String> {
     let tool = name.trim_start_matches("protean.");
-    // Java authorizes before the tool reads its arguments; reads carry no Rust action.
-    let action = match name {
-        "protean.deploy_module" => Some((ControlAction::Deploy, "DEPLOY")),
-        "protean.update_module"
-        | "protean.patch_module"
-        | "protean.reload_module_resources" => Some((ControlAction::Deploy, "UPDATE")),
-        "protean.rollback_module" => Some((ControlAction::Rollback, "UPDATE")),
-        "protean.uninstall_module" => Some((ControlAction::Uninstall, "DELETE")),
-        "protean.approve_module" => Some((ControlAction::Approve, "APPROVE")),
-        "protean.reject_module" => Some((ControlAction::Reject, "APPROVE")),
-        _ => None,
-    };
-    if let Some((action, java_action)) = action
-        && let Err(reason) = authorizer.authorize(principal, action)
-    {
-        return Ok(mcp_tool_problem(
-            "PERMISSION_DENIED",
-            &reason,
-            json!({"action": java_action, "tool": name}),
-        ));
+    if let Some(denied) = mcp_authorize(authorizer, principal, name, arguments) {
+        return Ok(denied);
     }
     let required = |field| mcp_required(arguments, tool, field);
     let status = |record| module_status(source, record);
@@ -1649,11 +1705,8 @@ fn mcp_module_call(
     };
     let result: Result<Value, Value> = match name {
         "protean.list_modules" => mcp_list_modules(source)
-            .map(|modules| {
-                let value = json!({"modules": modules});
-                mcp_tool_ok(value.to_string(), value)
-            })
-            .map_err(|error| mcp_tool_error(&error)),
+            .map_err(|error| mcp_tool_error(&error))
+            .and_then(|modules| mcp_list_modules_page(modules, arguments)),
         "protean.get_module" => {
             let id = required("id")?;
             mcp_existing_module(source, &id)
@@ -1693,7 +1746,7 @@ fn mcp_module_call(
                 .and_then(|()| {
                     module_result(execute_control_command(
                         source,
-                        ControlCommand::Deploy(request),
+                        if update { ControlCommand::Update(request) } else { ControlCommand::Deploy(request) },
                     ))
                 })
                 .map(|saved| {
@@ -1726,7 +1779,7 @@ fn mcp_module_call(
                         }
                         Err(failure) => Err(mcp_patch_failure(tool, &id, failure)),
                         Ok(request) => {
-                            module_result(execute_control_command(source, ControlCommand::Deploy(request)))
+                            module_result(execute_control_command(source, ControlCommand::Update(request)))
                                 .map(|saved| {
                                     let text = if reload {
                                         format!("Resources reloaded for module {}", saved.id)
@@ -1805,6 +1858,80 @@ fn mcp_module_call(
     Ok(result.unwrap_or_else(|failure| failure))
 }
 
+const MCP_LIST_DEFAULT_LIMIT: i32 = 50;
+const MCP_LIST_MAX_LIMIT: i32 = 200;
+
+/// Java's `ListModulesTool`: active modules filtered by `query`/`mode`/`trustTier`, sorted by id,
+/// and paged by an opaque offset cursor. Every argument is optional, so every outcome is a tool
+/// result.
+fn mcp_list_modules_page(
+    modules: Vec<ModuleStatus>,
+    arguments: Option<&Value>,
+) -> Result<Value, Value> {
+    use base64::Engine as _;
+    let cursor_engine = base64::engine::GeneralPurpose::new(
+        &base64::alphabet::URL_SAFE,
+        base64::engine::GeneralPurposeConfig::new()
+            .with_encode_padding(false)
+            .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+    );
+    let query = mcp_optional(arguments, "query").map(|query| query.to_lowercase());
+    let mode = mcp_optional(arguments, "mode");
+    let trust = match mcp_optional(arguments, "trustTier") {
+        None => None,
+        Some(text) => match text.trim().to_uppercase().as_str() {
+            tier @ ("TRUSTED" | "UNTRUSTED") => Some(tier.to_owned()),
+            _ => {
+                return Err(mcp_tool_problem(
+                    "INVALID_ARGUMENT",
+                    &format!("trustTier must be one of TRUSTED, UNTRUSTED (got: {text})"),
+                    json!({}),
+                ));
+            }
+        },
+    };
+    // 0 is unbounded, a negative or non-numeric limit is the default.
+    let limit = match arguments.and_then(|arguments| arguments.get("limit")).and_then(jackson_int) {
+        Some(0) => usize::MAX,
+        Some(limit) if limit > 0 => limit.min(MCP_LIST_MAX_LIMIT) as usize,
+        _ => MCP_LIST_DEFAULT_LIMIT as usize,
+    };
+    // A corrupt or missing cursor starts from the beginning.
+    let offset = mcp_optional(arguments, "cursor")
+        .and_then(|cursor| cursor_engine.decode(cursor).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|text| text.parse::<i32>().ok())
+        .map_or(0, |offset| offset.max(0) as usize);
+
+    let mut matched: Vec<ModuleStatus> = modules
+        .into_iter()
+        .filter(|status| {
+            query.as_ref().is_none_or(|query| {
+                status.id.to_lowercase().contains(query)
+                    || status
+                        .controller_fqcn
+                        .as_ref()
+                        .is_some_and(|fqcn| fqcn.to_lowercase().contains(query))
+            }) && mode.as_ref().is_none_or(|mode| mode == status.mode)
+                && trust.as_ref().is_none_or(|trust| trust == status.trust_tier)
+        })
+        .collect();
+    matched.sort_by(|left, right| left.id.cmp(&right.id));
+    let total = matched.len();
+    let from = offset.min(total);
+    let to = if limit >= total { total } else { from.saturating_add(limit).min(total) };
+    let page: Vec<_> = matched.drain(from..to).collect();
+    let count = page.len();
+    let mut structured = json!({"modules": page});
+    let summary = if to < total {
+        structured["nextCursor"] = json!(cursor_engine.encode(to.to_string()));
+        format!("{count} module(s) (of {total}, more available)")
+    } else {
+        format!("{count} module(s)")
+    };
+    Ok(mcp_tool_ok(summary, structured))
+}
+
 fn mcp_list_modules(source: &dyn ControlPlaneSource) -> Result<Vec<ModuleStatus>, String> {
     source
         .active_modules()
@@ -1819,51 +1946,65 @@ fn mcp_read_resource(
     source: &dyn ControlPlaneSource,
     traces: Option<&ConsoleStreamHub>,
     params: Option<&Value>,
-) -> Result<Value, String> {
+) -> Result<Value, (&'static str, String)> {
+    let invalid = |detail: String| ("INVALID_ARGUMENT", detail);
+    // A failing store is Java's uncaught RuntimeException: an INTERNAL_ERROR protocol error.
+    let internal = |detail: String| ("INTERNAL_ERROR", detail);
     let uri = params
         .and_then(|params| params.get("uri"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| "resources/read: uri required".to_owned())?;
+        .and_then(jackson_text)
+        .ok_or_else(|| invalid("resources/read: uri required".to_owned()))?;
+    let unknown = || invalid(format!("unknown resource uri: {uri}"));
+    let to_value = |payload: Result<Value, serde_json::Error>| payload.map_err(|error| internal(error.to_string()));
     let payload = if uri == "protean://modules" {
-        serde_json::to_value(mcp_list_modules(source)?).map_err(|error| error.to_string())?
+        to_value(serde_json::to_value(mcp_list_modules(source).map_err(internal)?))?
     } else if let (true, Some(hub)) = (uri == "protean://traces", traces) {
-        serde_json::to_value(hub.traces().recent(TraceQuery {
+        to_value(serde_json::to_value(hub.traces().recent(TraceQuery {
             limit: MCP_TRACE_RESOURCE_LIMIT,
             ..TraceQuery::default()
-        }))
-        .map_err(|error| error.to_string())?
-    } else if let Some(id) = uri
+        })))?
+    } else if let Some((id, kind)) = uri
         .strip_prefix("protean://modules/")
-        .and_then(|path| path.strip_suffix("/versions"))
+        .and_then(|rest| rest.split_once('/'))
+        .filter(|(id, _)| !id.is_empty())
     {
-        let id = ModuleId::parse(id).map_err(|_| "invalid module resource uri".to_owned())?;
-        serde_json::to_value(source.history(&id)?).map_err(|error| error.to_string())?
-    } else if let Some(id) = uri
-        .strip_prefix("protean://modules/")
-        .and_then(|path| path.strip_suffix("/routes"))
-    {
-        let id = ModuleId::parse(id).map_err(|_| "invalid module resource uri".to_owned())?;
-        serde_json::to_value(source.routes(&id)?).map_err(|error| error.to_string())?
+        // Java splits at the first slash: `{id}/{kind}`, with `kind` matched exactly.
+        let module_id = ModuleId::parse(id).ok();
+        match kind {
+            // Java answers an id it never stored with an empty history.
+            "versions" => match module_id {
+                Some(module_id) => to_value(serde_json::to_value(source.history(&module_id).map_err(internal)?))?,
+                None => json!([]),
+            },
+            "routes" => {
+                let not_found = || invalid(format!("module not found: {id}"));
+                let module_id = module_id.ok_or_else(not_found)?;
+                if source.module(&module_id).map_err(internal)?.is_none() {
+                    return Err(not_found());
+                }
+                to_value(serde_json::to_value(source.routes(&module_id).map_err(internal)?))?
+            }
+            _ => return Err(unknown()),
+        }
     } else {
-        return Err("unknown resource uri".to_owned());
+        return Err(unknown());
     };
     Ok(json!({"contents": [{
         "uri": uri,
         "mimeType": "application/json",
-        "text": serde_json::to_string(&payload).map_err(|error| error.to_string())?
+        "text": serde_json::to_string(&payload).map_err(|error| internal(error.to_string()))?
     }]}))
 }
 
 fn mcp_create_module_prompt(params: Option<&Value>) -> Result<Value, String> {
-    let params = params.ok_or_else(|| "prompts/get: name required".to_owned())?;
-    if params.get("name").and_then(Value::as_str) != Some("create-module") {
-        return Err("unknown prompt".to_owned());
+    let name = params.and_then(|params| params.get("name")).and_then(jackson_text);
+    if name.as_deref() != Some("create-module") {
+        return Err(format!("unknown prompt: {}", name.as_deref().unwrap_or("null")));
     }
     let purpose = params
-        .get("arguments")
-        .and_then(|arguments| arguments.get("purpose"))
-        .and_then(Value::as_str)
-        .unwrap_or("(purpose unspecified)");
+        .and_then(|params| params.pointer("/arguments/purpose"))
+        .and_then(jackson_text)
+        .unwrap_or_else(|| "(purpose unspecified)".to_owned());
     Ok(json!({
         "description": "Guidance for authoring a signed Protrus module artifact",
         "messages": [{
@@ -1871,16 +2012,13 @@ fn mcp_create_module_prompt(params: Option<&Value>) -> Result<Value, String> {
             "content": {
                 "type": "text",
                 "text": format!(
-                    "Write a Protrus module for the following purpose: {purpose}\\n\\nPrepare a complete signed artifact deployment envelope. Include the module id, routes, manifest capabilities, component payload, and tests. The host does not compile or sign source for you."
+                    "Write a Protrus module for the following purpose: {purpose}\n\nPrepare a complete signed artifact deployment envelope. Include the module id, routes, manifest capabilities, component payload, and tests. The host does not compile or sign source for you."
                 )
             }
         }]
     }))
 }
 
-fn jsonrpc_error(id: Value, code: i32, message: &str) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
-}
 
 #[derive(Clone)]
 struct ComponentDispatchState {
@@ -2832,7 +2970,7 @@ async fn replace_module(
         &*state.source,
         &*state.authorizer,
         principal.as_ref().map(|principal| &principal.0),
-        ControlCommand::Deploy(request),
+        ControlCommand::Update(request),
     )
     .and_then(|result| match result {
         ControlCommandResult::Module(record) => Ok(record),
@@ -2998,7 +3136,7 @@ fn apply_patch(
         &*state.source,
         &*state.authorizer,
         principal.as_ref().map(|principal| &principal.0),
-        ControlCommand::Deploy(request),
+        ControlCommand::Update(request),
     )
     .and_then(|result| match result {
         ControlCommandResult::Module(record) => Ok(record),
@@ -3321,6 +3459,7 @@ async fn config_patch(
     if let Err(detail) = state.authorizer.authorize(
         principal.as_ref().map(|principal| &principal.0),
         ControlAction::Configure,
+        None,
     ) {
         return problem_response(
             StatusCode::FORBIDDEN,
@@ -3720,17 +3859,20 @@ mod tests {
         );
     }
 
-    struct DenyAndRecordAuthorizer(std::sync::Mutex<Vec<(Option<String>, ControlAction)>>);
+    type AuthorizerCall = (Option<String>, ControlAction, Option<String>);
+    struct DenyAndRecordAuthorizer(std::sync::Mutex<Vec<AuthorizerCall>>);
     impl ControlAuthorizer for DenyAndRecordAuthorizer {
         fn authorize(
             &self,
             principal: Option<&AuthenticatedPrincipal>,
             action: ControlAction,
+            module_id: Option<&str>,
         ) -> Result<(), String> {
-            self.0
-                .lock()
-                .unwrap()
-                .push((principal.map(|p| p.0.clone()), action));
+            self.0.lock().unwrap().push((
+                principal.map(|p| p.0.clone()),
+                action,
+                module_id.map(str::to_owned),
+            ));
             Err("denied by fixture".into())
         }
     }
@@ -3772,8 +3914,8 @@ mod tests {
         assert_eq!(
             *authorizer.0.lock().unwrap(),
             vec![
-                (Some("operator-7".into()), ControlAction::Uninstall),
-                (Some("operator-7".into()), ControlAction::Uninstall),
+                (Some("operator-7".into()), ControlAction::Uninstall, Some("hello".into())),
+                (Some("operator-7".into()), ControlAction::Uninstall, Some("hello".into())),
             ]
         );
     }
@@ -3793,7 +3935,10 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::CONFLICT);
-            assert_eq!(authorizer.0.lock().unwrap().last(), Some(&(Some("operator-7".into()), expected)));
+            assert_eq!(
+                authorizer.0.lock().unwrap().last(),
+                Some(&(Some("operator-7".into()), expected, Some("hello".into())))
+            );
         }
     }
 
@@ -3899,43 +4044,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_rejects_non_jsonrpc_two_envelopes() {
-        let response = router_with_mcp(Arc::new(Source), true)
-            .oneshot(
-                Request::post("/platform/mcp")
-                    .header("content-type", "application/json")
-                    .body(Body::from(r#"{"id":4,"method":"ping"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let body = http_body_util::BodyExt::collect(response.into_body())
-            .await
-            .unwrap()
-            .to_bytes();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["error"]["code"], -32600);
-    }
+    async fn mcp_envelopes_and_protocol_errors_follow_the_java_dispatcher() {
+        let rpc = |body: &str| {
+            Request::post("/platform/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_owned()))
+                .unwrap()
+        };
+        let app = || router_with_mcp(Arc::new(Source), true);
+        // Java reads only `id` and `method`; a message without `jsonrpc` is still dispatched.
+        let (_, pong) = send(app(), rpc(r#"{"id":4,"method":"ping"}"#)).await;
+        assert_eq!(pong["result"], json!({}));
+        let (_, missing) = send(app(), rpc(r#"{"jsonrpc":"2.0","id":4}"#)).await;
+        assert_eq!(missing["error"]["code"], -32600);
+        assert_eq!(missing["error"]["message"], "[MALFORMED_REQUEST] malformed request: missing method");
+        assert_eq!(missing["error"]["data"]["title"], "Malformed JSON-RPC request");
+        let (_, unknown) = send(app(), rpc(r#"{"jsonrpc":"2.0","id":4,"method":"nope"}"#)).await;
+        assert_eq!(unknown["error"]["code"], -32601);
+        assert_eq!(unknown["error"]["message"], "[METHOD_NOT_FOUND] method not found: nope");
+        assert_eq!(unknown["error"]["data"]["code"], "METHOD_NOT_FOUND");
+        assert!(unknown["error"]["data"].get("status").is_none(), "JSON-RPC problems carry no status");
 
-    #[tokio::test]
-    async fn mcp_rejects_non_object_tool_arguments() {
-        let response = router_with_mcp(Arc::new(Source), true)
-            .oneshot(
-                Request::post("/platform/mcp")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"protean.list_modules","arguments":[]}}"#,
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let body = http_body_util::BodyExt::collect(response.into_body())
-            .await
-            .unwrap()
-            .to_bytes();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["error"]["code"], -32602);
+        // Non-object arguments simply have no fields, as Jackson's `path` reads them.
+        let (_, listed) = send(
+            app(),
+            rpc(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"protean.list_modules","arguments":[]}}"#),
+        )
+        .await;
+        assert_eq!(listed["result"]["content"][0]["text"], "1 module(s)");
+        let (_, required) = send(
+            app(),
+            rpc(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"protean.get_module","arguments":"hello"}}"#),
+        )
+        .await;
+        assert_eq!(required["error"]["message"], "[INVALID_ARGUMENT] get_module: id is required");
+
+        let read = |uri: &str| {
+            rpc(&json!({"jsonrpc": "2.0", "id": 6, "method": "resources/read", "params": {"uri": uri}}).to_string())
+        };
+        let (_, unknown_uri) = send(app(), read("protean://nope")).await;
+        assert_eq!(unknown_uri["error"]["code"], -32602);
+        assert_eq!(unknown_uri["error"]["message"], "[INVALID_ARGUMENT] unknown resource uri: protean://nope");
+        let (_, kind) = send(app(), read("protean://modules/hello/versions/extra")).await;
+        assert_eq!(kind["error"]["data"]["detail"], "unknown resource uri: protean://modules/hello/versions/extra");
+        let (_, ghost_routes) = send(app(), read("protean://modules/ghost/routes")).await;
+        assert_eq!(ghost_routes["error"]["message"], "[INVALID_ARGUMENT] module not found: ghost");
+        let (_, ghost_versions) = send(app(), read("protean://modules/no such/versions")).await;
+        assert_eq!(ghost_versions["result"]["contents"][0]["text"], "[]");
+        let (_, no_uri) = send(app(), rpc(r#"{"jsonrpc":"2.0","id":6,"method":"resources/read","params":{}}"#)).await;
+        assert_eq!(no_uri["error"]["message"], "[INVALID_ARGUMENT] resources/read: uri required");
+
+        let (_, prompt) = send(
+            app(),
+            rpc(r#"{"jsonrpc":"2.0","id":7,"method":"prompts/get","params":{"name":"create-module","arguments":{"purpose":"Greeting API"}}}"#),
+        )
+        .await;
+        let text = prompt["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+        assert!(text.contains("Greeting API\n\nPrepare"), "{text}");
+        let (_, no_prompt) = send(app(), rpc(r#"{"jsonrpc":"2.0","id":7,"method":"prompts/get","params":{}}"#)).await;
+        assert_eq!(no_prompt["error"]["message"], "[INVALID_ARGUMENT] unknown prompt: null");
     }
 
     #[tokio::test]
@@ -5203,6 +5370,7 @@ mod tests {
                 &self,
                 _: Option<&AuthenticatedPrincipal>,
                 action: ControlAction,
+                _: Option<&str>,
             ) -> Result<(), String> {
                 if action == ControlAction::Configure {
                     Err("config changes need an operator".into())
@@ -5356,14 +5524,72 @@ mod tests {
             assert_eq!(unknown["error"]["data"]["code"], "UNKNOWN_TOOL", "{absent}");
         }
     }
+    #[test]
+    fn mcp_list_modules_filters_and_pages_as_protean() {
+        let record = Source.module(&ModuleId::parse("hello").unwrap()).unwrap().unwrap();
+        let modules: Vec<_> = ["delta", "alpha", "charlie", "bravo", "echo"]
+            .into_iter()
+            .map(|id| {
+                let mut record = record.clone();
+                record.module_id = ModuleId::parse(id).unwrap();
+                module_status(&Source, record)
+            })
+            .collect();
+        let page = |arguments: Value| {
+            mcp_list_modules_page(modules.clone(), Some(&arguments)).unwrap_or_else(|error| error)
+        };
+        let ids = |result: &Value| -> Vec<String> {
+            result["structuredContent"]["modules"]
+                .as_array()
+                .map(|modules| {
+                    modules.iter().map(|module| module["id"].as_str().unwrap().to_owned()).collect()
+                })
+                .unwrap_or_default()
+        };
+
+        let all = page(json!({}));
+        assert_eq!(ids(&all), ["alpha", "bravo", "charlie", "delta", "echo"], "sorted by id");
+        assert_eq!(all["content"][0]["text"], "5 module(s)");
+        assert!(all["structuredContent"].get("nextCursor").is_none());
+
+        let first = page(json!({"limit": 2}));
+        assert_eq!(ids(&first), ["alpha", "bravo"]);
+        assert_eq!(first["content"][0]["text"], "2 module(s) (of 5, more available)");
+        // Java's cursor: the next offset, URL-safe Base64 without padding.
+        assert_eq!(first["structuredContent"]["nextCursor"], "Mg");
+        let second = page(json!({"limit": 2, "cursor": "Mg"}));
+        assert_eq!(ids(&second), ["charlie", "delta"]);
+        let last = page(json!({"limit": 2, "cursor": second["structuredContent"]["nextCursor"]}));
+        assert_eq!(ids(&last), ["echo"]);
+        assert!(last["structuredContent"].get("nextCursor").is_none());
+        assert_eq!(ids(&page(json!({"limit": 2, "cursor": "Mg=="}))), ["charlie", "delta"]);
+        assert_eq!(ids(&page(json!({"limit": 2, "cursor": "%%"}))), ["alpha", "bravo"]);
+        assert_eq!(ids(&page(json!({"limit": 0}))).len(), 5, "0 is unbounded");
+        assert_eq!(ids(&page(json!({"limit": -1}))).len(), 5, "negative is the default 50");
+
+        assert_eq!(ids(&page(json!({"query": "AR"}))), ["charlie"]);
+        assert_eq!(ids(&page(json!({"query": " "}))).len(), 5, "blank is unset");
+        assert_eq!(ids(&page(json!({"mode": "worker"}))).len(), 0);
+        assert_eq!(ids(&page(json!({"trustTier": " trusted "}))).len(), 5);
+        let rejected = page(json!({"trustTier": "SOMETIMES"}));
+        assert_eq!(rejected["isError"], true);
+        assert_eq!(rejected["structuredContent"]["code"], "INVALID_ARGUMENT");
+        assert_eq!(
+            rejected["content"][0]["text"],
+            "[INVALID_ARGUMENT] trustTier must be one of TRUSTED, UNTRUSTED (got: SOMETIMES)"
+        );
+    }
     #[tokio::test]
     async fn mcp_module_tools_authorize_before_reading_arguments() {
         let authorizer = Arc::new(DenyAndRecordAuthorizer(std::sync::Mutex::new(Vec::new())));
         for (tool, rust_action, java_action) in [
+            ("protean.list_modules", ControlAction::Read, "READ"),
+            ("protean.get_module", ControlAction::Read, "READ"),
+            ("protean.module_versions", ControlAction::Read, "READ"),
             ("protean.deploy_module", ControlAction::Deploy, "DEPLOY"),
-            ("protean.update_module", ControlAction::Deploy, "UPDATE"),
-            ("protean.patch_module", ControlAction::Deploy, "UPDATE"),
-            ("protean.reload_module_resources", ControlAction::Deploy, "UPDATE"),
+            ("protean.update_module", ControlAction::Update, "UPDATE"),
+            ("protean.patch_module", ControlAction::Update, "UPDATE"),
+            ("protean.reload_module_resources", ControlAction::Update, "UPDATE"),
             ("protean.rollback_module", ControlAction::Rollback, "UPDATE"),
             ("protean.uninstall_module", ControlAction::Uninstall, "DELETE"),
             ("protean.approve_module", ControlAction::Approve, "APPROVE"),
@@ -5376,14 +5602,36 @@ mod tests {
             assert_eq!(problem["action"], java_action, "{tool}");
             assert_eq!(problem["tool"], tool);
             assert_eq!(denied["result"]["content"][0]["text"], "[PERMISSION_DENIED] denied by fixture");
-            assert_eq!(authorizer.0.lock().unwrap().last(), Some(&(None, rust_action)));
+            assert_eq!(authorizer.0.lock().unwrap().last(), Some(&(None, rust_action, None)));
         }
-        // Reads carry no Rust action, as REST GETs do not.
-        let calls = authorizer.0.lock().unwrap().len();
-        let app = router_with_mcp_and_authorizer(Arc::new(Source), true, authorizer.clone());
-        let (_, read) = send(app, mcp_call("protean.get_module", json!({"id": "hello"}))).await;
-        assert_eq!(read["result"]["isError"], false);
-        assert_eq!(authorizer.0.lock().unwrap().len(), calls);
+        // The target is the `id` argument as Jackson's asText reads it, checked or not.
+        for (id, expected) in [
+            (json!("hello"), Some("hello")),
+            (json!("no such module"), Some("no such module")),
+            (json!(7), Some("7")),
+            (json!({"nested": true}), Some("")),
+            (json!(null), None),
+        ] {
+            let app = router_with_mcp_and_authorizer(Arc::new(Source), true, authorizer.clone());
+            send(app, mcp_call("protean.get_module", json!({"id": id}))).await;
+            let last = authorizer.0.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(last.2.as_deref(), expected, "{id}");
+        }
+        // A denial without a reason reads as Java's "authorizer denied".
+        struct Silent;
+        impl ControlAuthorizer for Silent {
+            fn authorize(
+                &self,
+                _: Option<&AuthenticatedPrincipal>,
+                _: ControlAction,
+                _: Option<&str>,
+            ) -> Result<(), String> {
+                Err(String::new())
+            }
+        }
+        let app = router_with_mcp_and_authorizer(Arc::new(Source), true, Arc::new(Silent));
+        let (_, silent) = send(app, mcp_call("protean.list_modules", json!({}))).await;
+        assert_eq!(silent["result"]["structuredContent"]["detail"], "authorizer denied");
     }
     /// A patch envelope for the `hello` fixture: `delta` over the base artifact, signed as such.
     fn patch_envelope(delta: BTreeMap<String, Vec<u8>>) -> Value {
@@ -5468,7 +5716,7 @@ mod tests {
         assert_eq!(malformed["error"]["data"]["code"], "INVALID_ARGUMENT");
     }
     #[tokio::test]
-    async fn rest_patch_is_authorized_as_a_deploy() {
+    async fn rest_patch_is_authorized_as_an_update() {
         let authorizer = Arc::new(DenyAndRecordAuthorizer(std::sync::Mutex::new(Vec::new())));
         let resource = BTreeMap::from([("resources/message.txt".to_owned(), b"next".to_vec())]);
         for uri in ["/platform/modules/hello", "/platform/modules/hello/reload-resources"] {
@@ -5492,7 +5740,10 @@ mod tests {
             .unwrap();
             assert_eq!(body["code"], "patch_rejected");
             assert_eq!(body["message"], "denied by fixture");
-            assert_eq!(authorizer.0.lock().unwrap().last(), Some(&(None, ControlAction::Deploy)));
+            assert_eq!(
+                authorizer.0.lock().unwrap().last(),
+                Some(&(None, ControlAction::Update, Some("hello".into())))
+            );
         }
     }
     #[tokio::test]
@@ -5569,6 +5820,13 @@ mod tests {
             (json!({"errorsOnly": "true"}), vec![2]),
             (json!({"status": 200}), vec![3, 1]),
             (json!({"status": 70_000}), vec![]),
+            // asInt wraps: 2^32 + 200 is status 200 to Java.
+            (json!({"status": 4_294_967_496_u64}), vec![3, 1]),
+            (json!({"errorsOnly": 2.5}), vec![3, 2, 1]),
+            (json!({"errorsOnly": 2}), vec![2]),
+            (json!({"errorsOnly": " true "}), vec![2]),
+            (json!({"errorsOnly": "TRUE"}), vec![3, 2, 1]),
+            (json!({"limit": 1.9}), vec![3]),
             (json!({"minLatencyMs": 40, "since": 2_500}), vec![3]),
             (json!({"minLatencyMs": -1}), vec![3, 2, 1]),
             (json!({"beforeSeq": 3, "limit": 1}), vec![2]),
@@ -5602,13 +5860,13 @@ mod tests {
         let (_, bare_list) = send(bare(), rpc(json!({"method": "resources/list"}))).await;
         assert_eq!(bare_list["result"]["resources"].as_array().unwrap().len(), 1);
         let (_, bare_read) = send(bare(), read()).await;
-        assert_eq!(bare_read["error"]["message"], "unknown resource uri");
+        assert_eq!(bare_read["error"]["message"], "[INVALID_ARGUMENT] unknown resource uri: protean://traces");
         hub.traces().set_enabled(true);
         let (_, counted) = call("protean.query_traces", json!({"limit": 2})).await;
         assert_eq!(counted["result"]["structuredContent"]["enabled"], true);
         assert_eq!(counted["result"]["content"][0]["text"], "2 trace(s)");
-        let (_, malformed) = call("protean.query_traces", json!([1])).await;
-        assert_eq!(malformed["error"]["data"]["code"], "INVALID_ARGUMENT");
+        let (_, array) = call("protean.query_traces", json!([1])).await;
+        assert_eq!(array["result"]["isError"], false, "no fields, so no filters");
 
         // Metrics follow Java's effective switch: aggregation needs capture as well.
         hub.metrics().set_enabled(true);

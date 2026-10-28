@@ -252,6 +252,8 @@ pub struct DeploymentService<S: ModuleStore, B: RuntimeBackend> {
     /// Protean `gate.approval.required` (LIVE, default off). Read on every install so a change
     /// applies to the next one; updates of an active module are not parked, as in Protean.
     approval_required: AtomicBool,
+    /// When this host process started serving, reported as the `main` runtime's uptime.
+    started_epoch_ms: u64,
 }
 
 impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
@@ -323,6 +325,7 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
             audit: Mutex::new(vec![]),
             audit_sink,
             approval_required: AtomicBool::new(false),
+            started_epoch_ms: protrus_core::epoch_millis_now(),
         }
     }
     pub fn approval_required(&self) -> bool {
@@ -383,6 +386,37 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
             return None;
         }
         self.backend.runtime_id(record)
+    }
+    /// Protean's isolation mode for this service's modules (`in-process`, `worker`, `container`).
+    pub fn isolation_mode(&self) -> &'static str {
+        self.backend.isolation_mode()
+    }
+    /// Protean `ModulePlatform.runtimes()`: the host process (`main`) and every runtime the
+    /// backend holds, warm and retiring ones included. Membership comes from grouping the active
+    /// modules by the runtime id module status reports, so the two views cannot disagree.
+    pub fn runtimes(&self) -> Result<Vec<protrus_core::RuntimeInfo>, DeploymentError> {
+        let mut hosted: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for record in self.active_module_records()? {
+            if let Some(runtime_id) = self.runtime_id(&record) {
+                hosted
+                    .entry(runtime_id)
+                    .or_default()
+                    .push(record.module_id.to_string());
+            }
+        }
+        let mut runtimes = vec![protrus_core::RuntimeInfo {
+            runtime_id: protrus_core::MAIN_RUNTIME_ID.into(),
+            mode: protrus_core::IN_PROCESS_MODE.into(),
+            scope: None,
+            state: protrus_core::RuntimeState::Live,
+            since_epoch_ms: self.started_epoch_ms,
+            module_ids: vec![],
+        }];
+        runtimes.extend(self.backend.runtimes());
+        for runtime in &mut runtimes {
+            runtime.module_ids = hosted.remove(&runtime.runtime_id).unwrap_or_default();
+        }
+        Ok(runtimes)
     }
     pub fn active_module_records(&self) -> Result<Vec<ModuleRecord>, DeploymentError> {
         self.store.list_active().map_err(Self::store_error)
@@ -1517,6 +1551,73 @@ mod tests {
         request.signed_artifact = Some(signed);
         request
     }
+    struct PooledBackend;
+    impl RuntimeBackend for PooledBackend {
+        fn prepare(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn verify(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn activate(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn drain_and_stop(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn runtime_id(&self, _: &ModuleRecord) -> Option<String> {
+            Some("worker-1".into())
+        }
+        fn isolation_mode(&self) -> &'static str {
+            "worker"
+        }
+        fn runtimes(&self) -> Vec<protrus_core::RuntimeInfo> {
+            let runtime = |id: &str, state| protrus_core::RuntimeInfo {
+                runtime_id: id.into(),
+                mode: "worker".into(),
+                scope: Some("orders".into()),
+                state,
+                since_epoch_ms: 1,
+                module_ids: vec!["stale".into()],
+            };
+            vec![
+                runtime("worker-1", protrus_core::RuntimeState::Live),
+                runtime("worker-0", protrus_core::RuntimeState::Retiring),
+            ]
+        }
+    }
+
+    #[test]
+    fn runtimes_report_main_and_backend_runtimes_with_membership_by_runtime_id() {
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            PooledBackend,
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        );
+        assert_eq!(service.isolation_mode(), "worker");
+        service.deploy(request("one", 1, "/hello")).unwrap();
+
+        let runtimes = service.runtimes().unwrap();
+        let summary: Vec<_> = runtimes
+            .iter()
+            .map(|runtime| (runtime.runtime_id.as_str(), runtime.module_ids.clone()))
+            .collect();
+        // `main` is always listed; membership replaces whatever the backend reported.
+        assert_eq!(
+            summary,
+            [
+                ("main", vec![]),
+                ("worker-1", vec!["hello".to_owned()]),
+                ("worker-0", vec![]),
+            ]
+        );
+        assert_eq!(runtimes[0].mode, protrus_core::IN_PROCESS_MODE);
+        assert_eq!(runtimes[0].scope, None);
+        assert!(runtimes[0].since_epoch_ms > 0);
+        assert_eq!(runtimes[2].state, protrus_core::RuntimeState::Retiring);
+    }
+
     #[test]
     fn failed_candidate_keeps_old_route() {
         let router = Arc::new(RouteRegistry::default());

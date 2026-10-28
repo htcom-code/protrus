@@ -675,6 +675,7 @@ async fn mcp_post(
     }): State<WebState>,
     principal: Option<axum::Extension<AuthenticatedPrincipal>>,
     config: Option<axum::Extension<Arc<protrus_config::ConfigService>>>,
+    traces: Option<axum::Extension<Arc<ConsoleStreamHub>>>,
     headers: HeaderMap,
     Json(message): Json<Value>,
 ) -> Response {
@@ -773,6 +774,28 @@ async fn mcp_post(
         },
         "tools/list" => json!({"tools": mcp_module_tools()}),
         "tools/call"
+            if traces.is_some()
+                && message
+                    .pointer("/params/name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| MCP_TRACE_TOOLS.contains(&name)) =>
+        {
+            let arguments = message.pointer("/params/arguments");
+            if arguments.is_some_and(|arguments| !arguments.is_null() && !arguments.is_object()) {
+                return if notification {
+                    StatusCode::ACCEPTED.into_response()
+                } else {
+                    Json(mcp_protocol_problem(id, "INVALID_ARGUMENT", "invalid tool arguments"))
+                        .into_response()
+                };
+            }
+            mcp_trace_call(
+                traces.as_ref().expect("guarded by the match arm"),
+                message["params"]["name"].as_str().unwrap_or_default(),
+                arguments,
+            )
+        }
+        "tools/call"
             if config.is_some()
                 && matches!(
                     message.pointer("/params/name").and_then(Value::as_str),
@@ -836,10 +859,14 @@ async fn mcp_post(
         }
     };
     if method == "tools/list"
-        && config.is_some()
         && let Some(tools) = result["tools"].as_array_mut()
     {
-        tools.extend(mcp_config_tools());
+        if traces.is_some() {
+            tools.extend(mcp_trace_tools());
+        }
+        if config.is_some() {
+            tools.extend(mcp_config_tools());
+        }
     }
     if notification {
         return StatusCode::ACCEPTED.into_response();
@@ -1152,12 +1179,14 @@ fn mcp_protocol_problem(id: Value, code: &str, detail: &str) -> Value {
     }})
 }
 
-const MCP_MODULE_TOOLS: [&str; 9] = [
+const MCP_MODULE_TOOLS: [&str; 11] = [
     "protean.list_modules",
     "protean.get_module",
     "protean.module_versions",
     "protean.deploy_module",
     "protean.update_module",
+    "protean.patch_module",
+    "protean.reload_module_resources",
     "protean.rollback_module",
     "protean.uninstall_module",
     "protean.approve_module",
@@ -1222,6 +1251,28 @@ fn mcp_module_tools() -> Vec<Value> {
         },
         "required": ["idempotency_key", "record", "routes"]
     });
+    let patch = |description: &str| {
+        json!({
+            "type": "object",
+            "properties": {
+                "id": id(Some(description)),
+                "idempotency_key": {"type": "string"},
+                "expected_revision": {"type": ["integer", "null"]},
+                "record": {"type": "object"},
+                "routes": {"type": "array"},
+                "base_digest": {"type": "string", "description": "Digest of the stored artifact the delta applies to"},
+                "add_or_replace": {
+                    "type": "object",
+                    "description": "Artifact path → file bytes to add or replace (optional)",
+                    "additionalProperties": {"type": "array", "items": {"type": "integer"}}
+                },
+                "remove": {"type": "array", "items": {"type": "string"}, "description": "Artifact paths to remove (optional)"},
+                "version": {"type": ["string", "null"], "description": "New version (optional; keeps the current version if omitted)"},
+                "signed_artifact": {"type": "object", "description": "The complete signed artifact the delta produces"}
+            },
+            "required": ["id", "idempotency_key", "record", "routes", "base_digest", "signed_artifact"]
+        })
+    };
     let annotations = |destructive: bool, idempotent: bool| {
         json!({"readOnlyHint": false, "destructiveHint": destructive, "idempotentHint": idempotent, "openWorldHint": false})
     };
@@ -1263,6 +1314,22 @@ fn mcp_module_tools() -> Vec<Value> {
             "title": "Update Module",
             "description": "Updates an existing module to a new signed artifact (input is identical to deploy_module, as PUT /platform/modules/{id}).",
             "inputSchema": envelope,
+            "outputSchema": status,
+            "annotations": annotations(false, false)
+        }),
+        json!({
+            "name": "protean.patch_module",
+            "title": "Patch Module",
+            "description": "Updates an existing module via a delta — add_or_replace and remove over the stored base artifact, plus the complete signed artifact that delta produces (as PATCH /platform/modules/{id}). The host verifies the relation; it does not sign.",
+            "inputSchema": patch("id of the module to patch"),
+            "outputSchema": status,
+            "annotations": annotations(false, false)
+        }),
+        json!({
+            "name": "protean.reload_module_resources",
+            "title": "Reload Module Resources",
+            "description": "Replaces module resources (paths under resources/) via a signed delta, as POST /platform/modules/{id}/reload-resources. The module is activated as a new revision, not reloaded in place.",
+            "inputSchema": patch("Module id whose resources are replaced"),
             "outputSchema": status,
             "annotations": annotations(false, false)
         }),
@@ -1319,6 +1386,11 @@ fn mcp_required(arguments: Option<&Value>, tool: &str, field: &str) -> Result<St
         .ok_or_else(|| format!("{tool}: {field} is required"))
 }
 
+/// Java's `ToolArgs.optional`: absent, null, and blank all leave the filter unset.
+fn mcp_optional(arguments: Option<&Value>, field: &str) -> Option<String> {
+    mcp_required(arguments, "", field).ok()
+}
+
 fn mcp_module_not_found(id: &str) -> Value {
     mcp_tool_problem(
         "MODULE_NOT_FOUND",
@@ -1340,6 +1412,184 @@ fn mcp_existing_module(
     }
 }
 
+/// A patch envelope that does not stand for its candidate. Java reports a failed overlay as a
+/// tool error without a code, so only an absent module keeps its stable code.
+fn mcp_patch_failure(tool: &str, id: &str, failure: PatchFailure) -> Value {
+    match failure {
+        PatchFailure::ModuleNotFound => mcp_module_not_found(id),
+        PatchFailure::NotResources => {
+            mcp_tool_error(&format!("{tool}: only paths under resources/ can be reloaded"))
+        }
+        PatchFailure::IdMismatch => mcp_tool_error(&format!(
+            "{tool}: id must match the record and signed artifact manifest"
+        )),
+        PatchFailure::BaseNotFound(digest) => {
+            mcp_tool_error(&format!("{tool}: base artifact not found: {digest}"))
+        }
+        PatchFailure::CandidateMismatch => mcp_tool_error(&format!(
+            "{tool}: signed artifact does not equal the requested patch result"
+        )),
+        PatchFailure::InvalidPatch(error)
+        | PatchFailure::InvalidRoute(error)
+        | PatchFailure::Unavailable(error) => mcp_tool_error(&format!("{tool}: {error}")),
+    }
+}
+
+const MCP_TRACE_TOOLS: [&str; 2] = ["protean.query_traces", "protean.module_metrics"];
+const MCP_TRACE_DEFAULT_LIMIT: i64 = 50;
+const MCP_TRACE_MAX_LIMIT: i64 = 500;
+
+/// Protean's `QueryTracesTool` and `ModuleMetricsTool`, listed only where the trace surface is
+/// mounted (Java always has a `TraceStore`; a Rust router without one has nothing to read).
+fn mcp_trace_tools() -> [Value; 2] {
+    let nullable = |description: &str| json!({"type": ["string", "null"], "description": description});
+    let trace = json!({
+        "type": "object",
+        "properties": {
+            "seq": {"type": "integer"},
+            "epochMillis": {"type": "integer"},
+            "method": {"type": "string"},
+            "uri": {"type": "string"},
+            "pattern": nullable("matched handler pattern (null if unmatched)"),
+            "moduleId": nullable("module that registered the pattern (null if platform/static)"),
+            "status": {"type": "integer"},
+            "latencyMs": {"type": "integer"},
+            "error": nullable("thrown exception FQCN (null if none)"),
+            "traceId": nullable("correlation id shared with logs (null if unavailable)")
+        },
+        "required": ["seq", "epochMillis", "method", "uri", "status", "latencyMs"]
+    });
+    let metric = json!({
+        "type": "object",
+        "properties": {
+            "moduleId": {"type": "string"},
+            "count": {"type": "integer"},
+            "errorCount": {"type": "integer"},
+            "errorRate": {"type": "number"},
+            "p50LatencyMs": {"type": "integer"},
+            "p95LatencyMs": {"type": "integer"},
+            "p99LatencyMs": {"type": "integer"},
+            "maxLatencyMs": {"type": "integer"},
+            "lastSeenEpochMillis": {"type": "integer"}
+        },
+        "required": ["moduleId", "count", "errorCount", "errorRate", "p50LatencyMs",
+            "p95LatencyMs", "p99LatencyMs", "maxLatencyMs", "lastSeenEpochMillis"]
+    });
+    [
+        json!({
+            "name": "protean.query_traces",
+            "title": "Query Traces",
+            "description": "Queries recent request traces (newest-first) for incident triage. Optional filters: moduleId, errorsOnly, status, minLatencyMs, since (epoch ms), beforeSeq (page into the past), and limit. All filters combine with AND. The result carries enabled (protean.trace.enabled) so an empty traces[] is distinguishable from capture being off.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "moduleId": {"type": "string", "description": "Only traces attributed to this module. All if omitted"},
+                    "errorsOnly": {"type": "boolean", "description": "Only failed requests (thrown exception or status >= 500). Default false"},
+                    "status": {"type": "integer", "description": "Only traces with this exact HTTP status code"},
+                    "minLatencyMs": {"type": "integer", "description": "Only traces at least this many ms (slow-request hunting)"},
+                    "since": {"type": "integer", "description": "Only traces recorded at/after this epoch-millis lower bound"},
+                    "beforeSeq": {"type": "integer", "description": "Only traces older than this seq (cursor for paging into the past)"},
+                    "limit": {"type": "integer", "description": format!("Maximum number to return (default {MCP_TRACE_DEFAULT_LIMIT}, max {MCP_TRACE_MAX_LIMIT})")}
+                }
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "enabled": {"type": "boolean", "description": "false when protean.trace.enabled is off — an empty traces[] then means \"capture is off\", not \"nothing matched\""},
+                    "traces": {"type": "array", "items": trace}
+                },
+                "required": ["enabled", "traces"]
+            },
+            "annotations": {"readOnlyHint": true}
+        }),
+        json!({
+            "name": "protean.module_metrics",
+            "title": "Module Metrics",
+            "description": "Returns per-module aggregated request metrics (count, error count/rate, latency p50/p95/p99, max, last-seen). With moduleId, one module; without it, all tracked modules. Requires protean.trace.metrics.enabled.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "moduleId": {"type": "string", "description": "Metrics for this module only. All tracked modules if omitted"}
+                }
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "enabled": {"type": "boolean", "description": "Whether protean.trace.metrics.enabled is on (metrics is empty when false)"},
+                    "metrics": {"type": "array", "items": metric}
+                },
+                "required": ["enabled", "metrics"]
+            },
+            "annotations": {"readOnlyHint": true}
+        }),
+    ]
+}
+
+/// Runs a trace tool. Both are reads, which Rust does not authorize (§4.1), and neither has a
+/// required argument, so every outcome is a tool result.
+fn mcp_trace_call(hub: &ConsoleStreamHub, name: &str, arguments: Option<&Value>) -> Value {
+    let argument = |field: &str| arguments.and_then(|arguments| arguments.get(field));
+    // Jackson's `asInt`/`asLong`: only a JSON number counts, and a fraction truncates.
+    let number = |field: &str| {
+        argument(field).and_then(|value| value.as_i64().or_else(|| value.as_f64().map(|value| value as i64)))
+    };
+    let module_id = mcp_optional(arguments, "moduleId");
+    if name == "protean.module_metrics" {
+        let metrics = hub.metrics();
+        // Java's `TraceMetrics.enabled()` is the effective switch: metrics need trace capture.
+        if !(hub.traces().enabled() && metrics.enabled()) {
+            return mcp_tool_ok(
+                "metrics disabled (set protean.trace.metrics.enabled=true)".into(),
+                json!({"enabled": false, "metrics": []}),
+            );
+        }
+        let snapshots = match module_id {
+            Some(module_id) => metrics.snapshot(Some(&module_id)).into_iter().collect(),
+            None => metrics.snapshots(),
+        };
+        return mcp_tool_ok(
+            format!("{} module metric(s)", snapshots.len()),
+            json!({"enabled": true, "metrics": snapshots}),
+        );
+    }
+    let limit = match number("limit") {
+        Some(limit) if limit > 0 => limit.min(MCP_TRACE_MAX_LIMIT),
+        _ => MCP_TRACE_DEFAULT_LIMIT,
+    };
+    // Jackson's `asBoolean(false)`: true, a non-zero number, or the text "true".
+    let errors_only = match argument("errorsOnly") {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(_)) => number("errorsOnly").is_some_and(|value| value != 0),
+        Some(Value::String(text)) => text.trim() == "true",
+        _ => false,
+    };
+    // A negative bound excludes nothing, as it does over Java's signed longs; a negative cursor
+    // and a status no response can carry exclude everything.
+    let lower_bound = |field: &str| number(field).map(|value| value.max(0) as u64);
+    let status = number("status").map(u16::try_from);
+    let traces = hub.traces();
+    let matched = if matches!(status, Some(Err(_))) {
+        Vec::new()
+    } else {
+        traces.recent(TraceQuery {
+            limit: limit as usize,
+            module_id,
+            errors_only,
+            status: status.and_then(Result::ok),
+            min_latency_ms: lower_bound("minLatencyMs"),
+            since: lower_bound("since"),
+            before_seq: lower_bound("beforeSeq"),
+        })
+    };
+    let enabled = traces.enabled();
+    let summary = if enabled {
+        format!("{} trace(s)", matched.len())
+    } else {
+        "trace capture disabled (set protean.trace.enabled=true)".to_owned()
+    };
+    mcp_tool_ok(summary, json!({"enabled": enabled, "traces": matched}))
+}
+
 /// Runs one module tool. `Err` is the `INVALID_ARGUMENT` detail Java raises as a protocol error;
 /// every other outcome, failures included, is a tool result.
 fn mcp_module_call(
@@ -1353,7 +1603,9 @@ fn mcp_module_call(
     // Java authorizes before the tool reads its arguments; reads carry no Rust action.
     let action = match name {
         "protean.deploy_module" => Some((ControlAction::Deploy, "DEPLOY")),
-        "protean.update_module" => Some((ControlAction::Deploy, "UPDATE")),
+        "protean.update_module"
+        | "protean.patch_module"
+        | "protean.reload_module_resources" => Some((ControlAction::Deploy, "UPDATE")),
         "protean.rollback_module" => Some((ControlAction::Rollback, "UPDATE")),
         "protean.uninstall_module" => Some((ControlAction::Uninstall, "DELETE")),
         "protean.approve_module" => Some((ControlAction::Approve, "APPROVE")),
@@ -1438,6 +1690,36 @@ fn mcp_module_call(
                     };
                     mcp_tool_ok(text, json!(saved))
                 })
+        }
+        "protean.patch_module" | "protean.reload_module_resources" => {
+            let id = required("id")?;
+            match mcp_existing_module(source, &id) {
+                Err(absent) => Err(absent),
+                Ok((module_id, _)) => {
+                    let input = serde_json::from_value::<ArtifactPatchInput>(
+                        arguments.cloned().unwrap_or_else(|| json!({})),
+                    )
+                    .map_err(|error| format!("{tool}: {error}"))?;
+                    let reload = name == "protean.reload_module_resources";
+                    match prepare_patch(source, &module_id, input, reload) {
+                        Err(PatchFailure::InvalidRoute(error)) => {
+                            return Err(format!("{tool}: {error}"));
+                        }
+                        Err(failure) => Err(mcp_patch_failure(tool, &id, failure)),
+                        Ok(request) => {
+                            module_result(execute_control_command(source, ControlCommand::Deploy(request)))
+                                .map(|saved| {
+                                    let text = if reload {
+                                        format!("Resources reloaded for module {}", saved.id)
+                                    } else {
+                                        format!("Module {} patched (v{})", saved.id, saved.version)
+                                    };
+                                    mcp_tool_ok(text, json!(saved))
+                                })
+                        }
+                    }
+                }
+            }
         }
         "protean.rollback_module" => {
             let id = required("id")?;
@@ -1967,14 +2249,16 @@ pub fn with_request_traces(
 }
 
 /// Mounts Protean's `TraceAdminController` surface (`/platform/traces`, `/metrics`, `/stream`)
-/// over the hub's store and metrics, and records the application's requests into them.
+/// over the hub's store and metrics, and records the application's requests into them. When
+/// the router serves MCP, `query_traces` and `module_metrics` read the same store and metrics.
 pub fn with_trace_surface(router: Router, hub: Arc<ConsoleStreamHub>) -> Router {
     let (traces, metrics) = (hub.traces().clone(), hub.metrics().clone());
     with_request_traces(
         router
             .merge(trace_router(traces.clone()))
             .merge(trace_metrics_router(metrics.clone()))
-            .merge(trace_stream_router(hub)),
+            .merge(trace_stream_router(hub.clone()))
+            .layer(axum::Extension(hub)),
         traces,
         metrics,
     )
@@ -2555,36 +2839,46 @@ pub struct ArtifactPatchInput {
     pub signed_artifact: protrus_artifact::SignedArtifact,
 }
 
-async fn patch_module(
-    State(WebState { source, .. }): State<WebState>,
-    Path(raw): Path<String>,
-    Json(input): Json<ArtifactPatchInput>,
-) -> Result<Json<ModuleStatus>, (StatusCode, Json<ErrorBody>)> {
-    let id = ModuleId::parse(raw).map_err(invalid_module_id)?;
-    if input.record.module_id != id || input.signed_artifact.bundle.manifest.id != id {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorBody {
-                code: "invalid_patch",
-                message: "path module id must match the record and signed artifact manifest".into(),
-            }),
-        ));
+/// Why a patch envelope does not stand for a deploy request. REST and MCP report these
+/// differently, so the checks are shared and the rendering is not.
+enum PatchFailure {
+    /// A `reload-resources` delta touches a path outside `resources/`.
+    NotResources,
+    /// The target id differs from the record or the signed manifest.
+    IdMismatch,
+    ModuleNotFound,
+    BaseNotFound(String),
+    InvalidPatch(String),
+    CandidateMismatch,
+    InvalidRoute(String),
+    Unavailable(String),
+}
+
+/// Checks that the signed candidate is exactly the stored base artifact with the delta applied,
+/// and returns the deploy request it stands for. `resources_only` is the reload-resources rule.
+fn prepare_patch(
+    source: &dyn ControlPlaneSource,
+    id: &ModuleId,
+    input: ArtifactPatchInput,
+    resources_only: bool,
+) -> Result<protrus_gate::DeployRequest, PatchFailure> {
+    let resource_path = |path: &str| path.starts_with("resources/");
+    if resources_only
+        && (input.add_or_replace.keys().any(|path| !resource_path(path))
+            || input.remove.iter().any(|path| !resource_path(path)))
+    {
+        return Err(PatchFailure::NotResources);
     }
-    if source.module(&id).map_err(status_unavailable)?.is_none() {
-        return Err(module_not_found(&id));
+    if &input.record.module_id != id || &input.signed_artifact.bundle.manifest.id != id {
+        return Err(PatchFailure::IdMismatch);
+    }
+    if source.module(id).map_err(PatchFailure::Unavailable)?.is_none() {
+        return Err(PatchFailure::ModuleNotFound);
     }
     let base = source
         .artifact(&input.base_digest)
-        .map_err(status_unavailable)?
-        .ok_or_else(|| {
-            (
-                StatusCode::CONFLICT,
-                Json(ErrorBody {
-                    code: "patch_base_not_found",
-                    message: input.base_digest.0.clone(),
-                }),
-            )
-        })?;
+        .map_err(PatchFailure::Unavailable)?
+        .ok_or_else(|| PatchFailure::BaseNotFound(input.base_digest.0.clone()))?;
     let expected = base
         .bundle
         .apply_patch(&protrus_artifact::ArtifactPatch {
@@ -2593,25 +2887,11 @@ async fn patch_module(
             remove: input.remove,
             version: input.version,
         })
-        .map_err(|error| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorBody {
-                    code: "invalid_patch",
-                    message: error.to_string(),
-                }),
-            )
-        })?;
+        .map_err(|error| PatchFailure::InvalidPatch(error.to_string()))?;
     if expected != input.signed_artifact.bundle {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorBody {
-                code: "patch_candidate_mismatch",
-                message: "signed artifact does not equal the requested patch result".into(),
-            }),
-        ));
+        return Err(PatchFailure::CandidateMismatch);
     }
-    let request = protrus_gate::DeployRequest {
+    Ok(protrus_gate::DeployRequest {
         idempotency_key: input.idempotency_key,
         expected_revision: input.expected_revision,
         record: input.record,
@@ -2620,22 +2900,18 @@ async fn patch_module(
             .into_iter()
             .map(|route| protrus_router::RouteKey::parse(route.method, route.path))
             .collect::<Result<_, _>>()
-            .map_err(|error| invalid_deploy(error.to_string()))?,
+            .map_err(|error| PatchFailure::InvalidRoute(error.to_string()))?,
         signed_artifact: Some(input.signed_artifact),
-    };
-    source
-        .deploy(request)
-        .map(|record| module_status(source.as_ref(), record))
-        .map(Json)
-        .map_err(|message| {
-            (
-                StatusCode::CONFLICT,
-                Json(ErrorBody {
-                    code: "patch_rejected",
-                    message,
-                }),
-            )
-        })
+    })
+}
+
+async fn patch_module(
+    State(state): State<WebState>,
+    principal: Option<axum::Extension<AuthenticatedPrincipal>>,
+    Path(raw): Path<String>,
+    Json(input): Json<ArtifactPatchInput>,
+) -> Result<Json<ModuleStatus>, (StatusCode, Json<ErrorBody>)> {
+    apply_patch(state, principal, raw, input, false)
 }
 
 /// Resource updates retain artifact immutability: the caller supplies a delta and the complete
@@ -2643,22 +2919,64 @@ async fn patch_module(
 /// activated as a new revision; this is intentionally not Java's in-place classpath reload.
 async fn reload_resources(
     State(state): State<WebState>,
+    principal: Option<axum::Extension<AuthenticatedPrincipal>>,
     Path(raw): Path<String>,
     Json(input): Json<ArtifactPatchInput>,
 ) -> Result<Json<ModuleStatus>, (StatusCode, Json<ErrorBody>)> {
-    let resource_path = |path: &str| path.starts_with("resources/");
-    if input.add_or_replace.keys().any(|path| !resource_path(path))
-        || input.remove.iter().any(|path| !resource_path(path))
-    {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorBody {
-                code: "invalid_resource_patch",
-                message: "reload-resources only accepts paths under resources/".into(),
-            }),
-        ));
-    }
-    patch_module(State(state), Path(raw), Json(input)).await
+    apply_patch(state, principal, raw, input, true)
+}
+
+/// A patch deploys a new revision, so it is authorized as `PUT` is.
+fn apply_patch(
+    state: WebState,
+    principal: Option<axum::Extension<AuthenticatedPrincipal>>,
+    raw: String,
+    input: ArtifactPatchInput,
+    resources_only: bool,
+) -> Result<Json<ModuleStatus>, (StatusCode, Json<ErrorBody>)> {
+    let id = ModuleId::parse(raw).map_err(invalid_module_id)?;
+    let error = |status, code, message| (status, Json(ErrorBody { code, message }));
+    let request = prepare_patch(&*state.source, &id, input, resources_only).map_err(|failure| {
+        match failure {
+            PatchFailure::NotResources => error(
+                StatusCode::BAD_REQUEST,
+                "invalid_resource_patch",
+                "reload-resources only accepts paths under resources/".into(),
+            ),
+            PatchFailure::IdMismatch => error(
+                StatusCode::BAD_REQUEST,
+                "invalid_patch",
+                "path module id must match the record and signed artifact manifest".into(),
+            ),
+            PatchFailure::ModuleNotFound => module_not_found(&id),
+            PatchFailure::BaseNotFound(digest) => {
+                error(StatusCode::CONFLICT, "patch_base_not_found", digest)
+            }
+            PatchFailure::InvalidPatch(message) => {
+                error(StatusCode::BAD_REQUEST, "invalid_patch", message)
+            }
+            PatchFailure::CandidateMismatch => error(
+                StatusCode::BAD_REQUEST,
+                "patch_candidate_mismatch",
+                "signed artifact does not equal the requested patch result".into(),
+            ),
+            PatchFailure::InvalidRoute(message) => invalid_deploy(message),
+            PatchFailure::Unavailable(message) => status_unavailable(message),
+        }
+    })?;
+    dispatch_control_command(
+        &*state.source,
+        &*state.authorizer,
+        principal.as_ref().map(|principal| &principal.0),
+        ControlCommand::Deploy(request),
+    )
+    .and_then(|result| match result {
+        ControlCommandResult::Module(record) => Ok(record),
+        _ => Err("unexpected control command result".into()),
+    })
+    .map(|record| module_status(state.source.as_ref(), record))
+    .map(Json)
+    .map_err(|message| error(StatusCode::CONFLICT, "patch_rejected", message))
 }
 #[derive(Deserialize)]
 struct ApproverParams {
@@ -3801,6 +4119,7 @@ mod tests {
         record.artifact_digest = candidate.bundle.digest().unwrap().0;
         let response = patch_module(
             State(WebState::new(source)),
+            None,
             Path("hello".into()),
             Json(ArtifactPatchInput {
                 idempotency_key: "patch-hello".into(),
@@ -3829,6 +4148,7 @@ mod tests {
             .unwrap();
         let error = reload_resources(
             State(WebState::new(source)),
+            None,
             Path("hello".into()),
             Json(ArtifactPatchInput {
                 idempotency_key: "resource-wrong-path".into(),
@@ -3870,6 +4190,7 @@ mod tests {
         record.artifact_digest = candidate.bundle.digest().unwrap().0;
         let status = reload_resources(
             State(WebState::new(source)),
+            None,
             Path("hello".into()),
             Json(ArtifactPatchInput {
                 idempotency_key: "resource-good".into(),
@@ -4984,6 +5305,26 @@ mod tests {
         assert_eq!(unknown["error"]["code"], -32602);
         assert_eq!(unknown["error"]["data"]["code"], "UNKNOWN_TOOL");
         assert_eq!(unknown["error"]["message"], "[UNKNOWN_TOOL] unknown tool: protean.nope");
+        // Java tools with no Rust concept behind them stay unregistered (design 17 §4.3).
+        for absent in [
+            "protean.deploy_shared_lib",
+            "protean.list_shared_libs",
+            "protean.get_shared_lib",
+            "protean.remove_shared_lib",
+            "protean.scope_list",
+            "protean.scope_get",
+            "protean.scope_create",
+            "protean.scope_open",
+            "protean.scope_close",
+            "protean.scope_detach",
+            "protean.scope_destroy",
+            "protean.list_runtimes",
+            "protean.get_module_source",
+        ] {
+            assert!(!names.contains(&absent), "{absent}");
+            let (_, unknown) = call(absent, json!({})).await;
+            assert_eq!(unknown["error"]["data"]["code"], "UNKNOWN_TOOL", "{absent}");
+        }
     }
     #[tokio::test]
     async fn mcp_module_tools_authorize_before_reading_arguments() {
@@ -4991,6 +5332,8 @@ mod tests {
         for (tool, rust_action, java_action) in [
             ("protean.deploy_module", ControlAction::Deploy, "DEPLOY"),
             ("protean.update_module", ControlAction::Deploy, "UPDATE"),
+            ("protean.patch_module", ControlAction::Deploy, "UPDATE"),
+            ("protean.reload_module_resources", ControlAction::Deploy, "UPDATE"),
             ("protean.rollback_module", ControlAction::Rollback, "UPDATE"),
             ("protean.uninstall_module", ControlAction::Uninstall, "DELETE"),
             ("protean.approve_module", ControlAction::Approve, "APPROVE"),
@@ -5011,6 +5354,228 @@ mod tests {
         let (_, read) = send(app, mcp_call("protean.get_module", json!({"id": "hello"}))).await;
         assert_eq!(read["result"]["isError"], false);
         assert_eq!(authorizer.0.lock().unwrap().len(), calls);
+    }
+    /// A patch envelope for the `hello` fixture: `delta` over the base artifact, signed as such.
+    fn patch_envelope(delta: BTreeMap<String, Vec<u8>>) -> Value {
+        let base = Source::base_artifact();
+        let base_digest = base.bundle.digest().unwrap();
+        let patch = protrus_artifact::ArtifactPatch {
+            base_digest: base_digest.clone(),
+            add_or_replace: delta,
+            remove: vec![],
+            version: Some("2".into()),
+        };
+        let candidate = protrus_artifact::SignedArtifact {
+            bundle: base.bundle.apply_patch(&patch).unwrap(),
+            signer_key_id: "fixture".into(),
+            signature: vec![7; 64],
+        };
+        let mut record = Source.module(&ModuleId::parse("hello").unwrap()).unwrap().unwrap();
+        record.artifact_digest = candidate.bundle.digest().unwrap().0;
+        json!({
+            "id": "hello",
+            "idempotency_key": "patch-hello",
+            "expected_revision": 1,
+            "record": record,
+            "routes": [],
+            "base_digest": base_digest,
+            "add_or_replace": patch.add_or_replace,
+            "version": "2",
+            "signed_artifact": candidate
+        })
+    }
+    #[tokio::test]
+    async fn mcp_patch_tools_share_the_rest_patch_checks() {
+        let app = || router_with_mcp(Arc::new(Source), true);
+        let call = |name: &str, arguments: Value| send(app(), mcp_call(name, arguments));
+        let resource = || BTreeMap::from([("resources/message.txt".to_owned(), b"next".to_vec())]);
+
+        let (_, patched) = call("protean.patch_module", patch_envelope(resource())).await;
+        assert_eq!(patched["result"]["isError"], false, "{patched}");
+        assert_eq!(patched["result"]["content"][0]["text"], "Module hello patched (v1)");
+        assert_eq!(patched["result"]["structuredContent"]["id"], "hello");
+        let (_, reloaded) = call("protean.reload_module_resources", patch_envelope(resource())).await;
+        assert_eq!(reloaded["result"]["content"][0]["text"], "Resources reloaded for module hello");
+
+        // reload-resources keeps the REST rule: only resources/ may change.
+        let code = BTreeMap::from([("component.wasm".to_owned(), vec![1])]);
+        let (_, outside) = call("protean.reload_module_resources", patch_envelope(code.clone())).await;
+        assert_eq!(outside["result"]["isError"], true);
+        assert_eq!(
+            outside["result"]["content"][0]["text"],
+            "reload_module_resources: only paths under resources/ can be reloaded"
+        );
+        let (_, code_patch) = call("protean.patch_module", patch_envelope(code)).await;
+        assert_eq!(code_patch["result"]["isError"], false, "patch_module may change any path");
+
+        // The signed candidate must be exactly the delta's result.
+        let mut forged = patch_envelope(resource());
+        forged["version"] = json!("3");
+        let (_, mismatch) = call("protean.patch_module", forged).await;
+        assert_eq!(
+            mismatch["result"]["content"][0]["text"],
+            "patch_module: signed artifact does not equal the requested patch result"
+        );
+        let mut elsewhere = patch_envelope(resource());
+        elsewhere["record"]["module_id"] = json!("other");
+        let (_, renamed) = call("protean.patch_module", elsewhere).await;
+        assert_eq!(
+            renamed["result"]["content"][0]["text"],
+            "patch_module: id must match the record and signed artifact manifest"
+        );
+
+        let mut ghost = patch_envelope(resource());
+        ghost["id"] = json!("ghost");
+        let (_, absent) = call("protean.patch_module", ghost).await;
+        assert_eq!(absent["result"]["structuredContent"]["code"], "MODULE_NOT_FOUND");
+        assert_eq!(absent["result"]["structuredContent"]["moduleId"], "ghost");
+        let (_, blank) = call("protean.reload_module_resources", json!({"id": " "})).await;
+        assert_eq!(
+            blank["error"]["message"],
+            "[INVALID_ARGUMENT] reload_module_resources: id is required"
+        );
+        let (_, malformed) = call("protean.patch_module", json!({"id": "hello"})).await;
+        assert_eq!(malformed["error"]["data"]["code"], "INVALID_ARGUMENT");
+    }
+    #[tokio::test]
+    async fn rest_patch_is_authorized_as_a_deploy() {
+        let authorizer = Arc::new(DenyAndRecordAuthorizer(std::sync::Mutex::new(Vec::new())));
+        let resource = BTreeMap::from([("resources/message.txt".to_owned(), b"next".to_vec())]);
+        for uri in ["/platform/modules/hello", "/platform/modules/hello/reload-resources"] {
+            let app = router_with_mcp_and_authorizer(Arc::new(Source), false, authorizer.clone());
+            let method = if uri.ends_with("hello") { "PATCH" } else { "POST" };
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(patch_envelope(resource.clone()).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT, "{uri}");
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body["code"], "patch_rejected");
+            assert_eq!(body["message"], "denied by fixture");
+            assert_eq!(authorizer.0.lock().unwrap().last(), Some(&(None, ControlAction::Deploy)));
+        }
+    }
+    #[tokio::test]
+    async fn mcp_trace_tools_read_the_mounted_trace_surface() {
+        let hub = Arc::new(ConsoleStreamHub::start(
+            Arc::new(TraceStore::new(8)),
+            Arc::new(TraceMetrics::new(4, 8)),
+            Arc::new(Source),
+            || 10_000,
+            ConsoleStreamSettings::default(),
+        ));
+        let list = || {
+            Request::post("/platform/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#))
+                .unwrap()
+        };
+        let names = |listed: &Value| -> Vec<String> {
+            listed["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        // Without a trace surface there is nothing to read, so the tools are not there.
+        let bare = || router_with_mcp(Arc::new(Source), true);
+        let (_, listed) = send(bare(), list()).await;
+        assert!(!names(&listed).iter().any(|name| MCP_TRACE_TOOLS.contains(&name.as_str())));
+        let (_, unknown) = send(bare(), mcp_call("protean.query_traces", json!({}))).await;
+        assert_eq!(unknown["error"]["data"]["code"], "UNKNOWN_TOOL");
+
+        // Recording stays off so the MCP calls do not trace themselves into the assertions.
+        hub.traces().set_enabled(false);
+        let app = || with_trace_surface(router_with_mcp(Arc::new(Source), true), hub.clone());
+        let call = |name: &str, arguments: Value| send(app(), mcp_call(name, arguments));
+        let (_, listed) = send(app(), list()).await;
+        assert!(names(&listed).ends_with(&MCP_TRACE_TOOLS.map(str::to_owned)));
+        let (_, off) = call("protean.query_traces", json!({})).await;
+        assert_eq!(off["result"]["structuredContent"], json!({"enabled": false, "traces": []}));
+        assert_eq!(
+            off["result"]["content"][0]["text"],
+            "trace capture disabled (set protean.trace.enabled=true)"
+        );
+
+        for (epoch, status, latency) in [(1_000, 200, 5), (2_000, 503, 40), (3_000, 200, 90)] {
+            hub.traces().record(protrus_observe::TraceInput {
+                epoch_millis: epoch,
+                method: "GET".into(),
+                uri: "/hello".into(),
+                pattern: Some("/hello".into()),
+                module_id: Some("hello".into()),
+                status,
+                latency_ms: latency,
+                error: None,
+                trace_id: None,
+            });
+        }
+        let seqs = |result: &Value| -> Vec<u64> {
+            result["result"]["structuredContent"]["traces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|trace| trace["seq"].as_u64().unwrap())
+                .collect()
+        };
+        let (_, all) = call("protean.query_traces", json!({})).await;
+        assert_eq!(all["result"]["structuredContent"]["enabled"], false);
+        assert_eq!(seqs(&all), [3, 2, 1], "newest first");
+        assert_eq!(all["result"]["structuredContent"]["traces"][0]["latencyMs"], 90);
+        hub.traces().set_enabled(true);
+        for (arguments, expected) in [
+            (json!({"errorsOnly": true}), vec![2]),
+            (json!({"errorsOnly": "true"}), vec![2]),
+            (json!({"status": 200}), vec![3, 1]),
+            (json!({"status": 70_000}), vec![]),
+            (json!({"minLatencyMs": 40, "since": 2_500}), vec![3]),
+            (json!({"minLatencyMs": -1}), vec![3, 2, 1]),
+            (json!({"beforeSeq": 3, "limit": 1}), vec![2]),
+            (json!({"beforeSeq": -1}), vec![]),
+            (json!({"limit": 0}), vec![3, 2, 1]),
+            (json!({"moduleId": "other"}), vec![]),
+            (json!({"moduleId": " ", "status": "200"}), vec![3, 2, 1]),
+        ] {
+            hub.traces().set_enabled(false);
+            let (_, result) = call("protean.query_traces", arguments.clone()).await;
+            hub.traces().set_enabled(true);
+            assert_eq!(seqs(&result), expected, "{arguments}");
+        }
+        let (_, counted) = call("protean.query_traces", json!({"limit": 2})).await;
+        assert_eq!(counted["result"]["structuredContent"]["enabled"], true);
+        assert_eq!(counted["result"]["content"][0]["text"], "2 trace(s)");
+        let (_, malformed) = call("protean.query_traces", json!([1])).await;
+        assert_eq!(malformed["error"]["data"]["code"], "INVALID_ARGUMENT");
+
+        // Metrics follow Java's effective switch: aggregation needs capture as well.
+        hub.metrics().set_enabled(true);
+        hub.metrics().observe(Some("hello"), 200, 7, None, 4_000);
+        hub.traces().set_enabled(false);
+        let (_, off) = call("protean.module_metrics", json!({})).await;
+        assert_eq!(off["result"]["structuredContent"], json!({"enabled": false, "metrics": []}));
+        assert_eq!(
+            off["result"]["content"][0]["text"],
+            "metrics disabled (set protean.trace.metrics.enabled=true)"
+        );
+        hub.traces().set_enabled(true);
+        let (_, one) = call("protean.module_metrics", json!({"moduleId": "hello"})).await;
+        assert_eq!(one["result"]["structuredContent"]["enabled"], true);
+        assert_eq!(one["result"]["structuredContent"]["metrics"][0]["moduleId"], "hello");
+        assert_eq!(one["result"]["structuredContent"]["metrics"][0]["count"], 1);
+        assert_eq!(one["result"]["content"][0]["text"], "1 module metric(s)");
+        let (_, none) = call("protean.module_metrics", json!({"moduleId": "ghost"})).await;
+        assert_eq!(none["result"]["structuredContent"]["metrics"], json!([]));
     }
     #[tokio::test]
     async fn mcp_config_tools_follow_the_protean_contract() {

@@ -501,6 +501,7 @@ pub struct McpSessionStore {
     page_size: std::sync::atomic::AtomicUsize,
     tools: std::sync::RwLock<Vec<Arc<dyn McpTool>>>,
     inflight: std::sync::Mutex<BTreeMap<String, Arc<mcp_features::McpCancellation>>>,
+    strict_schema: std::sync::atomic::AtomicBool,
 }
 
 impl Default for McpSessionStore {
@@ -513,6 +514,7 @@ impl Default for McpSessionStore {
             page_size: std::sync::atomic::AtomicUsize::new(MCP_DEFAULT_PAGE_SIZE),
             tools: std::sync::RwLock::default(),
             inflight: std::sync::Mutex::default(),
+            strict_schema: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -995,6 +997,25 @@ async fn mcp_respond(
     {
         return mcp_session_problem(session_id, StatusCode::NOT_FOUND).into_response();
     }
+    // Every tool the server lists, in Java's registration order, with registered tools laid over.
+    let tool_list = || {
+        let mut tools = mcp_module_tools();
+        if traces.is_some() {
+            tools.extend(mcp_trace_tools());
+        }
+        if config.is_some() {
+            tools.extend(mcp_config_tools());
+        }
+        // Java registers the shared-lib and scope tools whenever MCP is on and gates each call.
+        tools.extend(shared_lib::mcp_shared_lib_tools());
+        tools.extend(scope::mcp_scope_tools());
+        mcp.overlay_registered_tools(&mut tools);
+        tools
+    };
+    let called_tool = (method == "tools/call")
+        .then(|| message.pointer("/params/name").and_then(Value::as_str))
+        .flatten()
+        .and_then(|name| tool_list().into_iter().find(|tool| tool["name"] == name));
     let mut result = match method {
         "initialize" => json!({
             "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -1066,7 +1087,19 @@ async fn mcp_respond(
                 Err(detail) => return protocol_error("INVALID_ARGUMENT", &detail),
             }
         }
-        "tools/list" => json!({"tools": mcp_module_tools()}),
+        "tools/list" => json!({"tools": tool_list()}),
+        // Java's strict mode validates the arguments before authorization.
+        "tools/call"
+            if let Some(violations) = called_tool.as_ref().filter(|_| mcp.strict_schema()).and_then(|tool| {
+                mcp_features::input_schema_violations(tool, message.pointer("/params/arguments"))
+            }) =>
+        {
+            mcp_tool_problem(
+                "INVALID_ARGUMENT",
+                &format!("arguments violate inputSchema: {violations}"),
+                json!({}),
+            )
+        }
         "tools/call"
             if message
                 .pointer("/params/name")
@@ -1197,20 +1230,17 @@ async fn mcp_respond(
             }),
         );
     }
-    if method == "tools/list"
-        && let Some(tools) = result["tools"].as_array_mut()
+    // Java's `callTool` checks a declared output schema on every successful result.
+    if let Some(tool) = &called_tool
+        && result["isError"] == false
+        && let Some(violation) =
+            mcp_features::output_schema_violation(tool, result.get("structuredContent"), mcp.strict_schema())
     {
-        if traces.is_some() {
-            tools.extend(mcp_trace_tools());
-        }
-        if config.is_some() {
-            tools.extend(mcp_config_tools());
-        }
-        // Java registers the shared-lib and scope tools whenever MCP is on.
-        tools.extend(shared_lib::mcp_shared_lib_tools());
-        // Java registers the scope tools whenever MCP is on and gates each call instead.
-        tools.extend(scope::mcp_scope_tools());
-        mcp.overlay_registered_tools(tools);
+        result = mcp_tool_problem(
+            "OUTPUT_SCHEMA_VIOLATION",
+            &format!("output schema violation: {violation}"),
+            json!({}),
+        );
     }
     // Java pages each list over the complete result.
     let list_field = match method {
@@ -1374,9 +1404,11 @@ fn mcp_config_tools() -> [Value; 3] {
                             "type": "object",
                             "properties": {
                                 "key": {"type": "string"},
-                                "tier": {"type": "string"},
+                                // Java declares both as strings but sends null for an applied or
+                                // unknown key, which its own strict mode rejects (design 17 §4.6).
+                                "tier": {"type": ["string", "null"]},
                                 "outcome": {"type": "string"},
-                                "reason": {"type": "string"}
+                                "reason": {"type": ["string", "null"]}
                             },
                             "required": ["key", "outcome"]
                         }
@@ -1489,6 +1521,7 @@ fn mcp_error_code(code: &str) -> (Option<i32>, &'static str) {
         "STATE_CONFLICT" => (None, "State conflict"),
         "SHARED_LIB_NOT_FOUND" => (None, "Shared lib not found"),
         "GATE_FAILED" => (None, "Promotion gate failed"),
+        "OUTPUT_SCHEMA_VIOLATION" => (None, "Output schema violation"),
         _ => (Some(-32603), "Internal error"),
     }
 }
@@ -1707,7 +1740,7 @@ fn mcp_module_tools() -> Vec<Value> {
                             "properties": {
                                 "runtimeId": {"type": "string", "description": "Opaque host id, joins to a module's runtimeId (main | worker:<uuid> | container:<name>)"},
                                 "mode": {"type": "string", "description": "in-process | worker | container"},
-                                "scope": {"type": "string", "description": "DB scope this runtime is bound to; null when auto-provision is off"},
+                                "scope": {"type": ["string", "null"], "description": "DB scope this runtime is bound to; null when auto-provision is off"},
                                 "state": {"type": "string", "description": "LIVE | RETIRING"},
                                 "sinceEpochMs": {"type": "integer", "description": "Start time (epoch ms) for uptime"},
                                 "moduleIds": {"type": "array", "description": "Modules hosted here; empty when warm/retiring", "items": {"type": "string"}}
@@ -6737,6 +6770,96 @@ mod tests {
         assert_eq!(events[0]["params"], json!({"progressToken": 9, "progress": 1, "total": 2, "message": "half"}));
         assert_eq!(events[1]["params"], json!({"progressToken": 9, "progress": 2, "total": 2}));
         assert_eq!(events[2]["result"]["content"][0]["text"], r#"done, meta {"progressToken":9}"#);
+    }
+    #[tokio::test]
+    async fn strict_schema_checks_input_and_accepts_every_built_in_tools_own_output() {
+        let store = Arc::new(McpSessionStore::default());
+        store.set_strict_schema(true);
+        let hub = Arc::new(ConsoleStreamHub::start(
+            Arc::new(TraceStore::new(8)),
+            Arc::new(TraceMetrics::new(4, 8)),
+            Arc::new(Source),
+            || 10_000,
+            ConsoleStreamSettings::default(),
+        ));
+        let (config, _) = config_service_with_bound_approval();
+        let app = || {
+            let router = router_with_mcp_session_store(Arc::new(Source), store.clone(), Arc::new(PermissiveControlAuthorizer));
+            let router = with_trace_surface(router, hub.clone());
+            let router = with_config(router, config.clone(), Arc::new(PermissiveControlAuthorizer));
+            let router = with_shared_libs(router, Arc::new(Libs::new()), Arc::new(PermissiveControlAuthorizer));
+            with_scopes(router, Arc::new(Scopes), Arc::new(PermissiveControlAuthorizer))
+        };
+        for (tool, arguments) in [
+            ("protean.list_modules", json!({})),
+            ("protean.get_module", json!({"id": "hello"})),
+            ("protean.list_runtimes", json!({})),
+            ("protean.module_versions", json!({"id": "hello"})),
+            ("protean.deploy_module", deploy_envelope()),
+            ("protean.query_traces", json!({})),
+            ("protean.module_metrics", json!({})),
+            ("config.list", json!({})),
+            ("config.get", json!({"key": "gate.approval.required"})),
+            ("config.set", json!({"changes": {"gate.approval.required": false}})),
+            ("protean.list_shared_libs", json!({})),
+            ("protean.get_shared_lib", json!({"name": "acme"})),
+            ("protean.deploy_shared_lib", json!({"name": "gizmo", "version": "1", "bytesBase64": "AA=="})),
+            ("protean.scope_list", json!({})),
+            ("protean.scope_get", json!({"name": "tenant-a"})),
+        ] {
+            let (_, called) = send(app(), mcp_call(tool, arguments)).await;
+            assert_eq!(called["result"]["isError"], false, "{tool}: {}", called["result"]);
+        }
+
+        // Strict input validation runs before authorization and the tool, as Java's.
+        let (_, wrong) = send(app(), mcp_call("protean.get_module", json!({"id": 5}))).await;
+        assert_eq!(wrong["result"]["structuredContent"]["code"], "INVALID_ARGUMENT");
+        let text = wrong["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("[INVALID_ARGUMENT] arguments violate inputSchema: "), "{text}");
+
+        // A registered tool's output is held to its schema: fully under strict, only the
+        // top-level guard otherwise.
+        struct Shaped;
+        impl McpTool for Shaped {
+            fn name(&self) -> String {
+                "consumer.shaped".into()
+            }
+            fn description(&self) -> String {
+                "returns a nested field of the wrong type".into()
+            }
+            fn input_schema(&self) -> Value {
+                json!({"type": "object"})
+            }
+            fn output_schema(&self) -> Option<Value> {
+                Some(json!({"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}))
+            }
+            fn call(&self, arguments: &Value, _: &McpCallContext) -> McpToolOutcome {
+                match arguments.get("shape").and_then(Value::as_str) {
+                    Some("missing") => McpToolOutcome::structured("no n", json!({})),
+                    Some("text") => McpToolOutcome::text("no structured content"),
+                    _ => McpToolOutcome::structured("n is text", json!({"n": "one"})),
+                }
+            }
+        }
+        store.register_tool(Arc::new(Shaped)).await;
+        let (_, nested) = send(app(), mcp_call("consumer.shaped", json!({}))).await;
+        assert_eq!(nested["result"]["structuredContent"]["code"], "OUTPUT_SCHEMA_VIOLATION");
+        assert_eq!(nested["result"]["structuredContent"]["title"], "Output schema violation");
+        store.set_strict_schema(false);
+        let (_, slipped) = send(app(), mcp_call("consumer.shaped", json!({}))).await;
+        assert_eq!(slipped["result"]["content"][0]["text"], "n is text");
+        let (_, missing) = send(app(), mcp_call("consumer.shaped", json!({"shape": "missing"}))).await;
+        assert_eq!(
+            missing["result"]["content"][0]["text"],
+            "[OUTPUT_SCHEMA_VIOLATION] output schema violation: missing required field: n"
+        );
+        let (_, absent) = send(app(), mcp_call("consumer.shaped", json!({"shape": "text"}))).await;
+        assert_eq!(
+            absent["result"]["content"][0]["text"],
+            "[OUTPUT_SCHEMA_VIOLATION] output schema violation: structuredContent missing or not an object (outputSchema declared)"
+        );
+        let (_, loose) = send(app(), mcp_call("protean.get_module", json!({"id": 5}))).await;
+        assert_ne!(loose["result"]["structuredContent"]["code"], "INVALID_ARGUMENT", "strict off skips input validation");
     }
     #[tokio::test]
     async fn resource_update_bridge_notifies_the_module_list_and_its_versions() {

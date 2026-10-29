@@ -625,3 +625,61 @@ impl McpSessionStore {
         }
     }
 }
+
+impl McpSessionStore {
+    /// `mcp.strict-schema` (LIVE, default off): full JSON Schema checks of tool input and output.
+    pub fn strict_schema(&self) -> bool {
+        self.strict_schema.load(Ordering::SeqCst)
+    }
+
+    pub fn set_strict_schema(&self, strict: bool) {
+        self.strict_schema.store(strict, Ordering::SeqCst);
+    }
+}
+
+/// Every message of validating `instance` against `schema` (draft 2020-12, as Java's networknt
+/// validator), or the reason the schema itself does not compile.
+fn schema_violations(schema: &Value, instance: &Value) -> Vec<String> {
+    match jsonschema::draft202012::new(schema) {
+        Ok(validator) => validator
+            .iter_errors(instance)
+            // Java's networknt messages lead with the JSON path of the offending value.
+            .map(|error| format!("${}: {error}", error.instance_path().as_str().replace('/', ".")))
+            .collect(),
+        Err(error) => vec![format!("invalid schema: {error}")],
+    }
+}
+
+/// Strict mode's input check: the arguments (`{}` when absent or null, as Java substitutes)
+/// against the tool's `inputSchema`, violations joined by `; `.
+pub(super) fn input_schema_violations(tool: &Value, arguments: Option<&Value>) -> Option<String> {
+    let schema = tool.get("inputSchema")?;
+    let empty = json!({});
+    let arguments = arguments.filter(|arguments| !arguments.is_null()).unwrap_or(&empty);
+    let violations = schema_violations(schema, arguments);
+    (!violations.is_empty()).then(|| violations.join("; "))
+}
+
+/// Java's `outputSchemaViolation`, or under strict mode a full validation: a successful result of
+/// a tool that declares `outputSchema` must carry an object `structuredContent` that conforms.
+pub(super) fn output_schema_violation(
+    tool: &Value,
+    structured: Option<&Value>,
+    strict: bool,
+) -> Option<String> {
+    let schema = tool.get("outputSchema")?;
+    let Some(structured) = structured.filter(|structured| structured.is_object()) else {
+        return Some("structuredContent missing or not an object (outputSchema declared)".into());
+    };
+    if strict {
+        let violations = schema_violations(schema, structured);
+        return (!violations.is_empty()).then(|| violations.join("; "));
+    }
+    schema
+        .get("required")
+        .and_then(Value::as_array)?
+        .iter()
+        .map(|field| jackson_text(field).unwrap_or_default())
+        .find(|field| structured.get(field).is_none())
+        .map(|field| format!("missing required field: {field}"))
+}

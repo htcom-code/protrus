@@ -240,6 +240,13 @@ fn mcp_is_off_by_default_and_mounted_with_protean_tool_names_when_enabled() {
     }
     assert!(!response.contains("protrus."), "{response}");
 
+    // With MCP mounted, strict schema checking is a live switch on its session store.
+    let response = get_path(address, "/platform/config/mcp.strict-schema");
+    assert!(
+        response.contains(r#""value":false"#) && response.contains(r#""liveApplicable":true"#),
+        "{response}"
+    );
+
     // The registry reports the bootstrap value; mcp.enabled is restart-tier.
     let response = get_path(address, "/platform/config/mcp.enabled");
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");

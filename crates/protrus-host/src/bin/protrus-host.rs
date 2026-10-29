@@ -88,7 +88,7 @@ async fn serve_worker(
         deployment.service.clone(),
     )?;
     let service = deployment.service.clone();
-    let mount = mcp.mount(move |listener| service.add_change_listener(listener));
+    let mount = mcp.mount(&mut registry, move |listener| service.add_change_listener(listener))?;
     let application = with_scopes(
         protrus_web::router_with_worker_dispatch_and_mcp(
             deployment.service.clone(),
@@ -143,7 +143,7 @@ async fn serve_oci(
     let deployment = bootstrap.into_deployment(protrus_runtime_worker::MAX_PROXY_BODY_BYTES);
     deployment.bind_config(&mut registry)?;
     let service = deployment.service.clone();
-    let mount = mcp.mount(move |listener| service.add_change_listener(listener));
+    let mount = mcp.mount(&mut registry, move |listener| service.add_change_listener(listener))?;
     let database_credentials = deployment.database_credentials.clone();
     let auto_restart = Arc::new(LiveAutoRestart::default());
     registry.bind("worker.container.auto-restart", auto_restart.clone())?;
@@ -222,7 +222,7 @@ async fn serve_async_wasm(
             protrus_web::with_config(
                 protrus_web::with_shared_libs(
                     deployment.router_with_authorizer(
-                        mcp.mount(|listener| deployment.add_change_listener(listener)),
+                        mcp.mount(&mut registry, |listener| deployment.add_change_listener(listener))?,
                         authorizer.clone(),
                     ),
                     shared_libs,
@@ -260,21 +260,33 @@ struct McpTransport {
 }
 
 impl McpTransport {
-    /// Mounts MCP over one session store and hands its resource-update bridge to `listen`, the
-    /// deployment's module-change listener (Protean's `McpResourceUpdateBridge`).
+    /// Mounts MCP over one session store, binds `mcp.strict-schema` (LIVE) to it, and hands its
+    /// resource-update bridge to `listen`, the deployment's module-change listener (Protean's
+    /// `McpResourceUpdateBridge`).
     fn mount(
         self,
+        registry: &mut protrus_config::ConfigRegistry,
         listen: impl FnOnce(protrus_gate::ModuleChangeListener),
-    ) -> protrus_web::McpMount {
+    ) -> Result<protrus_web::McpMount, String> {
         if !self.http {
-            return protrus_web::McpMount::Off;
+            return Ok(protrus_web::McpMount::Off);
         }
         let store = Arc::new(protrus_web::McpSessionStore::default());
+        let (reader, writer) = (store.clone(), store.clone());
+        registry.bind(
+            "mcp.strict-schema",
+            Arc::new(protrus_config::FnCell {
+                get: move || serde_json::json!(reader.strict_schema()),
+                set: move |value: &serde_json::Value| {
+                    writer.set_strict_schema(value.as_bool().unwrap_or(false))
+                },
+            }),
+        )?;
         let bridge = store.resource_update_bridge();
         listen(Arc::new(move |module_id: &protrus_core::ModuleId| {
             bridge(module_id.as_str())
         }));
-        protrus_web::McpMount::On(store)
+        Ok(protrus_web::McpMount::On(store))
     }
 
     fn from_registry(registry: &protrus_config::ConfigRegistry) -> Self {

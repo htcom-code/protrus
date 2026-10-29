@@ -372,12 +372,27 @@ async fn serve_stdio(
         if response.status() == StatusCode::ACCEPTED {
             continue;
         }
+        let streamed = response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/event-stream"));
         let response_body = axum::body::to_bytes(response.into_body(), 2 * 1024 * 1024).await?;
-        if !response_body.is_empty() {
-            std::io::stdout().write_all(&response_body)?;
+        // A tools/call with a progress token answers as SSE; stdio writes each progress
+        // notification, then the response, as its own line, as Protean's stdio server does.
+        let lines: Vec<&[u8]> = if streamed {
+            response_body
+                .split(|byte| *byte == b'\n')
+                .filter_map(|line| line.strip_prefix(b"data: ".as_slice()))
+                .collect()
+        } else {
+            vec![&response_body[..]]
+        };
+        for line in lines.into_iter().filter(|line| !line.is_empty()) {
+            std::io::stdout().write_all(line)?;
             std::io::stdout().write_all(b"\n")?;
-            std::io::stdout().flush()?;
         }
+        std::io::stdout().flush()?;
     }
     if let Some(session_id) = mcp_session_id {
         let request = Request::delete("/platform/mcp")

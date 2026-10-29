@@ -287,11 +287,36 @@ impl McpToolOutcome {
     }
 }
 
-/// Who called a runtime-registered tool: Java's `McpCallContext` caller and session.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Java's `McpCallContext` for a runtime-registered tool: the caller, the session, the request's
+/// `_meta`, and its progress sink, which also carries the request's cancellation.
+#[derive(Clone, Default)]
 pub struct McpCallContext {
     pub principal: Option<super::AuthenticatedPrincipal>,
     pub session_id: Option<String>,
+    pub meta: Option<Value>,
+    pub(super) progress: Option<std::sync::Arc<McpProgress>>,
+}
+
+impl McpCallContext {
+    /// `ctx.progress().report(current, total, message)`: `Err` once the request was cancelled
+    /// (Java's `McpCancellation.Cancelled`); return it as `McpToolOutcome::Failure`.
+    pub fn report_progress(
+        &self,
+        current: u64,
+        total: u64,
+        message: Option<&str>,
+    ) -> Result<(), String> {
+        match &self.progress {
+            Some(progress) => progress.report(current, total, message),
+            None => Ok(()),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.progress
+            .as_ref()
+            .is_some_and(|progress| progress.cancellation.is_cancelled())
+    }
 }
 
 /// Protean's `McpTool`: a tool an embedder registers at runtime with
@@ -454,5 +479,149 @@ pub(super) fn call_registered_tool(
         } => Ok(super::mcp_tool_problem(&code, &detail, extensions)),
         McpToolOutcome::Failure(text) => Ok(super::mcp_tool_error(&text)),
         McpToolOutcome::InvalidParams(detail) => Err(detail),
+    }
+}
+
+/// Protean's `McpCancellation`: set by `notifications/cancelled`, observed at the next progress
+/// checkpoint.
+#[derive(Default)]
+pub struct McpCancellation {
+    reason: std::sync::Mutex<Option<String>>,
+}
+
+impl McpCancellation {
+    pub fn cancel(&self, reason: &str) {
+        *self.reason.lock().expect("cancellation lock is not poisoned") = Some(reason.to_owned());
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.reason
+            .lock()
+            .expect("cancellation lock is not poisoned")
+            .is_some()
+    }
+
+    /// `throwIfCancelled`'s message: `Request cancelled: <reason>`.
+    fn check(&self) -> Result<(), String> {
+        match &*self.reason.lock().expect("cancellation lock is not poisoned") {
+            Some(reason) => Err(format!("Request cancelled: {reason}")),
+            None => Ok(()),
+        }
+    }
+}
+
+/// One request's progress sink: `notifications/progress` on the request's own stream when the
+/// call carried `_meta.progressToken`, guarded by the request's cancellation as Java's
+/// dispatcher wraps the sink.
+pub struct McpProgress {
+    stream: Option<(Value, tokio::sync::mpsc::UnboundedSender<Value>)>,
+    step: std::sync::atomic::AtomicU64,
+    pub(super) cancellation: std::sync::Arc<McpCancellation>,
+}
+
+impl McpProgress {
+    pub(super) fn new(stream: Option<(Value, tokio::sync::mpsc::UnboundedSender<Value>)>) -> Self {
+        Self {
+            stream,
+            step: std::sync::atomic::AtomicU64::new(0),
+            cancellation: std::sync::Arc::default(),
+        }
+    }
+
+    /// `ProgressSink.report(current, total, message)`: `total` is sent only when positive.
+    pub fn report(&self, current: u64, total: u64, message: Option<&str>) -> Result<(), String> {
+        self.cancellation.check()?;
+        if let Some((token, sender)) = &self.stream {
+            let mut params = json!({"progressToken": token, "progress": current});
+            if total > 0 {
+                params["total"] = json!(total);
+            }
+            if let Some(message) = message {
+                params["message"] = json!(message);
+            }
+            let _ = sender.send(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": params
+            }));
+        }
+        Ok(())
+    }
+
+    /// The deploy tools' stage counter: Java's `report(++step, 0, stage)`.
+    fn stage(&self, stage: &str) -> Result<(), String> {
+        let step = self.step.fetch_add(1, Ordering::SeqCst) + 1;
+        self.report(step, 0, Some(stage))
+    }
+}
+
+impl protrus_gate::DeployProgress for McpProgress {
+    fn checkpoint(&self, stage: &str) -> Result<(), String> {
+        self.stage(stage)
+    }
+    fn report(&self, stage: &str) {
+        let step = self.step.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some((token, sender)) = &self.stream {
+            let _ = sender.send(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {"progressToken": token, "progress": step, "message": stage}
+            }));
+        }
+    }
+}
+
+/// Java's in-flight key: the session id (or `null`) and the request id as text.
+fn inflight_key(session_id: Option<&str>, request_id: &str) -> String {
+    format!("{}|{request_id}", session_id.unwrap_or("null"))
+}
+
+impl McpSessionStore {
+    /// Registers a request that has an id, so `notifications/cancelled` can reach it.
+    pub(super) fn begin_request(
+        &self,
+        session_id: Option<&str>,
+        request_id: &Value,
+        cancellation: std::sync::Arc<McpCancellation>,
+    ) -> Option<String> {
+        let key = inflight_key(session_id, &jackson_text(request_id)?);
+        self.inflight
+            .lock()
+            .expect("MCP in-flight lock is not poisoned")
+            .insert(key.clone(), cancellation);
+        Some(key)
+    }
+
+    pub(super) fn end_request(&self, key: Option<String>) {
+        if let Some(key) = key {
+            self.inflight
+                .lock()
+                .expect("MCP in-flight lock is not poisoned")
+                .remove(&key);
+        }
+    }
+
+    /// `notifications/cancelled`: cancels the session's in-flight request with that id. An
+    /// unknown or finished id is ignored.
+    pub(super) fn cancel_request(&self, session_id: Option<&str>, params: Option<&Value>) {
+        let Some(request_id) = params
+            .and_then(|params| params.get("requestId"))
+            .filter(|id| !id.is_null())
+            .and_then(jackson_text)
+        else {
+            return;
+        };
+        let reason = params
+            .and_then(|params| params.get("reason"))
+            .and_then(jackson_text)
+            .unwrap_or_else(|| "client cancelled".into());
+        if let Some(cancellation) = self
+            .inflight
+            .lock()
+            .expect("MCP in-flight lock is not poisoned")
+            .get(&inflight_key(session_id, &request_id))
+        {
+            cancellation.cancel(&reason);
+        }
     }
 }

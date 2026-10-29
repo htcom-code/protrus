@@ -1529,8 +1529,15 @@ delegate_control_read!(ArtifactSource, artifact, (digest: &ArtifactDigest) -> Re
 
 impl DeploySource for DockerOciControlPlane {
     fn deploy(&self, request: protrus_gate::DeployRequest) -> Result<ModuleRecord, String> {
+        self.deploy_with_progress(request, &protrus_gate::NoDeployProgress)
+    }
+    fn deploy_with_progress(
+        &self,
+        request: protrus_gate::DeployRequest,
+        progress: &dyn protrus_gate::DeployProgress,
+    ) -> Result<ModuleRecord, String> {
         let retiring = self.fence(&request.record.module_id)?;
-        match self.service.deploy(request) {
+        match self.service.deploy_with_progress(request, progress) {
             Ok(outcome) => self
                 .finish(retiring, &outcome.record)
                 .map(|_| outcome.record),

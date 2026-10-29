@@ -193,18 +193,56 @@ trace surface가 붙었을 때만(`with_trace_surface`) `tools/list`에 넣는�
 - service 실패(모르는 scope, destroy guard, provisioner 오류)는 Java dispatcher가 일반 `RuntimeException`을 다루듯
   code 없는 `isError` text다.
 
-### 4.4 아직 구현하지 않은 Java 도구
+### 4.4 shared-lib tools
 
-Java `McpConfiguration`의 아래 도구는 아직 Rust에 없다. 제외 결정이 아니라 **순차 구현 대상**이다(§4 원칙).
-구현 전까지 호출하면 `UNKNOWN_TOOL`이고, 같은 이름에 다른 의미를 임시로 붙이지 않는다(AGENTS 4).
+`protean.deploy_shared_lib`·`list_shared_libs`·`get_shared_lib`·`remove_shared_lib`와 REST
+`/platform/shared-libs`는 Java `SharedLibStore`·`SharedLibSignatureGate`·`SharedLibAdminController`·`*SharedLibTool`의
+이름·인자·결과·annotation·오류를 따르며, `with_shared_libs`가 붙인 **같은** `SharedLibSource`(host의
+`protrus_host::shared_lib::SharedLibStore`)를 쓴다. host 바이너리는 세 `execution_mode` 모두에서 붙인다.
+
+| 표면 | Java 계약 (Protrus 동일) |
+| --- | --- |
+| `GET /platform/shared-libs` · `list_shared_libs` | `{generation, libs[]}`; lib은 `{name, version, sha256, size, signerKeyId, signature}`(서명 없으면 null). text `Shared libs: N (generation G)` |
+| `GET /platform/shared-libs/{name}` · `get_shared_lib` | StoredLib; 없으면 404 / `SHARED_LIB_NOT_FOUND` problem(`shared lib not found: {name}`, `name` 확장) |
+| `POST /platform/shared-libs` (multipart) | 평행 `name`·`version`(+선택 `signerKeyId`·`signature`) field와 lib마다 `file` part = 한 bundle = 한 generation. 201 + view. 개수 불일치는 Java 문구의 `INVALID_ARGUMENT` |
+| `deploy_shared_lib` | `name`·`version`·`bytesBase64` 필수(`<tool>: <field> is required`), Base64는 Java `Base64.getDecoder()`(padding 선택). 둘 다 protocol `INVALID_ARGUMENT`. text `Shared lib N V stored → generation G` |
+| `DELETE /platform/shared-libs/{name}` · `remove_shared_lib` | 204 / view. 없으면 `SHARED_LIB_NOT_FOUND`. text `Shared lib N removed → generation G` |
+
+- store 규칙: name당 활성 version 하나, 같은 `name+version+sha256`은 no-op(모두 no-op이면 generation 그대로), 같은
+  `name+version`에 다른 bytes는 `STATE_CONFLICT`(`name`·`version` 확장), 새 version은 그 자리를 교체한다. name·version은
+  `[A-Za-z0-9][A-Za-z0-9._-]*`, 빈 bytes는 `INVALID_ARGUMENT`. generation은 0에서 시작해 store를 바꾸는 deploy/remove마다
+  1씩 오르고, 기동 시 저장된 lib이 있으면 1로 게시한다(Java `load`).
+- 서명 gate: `gate.signature.shared-lib-required`(LIVE, 기본 false, bound)가 켜지면 lib마다 bytes에 대한 Ed25519
+  서명을 요구한다. 실패는 `GATE_FAILED`(422) `promotion gate shared-lib-signature failed: <reason> — shared lib <name>`,
+  reason은 Java의 `signature missing …`·`untrusted keyId=…`·`signature mismatch …`다. gate는 bundle 전체에 대해 store보다
+  먼저 돈다.
+- 권한: list/get은 `Read`(`READ`), deploy는 `DeploySharedLib`, remove는 `RemoveSharedLib`(둘 다 Java 기본
+  action `CUSTOM`). 대상 module은 Java `McpTool` 기본값대로 `id` 인자다. 도구는 Java처럼 MCP가 켜지면 늘
+  `tools/list`에 있고(config 도구 뒤, scope 도구 앞), store가 없는 embedder에서는 `STATE_CONFLICT` problem이다.
+- I/O 실패는 Java `UncheckedIOException`처럼 MCP에서 code 없는 `isError` text다.
+
+**non-parity**
+
+| Java | Rust | 사용자 영향 | 검증 |
+| --- | --- | --- | --- |
+| lib은 native jar이고 generation이 parent-tier ClassLoader가 된다. `SharedLibInvalidator`가 바뀐 jar를 쓴 module을 rebind한다 | lib은 이름·버전이 붙은 bytes(Wasm component 등)이고 generation은 store의 관측 버전일 뿐이다. 아직 module에 link하지 않는다(LIBRARY linking, 설계 30 P\*). `module.shared-lib.eager-invalidation`은 pending으로 남는다 | 올린 lib을 module이 쓰지 못한다. store·generation·서명 계약은 그대로 쓸 수 있다 | `deploy_persists_and_advances_the_generation` |
+| `module.shared-lib-dir` seed jar가 모든 generation에 합쳐진다 | seed가 없다(그 key는 JVM 전용 X) | generation의 활성 집합은 store뿐이다 | — |
+| store가 bundle의 lib을 하나씩 저장하다 뒤 lib에서 실패하면 앞 lib만 남는다(generation은 그대로) | bundle 전체를 검사한 뒤에만 쓴다 | 거부된 bundle은 store를 바꾸지 않는다 | `malformed_input_is_rejected_and_a_rejected_bundle_writes_nothing` |
+| 신뢰 key는 `gate.signature.keys`(Base64 X.509) | host 부트스트랩 `trusted_signers_hex`(module 배포와 같은 trust store). 서명 형식(Base64 64-byte Ed25519)은 같다 | key 등록 위치만 다르다 | `signature_gate_is_off_by_default_and_verifies_when_required` |
+| 빈 `module.shared-lib-store-dir`는 `java.io.tmpdir/protean-shared-libs` | `<state_root>/shared-libs` | host 상태가 한 root 아래에 남고 host끼리 섞이지 않는다 | `shared_lib_store_is_mounted_and_its_signature_switch_is_live` |
+| controller에 권한 검사가 없다 | REST 변경(deploy·remove)도 authorizer를 거친다(scope와 같다) | 거부되면 403 `FORBIDDEN` | `shared_lib_rest_changes_are_authorized_and_reads_are_not` |
+| multipart 누락은 Spring 기본 오류 JSON, 크기 한도는 Spring 기본(file 1MB, request 10MB) | 같은 문구의 `INVALID_ARGUMENT` problem, request 한도 10 MiB(file 한도 없음) | 오류가 problem 형식이다 | `shared_lib_rest_follows_protean_shared_lib_admin` |
+
+### 4.5 아직 구현하지 않은 Java 도구
+
+Java `McpConfiguration`의 아래 도구는 Rust에 없다. 구현 전까지 호출하면 `UNKNOWN_TOOL`이고, 같은 이름에 다른
+의미를 임시로 붙이지 않는다(AGENTS 4).
 
 | Java 도구 | Java 의미 | Rust 현황 | 구현에 필요한 것 |
 | --- | --- | --- | --- |
-| `protean.deploy_shared_lib`, `list_shared_libs`, `get_shared_lib`, `remove_shared_lib` | `SharedLibStore`에 native jar를 올려 parent-tier generation 게시 | jar·parent ClassLoader 대신 library module generation이 있다([12](12-protean-parity-matrix.md) "이식(ABI로 대체)"). core `GenerationRegistry`는 의존 추적만 하고 게시 저장소·API가 없다 | 대체 개념(서명된 library artifact의 generation 게시·조회·제거)의 저장소와 REST를 설계하고, 도구는 그 의미로 같은 이름에 붙인다. 입력은 jar가 아니라 signed artifact — deploy와 같은 non-parity |
 | `protean.get_module_source` | 서버의 Java source file map | — | 기술적 불가(§4 `.../source`). 유일한 제외 |
 
-검증 조건: 구현 전에는 `tools/list`에 위 이름이 없고 호출이 `UNKNOWN_TOOL`이다. 각 도구를 구현할 때 그 계약
-test가 해당 행을 대체한다.
+검증 조건: `tools/list`에 위 이름이 없고 호출이 `UNKNOWN_TOOL`이다.
 
 `create-module` prompt는 Java controller/source input이 아니라 complete signed artifact deployment envelope을
 안내한다. 이는 Protrus가 서버 컴파일이나 서버 서명을 제공하지 않는 [12 parity 결정](12-protean-parity-matrix.md)의

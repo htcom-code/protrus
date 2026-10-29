@@ -231,6 +231,10 @@ fn mcp_is_off_by_default_and_mounted_with_protean_tool_names_when_enabled() {
         "config.list",
         "config.get",
         "config.set",
+        "protean.deploy_shared_lib",
+        "protean.list_shared_libs",
+        "protean.get_shared_lib",
+        "protean.remove_shared_lib",
     ] {
         assert!(response.contains(tool), "tools/list lacks {tool}: {response}");
     }
@@ -241,6 +245,23 @@ fn mcp_is_off_by_default_and_mounted_with_protean_tool_names_when_enabled() {
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     assert!(
         response.contains(r#""value":true"#) && response.contains(r#""liveApplicable":false"#),
+        "{response}"
+    );
+}
+
+#[test]
+fn shared_lib_store_is_mounted_and_its_signature_switch_is_live() {
+    let directory = TestDirectory::new();
+    let (_host, address) = start_host(&directory, async_wasm_config(&directory, false));
+    let response = get_path(address, "/platform/shared-libs");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.ends_with(r#"{"generation":0,"libs":[]}"#), "{response}");
+    let response = get_path(address, "/platform/shared-libs/acme");
+    assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+    assert!(response.contains(r#""code":"SHARED_LIB_NOT_FOUND""#), "{response}");
+    let response = get_path(address, "/platform/config/gate.signature.shared-lib-required");
+    assert!(
+        response.contains(r#""value":false"#) && response.contains(r#""liveApplicable":true"#),
         "{response}"
     );
 }

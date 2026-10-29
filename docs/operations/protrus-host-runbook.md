@@ -111,9 +111,19 @@ as `version`. The trace tools and the `protean://traces` resource (newest 50
 traces) read the same ring and metrics as `/platform/traces*`, so the
 `trace.*` keys govern both. `list_runtimes` and `GET /platform/runtimes` list
 `main` plus each worker or container with its scope, `LIVE`/`RETIRING` state,
-start time, and hosted module ids (design 24 §Runtime admin surface). Protean's
-shared-lib tools are not implemented yet (design 17 §4.4) and return
-`UNKNOWN_TOOL` until they are; `get_module_source` has no Wasm equivalent.
+start time, and hosted module ids (design 24 §Runtime admin surface).
+`get_module_source` has no Wasm equivalent and returns `UNKNOWN_TOOL`.
+
+The shared-lib tools (`protean.deploy_shared_lib`, `list_shared_libs`,
+`get_shared_lib`, `remove_shared_lib`) and `/platform/shared-libs` manage the
+live shared-lib store on every topology (design 17 §4.4). Upload a bundle as
+multipart (`name`, `version`, one `file` part per lib, optional `signerKeyId`
+and `signature`) or one lib over MCP as `bytesBase64`. Each change publishes
+the next generation id. Libs are kept under `module.shared-lib-store-dir`,
+or `<state_root>/shared-libs` when that key is empty, and are restored at
+startup. With `gate.signature.shared-lib-required: true` (a live key) every
+lib needs a Base64 Ed25519 signature over its bytes from a key in
+`trusted_signers_hex`. Protrus does not link a stored lib into modules yet.
 
 The scope tools and `/platform/scopes` manage DB scopes when the bootstrap
 has `database_provisioning` (Protrus's auto-provision; design 29). The REST

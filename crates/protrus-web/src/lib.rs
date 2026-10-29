@@ -34,7 +34,12 @@ use std::time::Duration;
 use tokio::sync::{Mutex, broadcast};
 
 mod scope;
+mod shared_lib;
 pub use scope::{ScopeAdminSource, ScopeError, ScopeState, ScopeView, scope_router, with_scopes};
+pub use shared_lib::{
+    IncomingLib, SharedLibError, SharedLibSource, SharedLibsView, StoredLib, java_base64_decode,
+    shared_lib_router, with_shared_libs,
+};
 
 #[derive(Serialize, Deserialize)]
 pub struct RouteInput {
@@ -162,6 +167,10 @@ pub enum ControlAction {
     DetachScope,
     /// Irreversibly dropping a scope's schema (`scope_destroy`, DELETE).
     DestroyScope,
+    /// Storing shared libs as a new generation (Protean's `deploy_shared_lib`, CUSTOM).
+    DeploySharedLib,
+    /// Dropping a shared lib from future generations (`remove_shared_lib`, CUSTOM).
+    RemoveSharedLib,
 }
 
 /// Protean's `ModuleActionAuthorizer`: the host's policy, asked before every control command and
@@ -719,6 +728,8 @@ pub fn router_with_mcp_and_authorizer(
 
 const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 
+// Each argument is an axum extractor: one per optional surface the router may carry.
+#[allow(clippy::too_many_arguments)]
 async fn mcp_post(
     State(WebState {
         source,
@@ -729,6 +740,7 @@ async fn mcp_post(
     config: Option<axum::Extension<Arc<protrus_config::ConfigService>>>,
     traces: Option<axum::Extension<Arc<ConsoleStreamHub>>>,
     scopes: Option<axum::Extension<Arc<dyn ScopeAdminSource>>>,
+    shared_libs: Option<axum::Extension<Arc<dyn SharedLibSource>>>,
     headers: HeaderMap,
     Json(message): Json<Value>,
 ) -> Response {
@@ -863,6 +875,24 @@ async fn mcp_post(
                 arguments,
             )
         }
+        "tools/call"
+            if message
+                .pointer("/params/name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| shared_lib::MCP_SHARED_LIB_TOOLS.contains(&name)) =>
+        {
+            let arguments = message.pointer("/params/arguments").filter(|arguments| !arguments.is_null());
+            match shared_lib::mcp_shared_lib_call(
+                shared_libs.as_ref().map(|store| store.0.as_ref()),
+                &*authorizer,
+                principal.as_ref().map(|principal| &principal.0),
+                message["params"]["name"].as_str().unwrap_or_default(),
+                arguments,
+            ) {
+                Ok(result) => result,
+                Err(detail) => return protocol_error("INVALID_ARGUMENT", &detail),
+            }
+        }
         "tools/call" => {
             let protocol_problem = protocol_error;
             let Some(name) = message.pointer("/params/name").and_then(Value::as_str) else {
@@ -914,6 +944,8 @@ async fn mcp_post(
         if config.is_some() {
             tools.extend(mcp_config_tools());
         }
+        // Java registers the shared-lib and scope tools whenever MCP is on.
+        tools.extend(shared_lib::mcp_shared_lib_tools());
         // Java registers the scope tools whenever MCP is on and gates each call instead.
         tools.extend(scope::mcp_scope_tools());
     }
@@ -1179,6 +1211,8 @@ fn mcp_error_code(code: &str) -> (Option<i32>, &'static str) {
         "MODULE_NOT_FOUND" => (None, "Module not found"),
         "PERMISSION_DENIED" => (None, "Permission denied"),
         "STATE_CONFLICT" => (None, "State conflict"),
+        "SHARED_LIB_NOT_FOUND" => (None, "Shared lib not found"),
+        "GATE_FAILED" => (None, "Promotion gate failed"),
         _ => (Some(-32603), "Internal error"),
     }
 }
@@ -1747,6 +1781,9 @@ fn mcp_tool_action(name: &str) -> Option<(ControlAction, &'static str)> {
         }
         "protean.scope_detach" => (ControlAction::DetachScope, "DELETE"),
         "protean.scope_destroy" => (ControlAction::DestroyScope, "DELETE"),
+        "protean.list_shared_libs" | "protean.get_shared_lib" => (ControlAction::Read, "READ"),
+        "protean.deploy_shared_lib" => (ControlAction::DeploySharedLib, "CUSTOM"),
+        "protean.remove_shared_lib" => (ControlAction::RemoveSharedLib, "CUSTOM"),
         _ => return None,
     })
 }
@@ -5799,6 +5836,268 @@ mod tests {
             assert_eq!(authorizer.0.lock().unwrap().pop(), Some((None, action, None)), "{tool}");
         }
     }
+    /// An in-memory shared-lib store: `conflict` collides, `boom` fails on I/O.
+    struct Libs(std::sync::Mutex<SharedLibsView>);
+    impl Libs {
+        fn new() -> Self {
+            Self(std::sync::Mutex::new(SharedLibsView {
+                generation: 1,
+                libs: vec![StoredLib {
+                    name: "acme".into(),
+                    version: "1.0.0".into(),
+                    sha256: "aa".into(),
+                    size: 3,
+                    signer_key_id: None,
+                    signature: None,
+                }],
+            }))
+        }
+    }
+    impl SharedLibSource for Libs {
+        fn view(&self) -> Result<SharedLibsView, SharedLibError> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn get(&self, name: &str) -> Result<Option<StoredLib>, SharedLibError> {
+            Ok(self.0.lock().unwrap().libs.iter().find(|lib| lib.name == name).cloned())
+        }
+        fn deploy(&self, bundle: Vec<IncomingLib>) -> Result<u64, SharedLibError> {
+            let mut view = self.0.lock().unwrap();
+            for lib in bundle {
+                match lib.name.as_str() {
+                    "conflict" => return Err(SharedLibError::coordinate_conflict(&lib.name, &lib.version)),
+                    "boom" => return Err(SharedLibError::Internal("failed to persist shared lib: boom".into())),
+                    _ => {}
+                }
+                view.libs.retain(|stored| stored.name != lib.name);
+                view.libs.push(StoredLib {
+                    sha256: format!("{}-bytes", lib.bytes.len()),
+                    size: lib.bytes.len() as u64,
+                    name: lib.name,
+                    version: lib.version,
+                    signer_key_id: lib.signer_key_id,
+                    signature: lib.signature,
+                });
+            }
+            view.generation += 1;
+            Ok(view.generation)
+        }
+        fn remove(&self, name: &str) -> Result<u64, SharedLibError> {
+            let mut view = self.0.lock().unwrap();
+            let before = view.libs.len();
+            view.libs.retain(|lib| lib.name != name);
+            if view.libs.len() == before {
+                return Err(SharedLibError::not_found(name));
+            }
+            view.generation += 1;
+            Ok(view.generation)
+        }
+    }
+    /// A multipart upload with the given `(field, value)` text fields and `file` parts.
+    fn upload(fields: &[(&str, &str)], files: &[&[u8]]) -> Request<Body> {
+        let mut body = Vec::new();
+        for (field, value) in fields {
+            body.extend(format!("--X\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\n{value}\r\n").bytes());
+        }
+        for file in files {
+            body.extend(b"--X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"lib.wasm\"\r\nContent-Type: application/octet-stream\r\n\r\n");
+            body.extend(*file);
+            body.extend(b"\r\n");
+        }
+        body.extend(b"--X--\r\n");
+        Request::post("/platform/shared-libs")
+            .header("content-type", "multipart/form-data; boundary=X")
+            .body(Body::from(body))
+            .unwrap()
+    }
+    #[tokio::test]
+    async fn shared_lib_rest_follows_protean_shared_lib_admin() {
+        let store = Arc::new(Libs::new());
+        let app = || shared_lib_router(store.clone(), Arc::new(PermissiveControlAuthorizer));
+        let (status, listed) = send(app(), Request::get("/platform/shared-libs").body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            listed,
+            json!({"generation": 1, "libs": [{"name": "acme", "version": "1.0.0", "sha256": "aa", "size": 3, "signerKeyId": null, "signature": null}]})
+        );
+        let (status, found) = send(app(), Request::get("/platform/shared-libs/acme").body(Body::empty()).unwrap()).await;
+        assert_eq!((status, &found["version"]), (StatusCode::OK, &json!("1.0.0")));
+        let (status, missing) = send(app(), Request::get("/platform/shared-libs/nope").body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            missing,
+            json!({"type": "urn:protean:error:shared-lib-not-found", "title": "Shared lib not found", "status": 404,
+                   "code": "SHARED_LIB_NOT_FOUND", "detail": "shared lib not found: nope", "name": "nope"})
+        );
+
+        // A bundle with parallel fields; the optional signature fields ride along per lib.
+        let (status, deployed) = send(
+            app(),
+            upload(
+                &[("name", "widget"), ("name", "gizmo"), ("version", "1"), ("version", "2"),
+                  ("signerKeyId", "k1"), ("signerKeyId", "k2"), ("signature", "s1"), ("signature", "s2")],
+                &[b"wasm", b"lib"],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(deployed["generation"], 2);
+        assert_eq!(deployed["libs"][1], json!({"name": "widget", "version": "1", "sha256": "4-bytes", "size": 4, "signerKeyId": "k1", "signature": "s1"}));
+        assert_eq!(deployed["libs"][2]["signerKeyId"], "k2");
+
+        for (request, detail) in [
+            (upload(&[("version", "1")], &[b"a"]), "Required request parameter 'name' for method parameter type List is not present"),
+            (upload(&[("name", "a"), ("version", "1")], &[]), "Required part 'file' is not present."),
+            (upload(&[("name", "a"), ("name", "b"), ("version", "1")], &[b"a"]), "shared-lib deploy: name (2), version (1) and file (1) counts must match"),
+            (upload(&[("name", "a"), ("version", "1"), ("signature", "s"), ("signature", "t")], &[b"a"]), "shared-lib deploy: signature (2) must be parallel to file (1)"),
+        ] {
+            let (status, problem) = send(app(), request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{detail}");
+            assert_eq!((&problem["code"], &problem["detail"]), (&json!("INVALID_ARGUMENT"), &json!(detail)));
+        }
+        let (status, conflict) = send(app(), upload(&[("name", "conflict"), ("version", "1")], &[b"a"])).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!((&conflict["name"], &conflict["version"]), (&json!("conflict"), &json!("1")));
+        let (status, failed) = send(app(), upload(&[("name", "boom"), ("version", "1")], &[b"a"])).await;
+        assert_eq!((status, &failed["code"]), (StatusCode::INTERNAL_SERVER_ERROR, &json!("INTERNAL_ERROR")));
+
+        let removed = app()
+            .oneshot(Request::delete("/platform/shared-libs/acme").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+        let (status, gone) = send(app(), Request::delete("/platform/shared-libs/acme").body(Body::empty()).unwrap()).await;
+        assert_eq!((status, &gone["code"]), (StatusCode::NOT_FOUND, &json!("SHARED_LIB_NOT_FOUND")));
+    }
+    #[tokio::test]
+    async fn shared_lib_rest_changes_are_authorized_and_reads_are_not() {
+        let authorizer = Arc::new(DenyAndRecordAuthorizer(std::sync::Mutex::new(Vec::new())));
+        let app = || shared_lib_router(Arc::new(Libs::new()), authorizer.clone());
+        for path in ["/platform/shared-libs", "/platform/shared-libs/acme"] {
+            let (status, _) = send(app(), Request::get(path).body(Body::empty()).unwrap()).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        for (request, action) in [
+            (upload(&[("name", "a"), ("version", "1")], &[b"a"]), ControlAction::DeploySharedLib),
+            (Request::delete("/platform/shared-libs/acme").body(Body::empty()).unwrap(), ControlAction::RemoveSharedLib),
+        ] {
+            let (status, problem) = send(app(), request).await;
+            assert_eq!((status, &problem["code"]), (StatusCode::FORBIDDEN, &json!("FORBIDDEN")));
+            assert_eq!(authorizer.0.lock().unwrap().pop(), Some((None, action, None)));
+        }
+        assert!(authorizer.0.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn mcp_shared_lib_tools_follow_protean_shared_lib_tools() {
+        let store = Arc::new(Libs::new());
+        let without = || router_with_mcp(Arc::new(Source), true);
+        let with = || {
+            with_shared_libs(
+                router_with_mcp(Arc::new(Source), true),
+                store.clone(),
+                Arc::new(PermissiveControlAuthorizer),
+            )
+        };
+        let (_, listed) = send(
+            without(),
+            Request::post("/platform/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#))
+                .unwrap(),
+        )
+        .await;
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        let tool = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap().clone();
+        assert_eq!(tool("protean.deploy_shared_lib")["inputSchema"]["required"], json!(["name", "version", "bytesBase64"]));
+        assert_eq!(
+            tool("protean.deploy_shared_lib")["annotations"],
+            json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false})
+        );
+        assert_eq!(tool("protean.remove_shared_lib")["annotations"]["destructiveHint"], true);
+        assert_eq!(tool("protean.get_shared_lib")["outputSchema"]["required"], json!(["name", "version", "sha256", "size"]));
+        assert_eq!(tool("protean.list_shared_libs")["outputSchema"]["required"], json!(["generation", "libs"]));
+        let (_, off) = send(without(), mcp_call("protean.list_shared_libs", json!({}))).await;
+        assert_eq!(off["result"]["structuredContent"]["code"], "STATE_CONFLICT");
+
+        let (_, list) = send(with(), mcp_call("protean.list_shared_libs", json!({}))).await;
+        assert_eq!(list["result"]["content"][0]["text"], "Shared libs: 1 (generation 1)");
+        assert_eq!(list["result"]["structuredContent"]["libs"][0]["name"], "acme");
+        let (_, found) = send(with(), mcp_call("protean.get_shared_lib", json!({"name": "acme"}))).await;
+        assert_eq!(found["result"]["content"][0]["text"], "Shared lib acme");
+        assert_eq!(found["result"]["structuredContent"]["sha256"], "aa");
+        let (_, absent) = send(with(), mcp_call("protean.get_shared_lib", json!({"name": "nope"}))).await;
+        assert_eq!(
+            absent["result"],
+            json!({"content": [{"type": "text", "text": "[SHARED_LIB_NOT_FOUND] shared lib not found: nope"}],
+                   "structuredContent": {"type": "urn:protean:error:shared-lib-not-found", "title": "Shared lib not found",
+                                         "detail": "shared lib not found: nope", "code": "SHARED_LIB_NOT_FOUND", "name": "nope"},
+                   "isError": true})
+        );
+        // `ToolArgs.require` and the Base64 check are protocol errors.
+        for (tool, arguments, message) in [
+            ("protean.get_shared_lib", json!({"name": " "}), "get_shared_lib: name is required"),
+            ("protean.remove_shared_lib", json!({}), "remove_shared_lib: name is required"),
+            ("protean.deploy_shared_lib", json!({"name": "gizmo", "bytesBase64": "AA"}), "deploy_shared_lib: version is required"),
+            ("protean.deploy_shared_lib", json!({"name": "gizmo", "version": "1", "bytesBase64": "not base64!"}), "deploy_shared_lib: bytesBase64 is not valid Base64"),
+        ] {
+            let (_, error) = send(with(), mcp_call(tool, arguments)).await;
+            assert_eq!(error["error"]["code"], -32602, "{message}");
+            assert_eq!(error["error"]["message"], format!("[INVALID_ARGUMENT] {message}"));
+        }
+
+        // Unpadded Base64 decodes as Java's decoder does; numbers read as text.
+        let (_, deployed) = send(
+            with(),
+            mcp_call("protean.deploy_shared_lib", json!({"name": "gizmo", "version": "2.1.0", "bytesBase64": "d2FzbQ", "signerKeyId": 7, "signature": null})),
+        )
+        .await;
+        assert_eq!(deployed["result"]["content"][0]["text"], "Shared lib gizmo 2.1.0 stored → generation 2");
+        assert_eq!(deployed["result"]["structuredContent"]["libs"][1]["size"], 4);
+        assert_eq!(deployed["result"]["structuredContent"]["libs"][1]["signerKeyId"], "7");
+        assert_eq!(deployed["result"]["structuredContent"]["libs"][1]["signature"], Value::Null);
+        let (_, conflict) = send(
+            with(),
+            mcp_call("protean.deploy_shared_lib", json!({"name": "conflict", "version": "1", "bytesBase64": "AA=="})),
+        )
+        .await;
+        assert_eq!(conflict["result"]["structuredContent"]["code"], "STATE_CONFLICT");
+        assert_eq!(conflict["result"]["structuredContent"]["version"], "1");
+        let (_, failed) = send(
+            with(),
+            mcp_call("protean.deploy_shared_lib", json!({"name": "boom", "version": "1", "bytesBase64": "AA=="})),
+        )
+        .await;
+        assert_eq!(
+            failed["result"],
+            json!({"content": [{"type": "text", "text": "failed to persist shared lib: boom"}], "isError": true})
+        );
+        let (_, removed) = send(with(), mcp_call("protean.remove_shared_lib", json!({"name": "acme"}))).await;
+        assert_eq!(removed["result"]["content"][0]["text"], "Shared lib acme removed → generation 3");
+        assert_eq!(removed["result"]["structuredContent"]["libs"].as_array().unwrap().len(), 1);
+        let (_, again) = send(with(), mcp_call("protean.remove_shared_lib", json!({"name": "acme"}))).await;
+        assert_eq!(again["result"]["structuredContent"]["code"], "SHARED_LIB_NOT_FOUND");
+    }
+    #[tokio::test]
+    async fn shared_lib_tools_authorize_with_java_action_names() {
+        let authorizer = Arc::new(DenyAndRecordAuthorizer(std::sync::Mutex::new(Vec::new())));
+        let app = || router_with_mcp_and_authorizer(Arc::new(Source), true, authorizer.clone());
+        for (tool, action, java_action) in [
+            ("protean.list_shared_libs", ControlAction::Read, "READ"),
+            ("protean.get_shared_lib", ControlAction::Read, "READ"),
+            ("protean.deploy_shared_lib", ControlAction::DeploySharedLib, "CUSTOM"),
+            ("protean.remove_shared_lib", ControlAction::RemoveSharedLib, "CUSTOM"),
+        ] {
+            // Authorization precedes the argument check; the tools keep `McpTool`'s default
+            // target, the `id` argument.
+            let (_, denied) = send(app(), mcp_call(tool, json!({"id": "hello"}))).await;
+            assert_eq!(denied["result"]["structuredContent"]["code"], "PERMISSION_DENIED", "{tool}");
+            assert_eq!(denied["result"]["structuredContent"]["action"], java_action, "{tool}");
+            assert_eq!(
+                authorizer.0.lock().unwrap().pop(),
+                Some((None, action, Some("hello".into()))),
+                "{tool}"
+            );
+        }
+    }
     fn mcp_call(name: &str, arguments: Value) -> Request<Body> {
         Request::post("/platform/mcp")
             .header("content-type", "application/json")
@@ -5823,9 +6122,12 @@ mod tests {
         .await;
         let tools = listed["result"]["tools"].as_array().unwrap();
         let names: Vec<_> = tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
-        // Scope tools are listed even without a scope service, as Java registers them.
+        // Shared-lib and scope tools are listed even without their services, as Java
+        // registers them.
+        let shared_libs = MCP_MODULE_TOOLS.len() + shared_lib::MCP_SHARED_LIB_TOOLS.len();
         assert_eq!(names[..MCP_MODULE_TOOLS.len()], MCP_MODULE_TOOLS);
-        assert_eq!(names[MCP_MODULE_TOOLS.len()..], scope::MCP_SCOPE_TOOLS);
+        assert_eq!(names[MCP_MODULE_TOOLS.len()..shared_libs], shared_lib::MCP_SHARED_LIB_TOOLS);
+        assert_eq!(names[shared_libs..], scope::MCP_SCOPE_TOOLS);
         let uninstall = tools.iter().find(|tool| tool["name"] == "protean.uninstall_module").unwrap();
         assert_eq!(uninstall["inputSchema"]["required"], json!(["id"]));
 
@@ -5899,14 +6201,8 @@ mod tests {
         assert_eq!(unknown["error"]["code"], -32602);
         assert_eq!(unknown["error"]["data"]["code"], "UNKNOWN_TOOL");
         assert_eq!(unknown["error"]["message"], "[UNKNOWN_TOOL] unknown tool: protean.nope");
-        // Java tools with no Rust concept behind them stay unregistered (design 17 §4.4).
-        for absent in [
-            "protean.deploy_shared_lib",
-            "protean.list_shared_libs",
-            "protean.get_shared_lib",
-            "protean.remove_shared_lib",
-            "protean.get_module_source",
-        ] {
+        // The one Java tool with no Rust concept behind it stays unregistered (design 17 §4.5).
+        for absent in ["protean.get_module_source"] {
             assert!(!names.contains(&absent), "{absent}");
             let (_, unknown) = call(absent, json!({})).await;
             assert_eq!(unknown["error"]["data"]["code"], "UNKNOWN_TOOL", "{absent}");
@@ -6235,9 +6531,10 @@ mod tests {
         let app = || with_trace_surface(router_with_mcp(Arc::new(Source), true), hub.clone());
         let call = |name: &str, arguments: Value| send(app(), mcp_call(name, arguments));
         let (_, listed) = send(app(), list()).await;
-        // Java registers the scope tools last.
+        // Java registers the shared-lib tools after the trace tools and the scope tools last.
         let tail: Vec<String> = MCP_TRACE_TOOLS
             .iter()
+            .chain(&shared_lib::MCP_SHARED_LIB_TOOLS)
             .chain(&scope::MCP_SCOPE_TOOLS)
             .map(|name| (*name).to_owned())
             .collect();

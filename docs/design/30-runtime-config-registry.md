@@ -56,7 +56,7 @@
 | gate.review-enabled | LIVE | true | P (D1/D4) | false면 capability policy gate를 건너뛴다 |
 | module.shared-lib.eager-invalidation | LIVE | true | P\* | LIBRARY linking |
 | gate.signature.required | LIVE | false → **Protrus true** | P (D1, non-parity 기본값) | false면 서명 검증을 건너뛴다 |
-| gate.signature.shared-lib-required | LIVE | false | P\* | LIBRARY linking |
+| gate.signature.shared-lib-required | LIVE | false | P | shared-lib store의 서명 gate(설계 17 §4.4). 세 토폴로지에서 bound |
 | gate.signature.keys | LIVE | {} | P | trusted signers (live 교체) |
 | gate.approval.required | LIVE | false | P | `DeploymentService::set_approval_required` (#10). 세 토폴로지 모두 bound |
 | mcp.capture-test-output | LIVE | false | P\* | test gate |
@@ -109,7 +109,7 @@
 | module-store.backend | RESTART_CONDITIONAL | filesystem | P | `protrus-store-fs` / `protrus-store-sqlx` |
 | worker.db.auto-provision | RESTART_CONDITIONAL | false | P | 지금은 `database_provisioning`이 있으면 켜짐 |
 | module.shared-lib-dir | RESTART_ARTIFACT | "" | X | JAR classpath 디렉터리 |
-| module.shared-lib-store-dir | RESTART_ARTIFACT | "" | P\* | LIBRARY artifact 저장소 |
+| module.shared-lib-store-dir | RESTART_ARTIFACT | "" | P | shared-lib store 디렉터리(설계 17 §4.4). 비면 `<state_root>/shared-libs`(non-parity: Java는 tmpdir) |
 | module-store.dir | RESTART_ARTIFACT | tmp/protean-modules | P | `state_root` |
 | module-store.dialect | RESTART_ARTIFACT | "" | P | sqlx store dialect |
 | bridge.secret | RESTART_ARTIFACT | "" (마스킹) | X (D5) | private socket bridge가 같은 목적을 이룬다(설계 07) |
@@ -149,8 +149,8 @@
      인가하고, 거부되면 `PERMISSION_DENIED`(`action: CUSTOM`, `tool`)다. Java처럼 MCP가 켜져 있을 때만 보인다.
    - 세 `execution_mode` 모두 `/platform/config`를 마운트하고 부트스트랩 `config` map으로 레지스트리를 초기화한다.
    - bound key: `gate.approval.required`(세 토폴로지), `worker.container.auto-restart`(OCI),
-     `worker.db.allow-destroy`(DB provisioning이 있는 worker·OCI). 기동 시 읽는 restart key:
-     `mcp.enabled`, `mcp.stdio`.
+     `worker.db.allow-destroy`(DB provisioning이 있는 worker·OCI), `gate.signature.shared-lib-required`(세 토폴로지).
+     기동 시 읽는 restart key: `mcp.enabled`, `mcp.stdio`, `module.shared-lib-store-dir`.
    - audit: 적용된 batch마다 stderr에 `{"event":"protrus_config_changed","actor":…,"keys":[…]}`를 쓴다. actor는
      REST가 `rest`, MCP가 `mcp:<principal|anonymous>`다.
 3. **trace 표면.** 세 `execution_mode` 모두 `/platform/traces`, `/platform/traces/metrics`, `/platform/traces/stream`을

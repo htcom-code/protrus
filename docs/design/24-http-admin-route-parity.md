@@ -37,6 +37,10 @@ host provisions DB scopes. Their statuses, bodies, and non-parity are in design 
 
 `RuntimeAdminController`'s `GET /platform/runtimes` is exposed on every topology (§Runtime admin surface).
 
+`SharedLibAdminController` routes (`GET/POST /platform/shared-libs`, `GET/DELETE /platform/shared-libs/{name}`)
+are exposed by `with_shared_libs` on every topology. Their statuses, bodies, and non-parity are in design 17
+§4.4.
+
 `GET /platform/traces`, `GET /platform/traces/metrics`, and `GET /platform/traces/stream` belong
 to `TraceAdminController`, not to the deployment audit store. The stream uses one host ticker,
 bounded fan-out, and the `ready → trace → metrics → modules → summary` initial-event order,

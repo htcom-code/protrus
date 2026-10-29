@@ -9,6 +9,7 @@ use protrus_core::{
 };
 pub mod db_scope;
 pub mod runtime_config;
+pub mod shared_lib;
 mod worker_stream;
 
 pub use runtime_config::{

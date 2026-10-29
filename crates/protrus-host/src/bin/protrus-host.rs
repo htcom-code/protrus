@@ -9,6 +9,7 @@ use protrus_host::{
     PairWatchMetrics, PairWatchTelemetry, WorkerProcessBootstrapConfig, WorkerProcessDeployment,
 };
 use protrus_host::db_scope::{DbScopeAdmin, PostgresDbScopeProvisioner};
+use protrus_host::shared_lib::SharedLibStore;
 use protrus_observe::TraceStore;
 use protrus_web::{AuthenticatedPrincipal, ControlAction, ControlAuthorizer};
 use std::{env, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
@@ -71,6 +72,9 @@ async fn serve_worker(
     ));
     let mut registry = protrus_host::config_registry(&config.config)?;
     let mcp = McpTransport::from_registry(&registry);
+    let shared_libs =
+        SharedLibStore::from_registry(&registry, &config.state_root, config.trusted_signers()?)?;
+    shared_libs.bind_config(&mut registry)?;
     let deployment = WorkerProcessDeployment::from_config(config)?;
     deployment.bind_config(&mut registry)?;
     let scopes = deployment.scope_admin()?;
@@ -94,6 +98,7 @@ async fn serve_worker(
         scopes,
         authorizer.clone(),
     );
+    let application = protrus_web::with_shared_libs(application, shared_libs, authorizer.clone());
     let application = apply_identity(
         protrus_web::with_trace_surface(
             protrus_web::with_config(
@@ -115,6 +120,9 @@ async fn serve_oci(
     let config = HostBootstrapConfig::from_json_file(config_path)?;
     let mut registry = protrus_host::config_registry(&config.config)?;
     let mcp = McpTransport::from_registry(&registry);
+    let shared_libs =
+        SharedLibStore::from_registry(&registry, &config.state_root, config.trusted_signers()?)?;
+    shared_libs.bind_config(&mut registry)?;
     let secret_path = config.control_secret_file.clone();
     let identity = identity_provider(config.identity.as_ref())?;
     let authorizer = Arc::new(HostControlAuthorizer::new(
@@ -166,6 +174,7 @@ async fn serve_oci(
         scopes,
         authorizer.clone(),
     );
+    let application = protrus_web::with_shared_libs(application, shared_libs, authorizer.clone());
     let application = apply_identity(
         protrus_web::with_trace_surface(
             protrus_web::with_config(
@@ -194,6 +203,9 @@ async fn serve_async_wasm(
     ));
     let mut registry = protrus_host::config_registry(&config.config)?;
     let mcp = McpTransport::from_registry(&registry);
+    let shared_libs =
+        SharedLibStore::from_registry(&registry, &config.state_root, config.trusted_signers()?)?;
+    shared_libs.bind_config(&mut registry)?;
     let deployment = AsyncWasmDeployment::from_config(config)?;
     deployment.bind_config(&mut registry)?;
     let traces = protrus_host::trace_surface(
@@ -204,7 +216,11 @@ async fn serve_async_wasm(
     let application = apply_identity(
         protrus_web::with_trace_surface(
             protrus_web::with_config(
-                deployment.router_with_authorizer(mcp.http, authorizer.clone()),
+                protrus_web::with_shared_libs(
+                    deployment.router_with_authorizer(mcp.http, authorizer.clone()),
+                    shared_libs,
+                    authorizer.clone(),
+                ),
                 protrus_host::config_service(registry),
                 authorizer,
             ),

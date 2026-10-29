@@ -33,8 +33,10 @@ use std::sync::{
 use std::time::Duration;
 use tokio::sync::{Mutex, broadcast};
 
+mod mcp_features;
 mod scope;
 mod shared_lib;
+pub use mcp_features::{MCP_DEFAULT_PAGE_SIZE, McpLogLevel};
 pub use scope::{ScopeAdminSource, ScopeError, ScopeState, ScopeView, scope_router, with_scopes};
 pub use shared_lib::{
     IncomingLib, SharedLibError, SharedLibSource, SharedLibsView, StoredLib, java_base64_decode,
@@ -438,13 +440,37 @@ struct McpSession {
     sender: broadcast::Sender<(u64, Value)>,
 }
 
-#[derive(Default)]
+/// The MCP server's state: sessions with their replay buffers, and Protean `McpDispatcher`'s
+/// server-global log threshold, resource subscriptions, and list page size.
 pub struct McpSessionStore {
     next_session_id: AtomicU64,
     sessions: Mutex<BTreeMap<String, McpSession>>,
+    log_level: std::sync::atomic::AtomicU8,
+    subscriptions: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    page_size: std::sync::atomic::AtomicUsize,
+}
+
+impl Default for McpSessionStore {
+    fn default() -> Self {
+        Self {
+            next_session_id: AtomicU64::default(),
+            sessions: Mutex::default(),
+            log_level: std::sync::atomic::AtomicU8::new(McpLogLevel::Info as u8),
+            subscriptions: std::sync::Mutex::default(),
+            page_size: std::sync::atomic::AtomicUsize::new(MCP_DEFAULT_PAGE_SIZE),
+        }
+    }
 }
 
 impl McpSessionStore {
+    /// Java's `McpSessionRegistry.broadcast`: the notification goes to every session's stream.
+    pub async fn broadcast(&self, payload: Value) {
+        let ids: Vec<String> = self.sessions.lock().await.keys().cloned().collect();
+        for id in ids {
+            self.publish(&id, payload.clone()).await;
+        }
+    }
+
     async fn create(&self) -> String {
         let id = format!(
             "mcp-{}",
@@ -683,6 +709,29 @@ pub fn router_with_mcp_and_authorizer(
     mcp_enabled: bool,
     authorizer: Arc<dyn ControlAuthorizer>,
 ) -> Router {
+    control_router(
+        source,
+        mcp_enabled.then(|| Arc::new(McpSessionStore::default())),
+        authorizer,
+    )
+}
+
+/// The control plane with MCP mounted over a store the embedder keeps, so it can push
+/// `notifications/message` and `notifications/resources/updated` (Java's `emitLog` and
+/// `notifyResourceUpdated` library primitives).
+pub fn router_with_mcp_session_store(
+    source: Arc<dyn ControlPlaneSource>,
+    mcp: Arc<McpSessionStore>,
+    authorizer: Arc<dyn ControlAuthorizer>,
+) -> Router {
+    control_router(source, Some(mcp), authorizer)
+}
+
+fn control_router(
+    source: Arc<dyn ControlPlaneSource>,
+    mcp: Option<Arc<McpSessionStore>>,
+    authorizer: Arc<dyn ControlAuthorizer>,
+) -> Router {
     let router = Router::new()
         .route("/platform/modules", get(modules).post(deploy))
         .route("/platform/runtimes", get(runtimes))
@@ -715,15 +764,18 @@ pub fn router_with_mcp_and_authorizer(
             "/platform/modules/{module_id}/rollback",
             post(rollback_module),
         );
-    let router = if mcp_enabled {
-        router.route(
-            "/platform/mcp",
-            post(mcp_post).get(mcp_get).delete(mcp_delete),
-        )
-    } else {
-        router
+    let mut state = WebState::new(source).with_authorizer(authorizer);
+    let router = match mcp {
+        Some(mcp) => {
+            state.mcp = mcp;
+            router.route(
+                "/platform/mcp",
+                post(mcp_post).get(mcp_get).delete(mcp_delete),
+            )
+        }
+        None => router,
     };
-    router.with_state(WebState::new(source).with_authorizer(authorizer))
+    router.with_state(state)
 }
 
 const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
@@ -778,10 +830,14 @@ async fn mcp_post(
     let mut result = match method {
         "initialize" => json!({
             "protocolVersion": MCP_PROTOCOL_VERSION,
+            // Java advertises only what it implements; tools list-changed waits on runtime tool
+            // registration (design 17 §4.6).
             "capabilities": {
                 "tools": {"listChanged": false},
-                "resources": {"listChanged": false},
-                "prompts": {"listChanged": false}
+                "resources": {"subscribe": true},
+                "prompts": {},
+                "logging": {},
+                "completions": {}
             },
             "serverInfo": {"name": "protean", "version": env!("CARGO_PKG_VERSION")}
         }),
@@ -829,6 +885,20 @@ async fn mcp_post(
             Ok(prompt) => prompt,
             Err(detail) => return protocol_error("INVALID_ARGUMENT", &detail),
         },
+        "logging/setLevel" => match mcp.set_log_level(message.get("params")) {
+            Ok(result) => result,
+            Err(detail) => return protocol_error("INVALID_ARGUMENT", &detail),
+        },
+        "completion/complete" => match mcp_features::complete(&*source, message.get("params")) {
+            Ok(result) => result,
+            Err((code, detail)) => return protocol_error(code, &detail),
+        },
+        "resources/subscribe" | "resources/unsubscribe" => {
+            match mcp.set_subscription(message.get("params"), method == "resources/subscribe") {
+                Ok(result) => result,
+                Err(detail) => return protocol_error("INVALID_ARGUMENT", &detail),
+            }
+        }
         "tools/list" => json!({"tools": mcp_module_tools()}),
         "tools/call"
             if traces.is_some()
@@ -948,6 +1018,19 @@ async fn mcp_post(
         tools.extend(shared_lib::mcp_shared_lib_tools());
         // Java registers the scope tools whenever MCP is on and gates each call instead.
         tools.extend(scope::mcp_scope_tools());
+    }
+    // Java pages each list over the complete result.
+    let list_field = match method {
+        "tools/list" => Some("tools"),
+        "resources/list" => Some("resources"),
+        "resources/templates/list" => Some("resourceTemplates"),
+        "prompts/list" => Some("prompts"),
+        _ => None,
+    };
+    if let Some(field) = list_field
+        && let Err(detail) = mcp.paginate(&mut result, field, message.get("params"))
+    {
+        return protocol_error("INVALID_ARGUMENT", &detail);
     }
     if notification {
         return StatusCode::ACCEPTED.into_response();
@@ -6097,6 +6180,157 @@ mod tests {
                 "{tool}"
             );
         }
+    }
+    fn rpc(method: &str, params: Value) -> Request<Body> {
+        Request::post("/platform/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string(),
+            ))
+            .unwrap()
+    }
+    #[tokio::test]
+    async fn mcp_initialize_advertises_protean_dispatcher_capabilities() {
+        let (_, initialized) = send(router_with_mcp(Arc::new(Source), true), rpc("initialize", json!({}))).await;
+        assert_eq!(
+            initialized["result"]["capabilities"],
+            json!({"tools": {"listChanged": false}, "resources": {"subscribe": true}, "prompts": {}, "logging": {}, "completions": {}})
+        );
+    }
+    #[tokio::test]
+    async fn mcp_lists_page_with_an_opaque_offset_cursor() {
+        let store = Arc::new(McpSessionStore::default());
+        let app = || router_with_mcp_session_store(Arc::new(Source), store.clone(), Arc::new(PermissiveControlAuthorizer));
+        let names = |result: &Value| -> Vec<String> {
+            result["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap().to_owned()).collect()
+        };
+        let (_, everything) = send(app(), rpc("tools/list", json!({}))).await;
+        let all = names(&everything["result"]);
+        assert!(everything["result"].get("nextCursor").is_none(), "one page under the default size");
+
+        store.set_page_size(0);
+        store.set_page_size(5);
+        let (mut seen, mut cursor, mut pages) = (Vec::new(), None::<String>, 0);
+        loop {
+            let params = cursor.as_ref().map_or_else(|| json!({}), |cursor| json!({"cursor": cursor}));
+            let (_, page) = send(app(), rpc("tools/list", params)).await;
+            assert!(names(&page["result"]).len() <= 5);
+            seen.extend(names(&page["result"]));
+            pages += 1;
+            match page["result"]["nextCursor"].as_str() {
+                Some(next) => cursor = Some(next.to_owned()),
+                None => break,
+            }
+        }
+        assert_eq!(seen, all);
+        assert_eq!(pages, all.len().div_ceil(5));
+        // Java's cursor is the URL-safe, unpadded Base64 of the decimal offset.
+        let (_, second) = send(app(), rpc("tools/list", json!({}))).await;
+        assert_eq!(second["result"]["nextCursor"], "NQ");
+        // An offset past the end is an empty last page.
+        let (_, past) = send(app(), rpc("tools/list", json!({"cursor": "OTk5"}))).await;
+        assert_eq!(past["result"], json!({"tools": []}));
+        for cursor in [json!("!!!not-base64!!!"), json!("LTE"), json!("YWJj"), json!(5)] {
+            let (_, invalid) = send(app(), rpc("tools/list", json!({"cursor": cursor}))).await;
+            assert_eq!(invalid["error"]["code"], -32602, "{cursor}");
+            assert_eq!(invalid["error"]["message"], "[INVALID_ARGUMENT] invalid cursor");
+        }
+        // Every list is paged, resources and prompts included.
+        store.set_page_size(1);
+        let (_, templates) = send(app(), rpc("resources/templates/list", json!({}))).await;
+        assert_eq!(templates["result"]["resourceTemplates"].as_array().unwrap().len(), 1);
+        assert_eq!(templates["result"]["nextCursor"], "MQ");
+        let (_, prompts) = send(app(), rpc("prompts/list", json!({}))).await;
+        assert!(prompts["result"].get("nextCursor").is_none());
+    }
+    #[tokio::test]
+    async fn mcp_logging_threshold_filters_broadcast_messages() {
+        let store = Arc::new(McpSessionStore::default());
+        let app = || router_with_mcp_session_store(Arc::new(Source), store.clone(), Arc::new(PermissiveControlAuthorizer));
+        let session = store.create().await;
+        let delivered = || async { store.open(&session, 0).await.unwrap().0 };
+        assert_eq!(store.log_level(), McpLogLevel::Info);
+        store.emit_log(McpLogLevel::Debug, Some("test"), json!({"m": "debug"})).await;
+        store.emit_log(McpLogLevel::Warning, Some("test"), json!({"m": "warn"})).await;
+        let events = delivered().await;
+        assert_eq!(events.len(), 1, "INFO suppresses DEBUG");
+        assert_eq!(
+            events[0].1,
+            json!({"jsonrpc": "2.0", "method": "notifications/message",
+                   "params": {"level": "warning", "logger": "test", "data": {"m": "warn"}}})
+        );
+
+        let (_, set) = send(app(), rpc("logging/setLevel", json!({"level": "DEBUG"}))).await;
+        assert_eq!(set["result"], json!({}));
+        assert_eq!(store.log_level(), McpLogLevel::Debug);
+        store.emit_log(McpLogLevel::Debug, None, Value::Null).await;
+        let events = delivered().await;
+        assert_eq!(events[1].1["params"], json!({"level": "debug", "data": null}));
+        for (params, detail) in [(json!({"level": "verbose"}), "unknown log level: verbose"), (json!({}), "unknown log level: null")] {
+            let (_, unknown) = send(app(), rpc("logging/setLevel", params)).await;
+            assert_eq!(unknown["error"]["code"], -32602);
+            assert_eq!(unknown["error"]["message"], format!("[INVALID_ARGUMENT] {detail}"));
+        }
+        assert_eq!(store.log_level(), McpLogLevel::Debug, "a rejected level keeps the threshold");
+    }
+    #[tokio::test]
+    async fn mcp_resource_updates_reach_sessions_only_for_subscribed_uris() {
+        let store = Arc::new(McpSessionStore::default());
+        let app = || router_with_mcp_session_store(Arc::new(Source), store.clone(), Arc::new(PermissiveControlAuthorizer));
+        let (first, second) = (store.create().await, store.create().await);
+        store.notify_resource_updated("protean://modules").await;
+        assert!(store.open(&first, 0).await.unwrap().0.is_empty(), "nothing before subscribing");
+
+        let (_, subscribed) = send(app(), rpc("resources/subscribe", json!({"uri": "protean://modules"}))).await;
+        assert_eq!(subscribed["result"], json!({}));
+        store.notify_resource_updated("protean://modules").await;
+        store.notify_resource_updated("protean://modules/other/versions").await;
+        // Subscriptions are server-global: every session receives the update.
+        for session in [&first, &second] {
+            let events = store.open(session, 0).await.unwrap().0;
+            assert_eq!(events.len(), 1);
+            assert_eq!(
+                events[0].1,
+                json!({"jsonrpc": "2.0", "method": "notifications/resources/updated", "params": {"uri": "protean://modules"}})
+            );
+        }
+        send(app(), rpc("resources/unsubscribe", json!({"uri": "protean://modules"}))).await;
+        store.notify_resource_updated("protean://modules").await;
+        assert_eq!(store.open(&first, 0).await.unwrap().0.len(), 1, "nothing after unsubscribing");
+        for method in ["resources/subscribe", "resources/unsubscribe"] {
+            let (_, missing) = send(app(), rpc(method, json!({"uri": null}))).await;
+            assert_eq!(missing["error"]["message"], format!("[INVALID_ARGUMENT] {method}: uri required"));
+        }
+    }
+    #[tokio::test]
+    async fn mcp_completion_suggests_deployed_module_ids() {
+        let app = || router_with_mcp(Arc::new(Source), true);
+        let complete = |params: Value| send(app(), rpc("completion/complete", params));
+        let (_, ids) = complete(json!({
+            "ref": {"type": "ref/resource", "uri": "protean://modules/{id}/versions"},
+            "argument": {"name": "id", "value": "he"}
+        }))
+        .await;
+        assert_eq!(ids["result"], json!({"completion": {"values": ["hello"], "total": 1, "hasMore": false}}));
+        for params in [
+            json!({"ref": {"type": "ref/resource", "uri": "protean://modules/{id}/versions"}, "argument": {"name": "id", "value": "x"}}),
+            json!({"ref": {"type": "ref/resource", "uri": "protean://traces"}, "argument": {"name": "id", "value": ""}}),
+            json!({"ref": {"type": "ref/prompt", "name": "create-module"}, "argument": {"name": "purpose", "value": "a"}}),
+        ] {
+            let (_, none) = complete(params).await;
+            assert_eq!(none["result"]["completion"], json!({"values": [], "total": 0, "hasMore": false}));
+        }
+        // An absent value completes from the empty prefix.
+        let (_, all) = complete(json!({"ref": {"type": "ref/resource", "uri": "protean://modules/{id}/routes"}, "argument": {"name": "id"}})).await;
+        assert_eq!(all["result"]["completion"]["values"], json!(["hello"]));
+        let (_, unknown) = complete(json!({"ref": {"type": "ref/tool"}})).await;
+        assert_eq!(unknown["error"]["message"], "[INVALID_ARGUMENT] unknown completion ref type: ref/tool");
+        let missing = Request::post("/platform/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"completion/complete"}"#))
+            .unwrap();
+        let (_, missing) = send(app(), missing).await;
+        assert_eq!(missing["error"]["message"], "[INVALID_ARGUMENT] completion/complete: params required");
     }
     fn mcp_call(name: &str, arguments: Value) -> Request<Body> {
         Request::post("/platform/mcp")

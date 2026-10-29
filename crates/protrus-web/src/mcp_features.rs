@@ -491,7 +491,10 @@ pub struct McpCancellation {
 
 impl McpCancellation {
     pub fn cancel(&self, reason: &str) {
-        *self.reason.lock().expect("cancellation lock is not poisoned") = Some(reason.to_owned());
+        *self
+            .reason
+            .lock()
+            .expect("cancellation lock is not poisoned") = Some(reason.to_owned());
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -503,7 +506,11 @@ impl McpCancellation {
 
     /// `throwIfCancelled`'s message: `Request cancelled: <reason>`.
     fn check(&self) -> Result<(), String> {
-        match &*self.reason.lock().expect("cancellation lock is not poisoned") {
+        match &*self
+            .reason
+            .lock()
+            .expect("cancellation lock is not poisoned")
+        {
             Some(reason) => Err(format!("Request cancelled: {reason}")),
             None => Ok(()),
         }
@@ -644,7 +651,12 @@ fn schema_violations(schema: &Value, instance: &Value) -> Vec<String> {
         Ok(validator) => validator
             .iter_errors(instance)
             // Java's networknt messages lead with the JSON path of the offending value.
-            .map(|error| format!("${}: {error}", error.instance_path().as_str().replace('/', ".")))
+            .map(|error| {
+                format!(
+                    "${}: {error}",
+                    error.instance_path().as_str().replace('/', ".")
+                )
+            })
             .collect(),
         Err(error) => vec![format!("invalid schema: {error}")],
     }
@@ -655,7 +667,9 @@ fn schema_violations(schema: &Value, instance: &Value) -> Vec<String> {
 pub(super) fn input_schema_violations(tool: &Value, arguments: Option<&Value>) -> Option<String> {
     let schema = tool.get("inputSchema")?;
     let empty = json!({});
-    let arguments = arguments.filter(|arguments| !arguments.is_null()).unwrap_or(&empty);
+    let arguments = arguments
+        .filter(|arguments| !arguments.is_null())
+        .unwrap_or(&empty);
     let violations = schema_violations(schema, arguments);
     (!violations.is_empty()).then(|| violations.join("; "))
 }

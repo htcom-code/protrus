@@ -34,10 +34,14 @@ use std::time::Duration;
 use tokio::sync::{Mutex, broadcast};
 
 mod mcp_features;
+mod protected_resource;
 mod scope;
 mod shared_lib;
 pub use mcp_features::{
     MCP_DEFAULT_PAGE_SIZE, McpCallContext, McpLogLevel, McpTool, McpToolOutcome,
+};
+pub use protected_resource::{
+    ProtectedResourceList, ProtectedResourceMetadata, with_protected_resource_metadata,
 };
 pub use scope::{ScopeAdminSource, ScopeError, ScopeState, ScopeView, scope_router, with_scopes};
 pub use shared_lib::{

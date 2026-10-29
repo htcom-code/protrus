@@ -72,6 +72,7 @@ async fn serve_worker(
     ));
     let mut registry = protrus_host::config_registry(&config.config)?;
     let mcp = McpTransport::from_registry(&registry);
+    let metadata = protrus_host::protected_resource_metadata(&mut registry)?;
     let shared_libs =
         SharedLibStore::from_registry(&registry, &config.state_root, config.trusted_signers()?)?;
     shared_libs.bind_config(&mut registry)?;
@@ -102,13 +103,15 @@ async fn serve_worker(
     );
     let application = protrus_web::with_shared_libs(application, shared_libs, authorizer.clone());
     let application = apply_identity(
-        protrus_web::with_trace_surface(
+        with_metadata(protrus_web::with_trace_surface(
             protrus_web::with_config(
                 application,
                 protrus_host::config_service(registry),
                 authorizer,
             ),
             traces,
+        ),
+        metadata,
         ),
         identity,
     );
@@ -122,6 +125,7 @@ async fn serve_oci(
     let config = HostBootstrapConfig::from_json_file(config_path)?;
     let mut registry = protrus_host::config_registry(&config.config)?;
     let mcp = McpTransport::from_registry(&registry);
+    let metadata = protrus_host::protected_resource_metadata(&mut registry)?;
     let shared_libs =
         SharedLibStore::from_registry(&registry, &config.state_root, config.trusted_signers()?)?;
     shared_libs.bind_config(&mut registry)?;
@@ -180,13 +184,15 @@ async fn serve_oci(
     );
     let application = protrus_web::with_shared_libs(application, shared_libs, authorizer.clone());
     let application = apply_identity(
-        protrus_web::with_trace_surface(
+        with_metadata(protrus_web::with_trace_surface(
             protrus_web::with_config(
                 application,
                 protrus_host::config_service(registry),
                 authorizer,
             ),
             traces,
+        ),
+        metadata,
         ),
         identity,
     );
@@ -207,6 +213,7 @@ async fn serve_async_wasm(
     ));
     let mut registry = protrus_host::config_registry(&config.config)?;
     let mcp = McpTransport::from_registry(&registry);
+    let metadata = protrus_host::protected_resource_metadata(&mut registry)?;
     let shared_libs =
         SharedLibStore::from_registry(&registry, &config.state_root, config.trusted_signers()?)?;
     shared_libs.bind_config(&mut registry)?;
@@ -218,7 +225,7 @@ async fn serve_async_wasm(
         deployment.control_plane_source(),
     )?;
     let application = apply_identity(
-        protrus_web::with_trace_surface(
+        with_metadata(protrus_web::with_trace_surface(
             protrus_web::with_config(
                 protrus_web::with_shared_libs(
                     deployment.router_with_authorizer(
@@ -233,9 +240,23 @@ async fn serve_async_wasm(
             ),
             traces,
         ),
+        metadata,
+        ),
         identity,
     );
     serve(application, listen_address, mcp).await
+}
+
+/// Protean mounts `/.well-known/oauth-protected-resource` only when
+/// `mcp.authorization.resource` is set (design 17 §4.6).
+fn with_metadata(
+    application: axum::Router,
+    metadata: Option<Arc<protrus_web::ProtectedResourceMetadata>>,
+) -> axum::Router {
+    match metadata {
+        Some(metadata) => protrus_web::with_protected_resource_metadata(application, metadata),
+        None => application,
+    }
 }
 
 /// Protean mounts `/platform/scopes` only under auto-provision, which in Protrus is a configured

@@ -13,8 +13,8 @@ pub mod shared_lib;
 mod worker_stream;
 
 pub use runtime_config::{
-    approval_cell, config_flag, config_registry, config_service, reject_legacy_setting_fields,
-    trace_surface,
+    approval_cell, config_flag, config_registry, config_service, protected_resource_metadata,
+    reject_legacy_setting_fields, trace_surface,
 };
 use db_scope::{DbScopeAdmin, DbScopeCredentialLifecycle, PostgresDbScopeProvisioner, ScopeRegistry};
 

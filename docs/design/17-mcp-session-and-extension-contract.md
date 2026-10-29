@@ -286,8 +286,35 @@ annotations 선택, `action` 기본 `ControlAction::Custom`(`CUSTOM`), `target_m
 `InvalidParams`(protocol `INVALID_ARGUMENT`)로 Java의 `McpToolResult`·`ProteanException`·`RuntimeException`·
 `McpException`에 대응한다.
 
-**아직 남은 것**(순차 구현, Java 기준): tool progress·`notifications/cancelled`, `mcp.strict-schema` 입출력 schema 검사,
-protected resource metadata.
+**progress·cancel.** Java `McpHttpController`처럼 `_meta.progressToken`이 있는 `tools/call`은 SSE stream으로 답한다:
+`notifications/progress {progressToken, progress, total?, message?}`를 보낸 뒤 마지막 event가 응답이다. version·session
+검사는 stream을 열기 전에 한다. id가 있는 모든 요청은 `<session|null>|<id>` 키로 in-flight에 등록되고,
+`notifications/cancelled {requestId, reason?}`가 그 요청을 취소한다(모르는 id는 무시, reason 기본 `client cancelled`).
+취소된 호출은 다음 checkpoint에서 code 없는 `isError` `Request cancelled: <reason>`으로 끝난다. stdio host는 stream의
+event를 한 줄씩 쓴다. 등록 도구는 `McpCallContext`의 `report_progress`·`is_cancelled`·`meta`를 쓴다.
+
+deploy 계열 도구(deploy·update·patch·reload)는 Java `report(++step, 0, stage)`처럼 단계를 보낸다. **non-parity**(사용자
+결정 2026-10-29): 단계 이름은 Java의 컴파일 단계가 아니라 Rust의 실제 단계 `gates (signature/capability)` →
+`prepare` → `verification` → `active (ACTIVE)`(승인 대기면 `awaiting approval (PENDING_APPROVAL)`)이다. 취소는 Java처럼
+모든 단계가 아니라 **옛 revision이 계속 서비스하는 지점**(gates·prepare·verification 직전)에서만 받는다. prepare 뒤의
+취소는 실패한 후보와 같은 경로로 후보를 내리고, 서비스 중인 revision에 sticky 사유를 남기지 않는다. 활성화 뒤에는
+취소가 효과가 없다.
+
+**schema 검사.** Java `callTool` 순서를 따른다: `mcp.strict-schema`(LIVE, 기본 false, host가 MCP store에 bound)가 켜지면
+권한보다 먼저 인자(`{}` 대입)를 `inputSchema`로 검증해 `INVALID_ARGUMENT` `arguments violate inputSchema: <위반; …>`를
+낸다. 성공 결과는 `outputSchema`를 선언한 도구에 한해 늘 검사한다: 꺼져 있으면 Java `outputSchemaViolation`(object인지,
+top-level `required`), 켜져 있으면 draft 2020-12 전체 검증. 위반은 `OUTPUT_SCHEMA_VIOLATION`
+`output schema violation: <위반>`이다. 검증기는 `jsonschema` crate(네트워크·파일 resolver 없이)로, 사용자 결정에 따라
+Java의 networknt 대신 넣었다. 위반 문구는 networknt처럼 JSON 경로(`$.a.0.b: …`)로 시작하지만 나머지 문장은 검증기
+고유다(non-parity). **non-parity**: `config.set`의 `tier`·`reason`과 `list_runtimes`의 `scope`는 null을 보내는데 Java
+schema는 `string`만 선언해 Java strict 모드에서 자기 결과가 거부된다. Rust는 `["string","null"]`로 고쳤다
+(`strict_schema_checks_input_and_accepts_every_built_in_tools_own_output`).
+
+**protected resource metadata.** Java `McpProtectedResourceMetadataController`(RFC 9728)다. `mcp.authorization.resource`가
+`false` 아닌 값으로 설정되면 세 `execution_mode` 모두 `GET /.well-known/oauth-protected-resource`를 마운트한다(MCP
+켜짐과 무관, Java와 같다). 본문은 `resource` 뒤에 비어 있지 않은 `authorization_servers`·`scopes_supported`·
+`bearer_methods_supported`만 Java 순서로 싣고, 세 목록은 LIVE로 요청마다 읽는다. `bearer-methods-supported` 기본값은
+Java 필드처럼 `["header"]`다(설계 30 표의 `[]`는 오류였다).
 
 ## 5. debug
 

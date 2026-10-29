@@ -126,6 +126,17 @@ approved, rejected, rolled back, rebound, or uninstalled, subscribers of
 `tools.listChanged`: an embedder that registers or removes a tool at runtime
 (`McpSessionStore::register_tool`) sends `notifications/tools/list_changed`.
 
+A `tools/call` that carries `_meta.progressToken` is answered as an SSE stream
+of `notifications/progress` that ends with the response; the deploy tools
+report the stages `gates (signature/capability)`, `prepare`, `verification`,
+and `active (ACTIVE)`. `notifications/cancelled` stops a call at the next of
+those checkpoints while the previous revision still serves. Set
+`mcp.strict-schema: true` (a live key) to validate tool arguments and results
+against their JSON schemas. Setting `mcp.authorization.resource` serves OAuth
+protected resource metadata at `/.well-known/oauth-protected-resource`, with
+the live `mcp.authorization.authorization-servers`, `scopes-supported`, and
+`bearer-methods-supported` (default `["header"]`) lists.
+
 The shared-lib tools (`protean.deploy_shared_lib`, `list_shared_libs`,
 `get_shared_lib`, `remove_shared_lib`) and `/platform/shared-libs` manage the
 live shared-lib store on every topology (design 17 §4.4). Upload a bundle as

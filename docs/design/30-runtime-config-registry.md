@@ -60,7 +60,7 @@
 | gate.signature.keys | LIVE | {} | P | trusted signers (live 교체) |
 | gate.approval.required | LIVE | false | P | `DeploymentService::set_approval_required` (#10). 세 토폴로지 모두 bound |
 | mcp.capture-test-output | LIVE | false | P\* | test gate |
-| mcp.strict-schema | LIVE | false | P | MCP input/output schema 검증 |
+| mcp.strict-schema | LIVE | false | P | MCP input/output schema 검증(설계 17 §4.6). MCP가 켜진 세 토폴로지에서 bound |
 | module.request-timeout-ms | LIVE | 0 (없음) | P (D2) | >0이면 요청 deadline. 0이어도 fuel 한도는 남는다 |
 | trace.enabled | LIVE | true | P | `TraceStore::set_enabled`. 요청 기록 layer와 component 호출 기록이 함께 따른다. 세 토폴로지 모두 bound |
 | trace.capacity | LIVE | 200 | P | `TraceStore::set_capacity`(줄이면 즉시 trim). 세 토폴로지 모두 bound |
@@ -71,9 +71,9 @@
 | worker.container.auto-restart | LIVE | false | P | OCI pair watcher의 `LiveAutoRestart`. bound |
 | worker.db.allow-destroy | LIVE | false | P | `DbScopeAdmin`의 destroy guard(설계 29). DB provisioning이 있는 worker·OCI에서 bound |
 | bridge.hmac-window-ms | LIVE | 30 000 | X (D5) | private socket bridge가 같은 목적을 이룬다(설계 07) |
-| mcp.authorization.scopes-supported | LIVE | [] | P | OAuth protected-resource metadata (설계 15) |
+| mcp.authorization.scopes-supported | LIVE | [] | P | OAuth protected-resource metadata(설계 17 §4.6). resource가 설정되면 bound |
 | mcp.authorization.authorization-servers | LIVE | [] | P | 위와 같음 |
-| mcp.authorization.bearer-methods-supported | LIVE | [] | P | 위와 같음 |
+| mcp.authorization.bearer-methods-supported | LIVE | ["header"] | P | 위와 같음. 기본값은 Java 필드 기본값 |
 | worker.db.scopes | LIVE | [] | P | 지금은 부트스트랩 `allowed_scopes`가 seed다(설계 29 non-parity). key로 옮기는 것은 D3 후속 |
 | isolation.mode | FUTURE | in-process | P\* | 모듈별 isolation 혼재 |
 | module.executor.pool-size | FUTURE | 2 | P | async component 동시 실행 상한 |
@@ -149,8 +149,9 @@
      인가하고, 거부되면 `PERMISSION_DENIED`(`action: CUSTOM`, `tool`)다. Java처럼 MCP가 켜져 있을 때만 보인다.
    - 세 `execution_mode` 모두 `/platform/config`를 마운트하고 부트스트랩 `config` map으로 레지스트리를 초기화한다.
    - bound key: `gate.approval.required`(세 토폴로지), `worker.container.auto-restart`(OCI),
-     `worker.db.allow-destroy`(DB provisioning이 있는 worker·OCI), `gate.signature.shared-lib-required`(세 토폴로지).
-     기동 시 읽는 restart key: `mcp.enabled`, `mcp.stdio`, `module.shared-lib-store-dir`.
+     `worker.db.allow-destroy`(DB provisioning이 있는 worker·OCI), `gate.signature.shared-lib-required`(세 토폴로지),
+     `mcp.strict-schema`(MCP가 켜졌을 때), `mcp.authorization.*` 세 목록(`mcp.authorization.resource`가 있을 때).
+     기동 시 읽는 restart key: `mcp.enabled`, `mcp.stdio`, `module.shared-lib-store-dir`, `mcp.authorization.resource`.
    - audit: 적용된 batch마다 stderr에 `{"event":"protrus_config_changed","actor":…,"keys":[…]}`를 쓴다. actor는
      REST가 `rest`, MCP가 `mcp:<principal|anonymous>`다.
 3. **trace 표면.** 세 `execution_mode` 모두 `/platform/traces`, `/platform/traces/metrics`, `/platform/traces/stream`을

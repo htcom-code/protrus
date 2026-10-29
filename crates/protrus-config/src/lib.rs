@@ -228,7 +228,7 @@ impl ConfigRegistry {
             ("bridge.hmac-window-ms", Live, Long { min: 1 }, json!(30_000), false, bridge),
             ("mcp.authorization.scopes-supported", Live, StringList, json!([]), false, pending),
             ("mcp.authorization.authorization-servers", Live, StringList, json!([]), false, pending),
-            ("mcp.authorization.bearer-methods-supported", Live, StringList, json!([]), false, pending),
+            ("mcp.authorization.bearer-methods-supported", Live, StringList, json!(["header"]), false, pending),
             ("isolation.mode", Future, Enum(&["in-process", "worker", "container"]), json!("in-process"), false, pending),
             ("module.executor.pool-size", Future, Int { min: 1 }, json!(2), false, pending),
             ("worker.modules-per-worker", Future, Int { min: 1 }, json!(128), false, pending),

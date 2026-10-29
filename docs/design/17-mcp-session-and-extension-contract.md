@@ -58,7 +58,7 @@ server→client request는 `srv:<monotonic-id>` correlation id, pending future, 
 | --- | --- |
 | tools | paginated list, input/output schema, title/annotations, runtime list-changed notification |
 | resources | modules/traces static URI, module source/version/route templates, read snapshot |
-| subscriptions | session별 subscribed URI만 resources/updated notification 수신 |
+| subscriptions | subscribed URI만 resources/updated notification. Java처럼 server-global(§4.6) |
 | prompts | create-module prompt catalog/get |
 | completion | module id template argument prefix completion, bounded result |
 | progress/cancel/meta | operation stage progress, cooperative cancellation registry, request/result metadata propagation |
@@ -251,6 +251,28 @@ Java `McpConfiguration`의 아래 도구는 Rust에 없다. 구현 전까지 호
 MCP adapter는 current SDK 기능을 그대로 노출하지 않는다. `McpCompatibilityPolicy`가 protocol version, session
 mode, enabled extensions, maximum replay buffer/message size를 고정한다. capability/extension이 미협상일 때
 server는 notification/request를 조용히 보내지 않고 deterministic protocol error 또는 no-op semantics를 쓴다.
+
+### 4.6 dispatcher 기능 (Java `McpDispatcher`)
+
+Java dispatcher의 server-global 상태(log threshold, resource subscription, page size)는 `McpSessionStore`에 있다.
+embedder는 `router_with_mcp_session_store`로 store를 쥐고 Java의 library primitive `emitLog`·`notifyResourceUpdated`에
+해당하는 `emit_log`·`notify_resource_updated`를 부른다. 둘 다 Java `McpSessionRegistry.broadcast`처럼 **모든 session**의
+stream(replay buffer 포함)으로 보낸다.
+
+| method | 계약 |
+| --- | --- |
+| `tools/list`·`resources/list`·`resources/templates/list`·`prompts/list` | 완성된 목록을 `paginate`: `params.cursor` 다음부터 page size(기본 100, `set_page_size`, 0은 무시)만큼, 남으면 `nextCursor`. cursor는 10진 offset의 URL-safe Base64(padding 없음). 디코드·`Integer.parseInt` 실패나 음수는 `INVALID_ARGUMENT` `invalid cursor`, 끝을 넘는 offset은 빈 page |
+| `logging/setLevel` | `level`을 대소문자 무시로 `debug…emergency`에서 찾는다. 결과 `{}`. 모르면 `unknown log level: <level|null>`. 기본 `info`. threshold 이상만 `notifications/message {level, logger?, data}` |
+| `completion/complete` | params 없으면 `completion/complete: params required`. `ref/prompt`은 후보 없음, `ref/resource`는 uri가 `protean://modules/`로 시작하고 인자가 `id`일 때 활성 module id를 prefix로 골라 정렬·최대 100. 다른 ref type은 `unknown completion ref type: <type|null>`. 결과 `{completion: {values, total, hasMore: false}}` |
+| `resources/subscribe`·`unsubscribe` | `uri` 필수(`<method>: uri required`), 멱등, 결과 `{}`. subscribe된 uri만 `notifications/resources/updated {uri}` |
+
+`initialize`는 Java처럼 구현한 것만 알린다: `resources.subscribe`, `prompts`, `logging`, `completions`.
+
+**아직 남은 것**(순차 구현, Java 기준):
+- module 변경 → `notify_resource_updated`(Java `McpResourceUpdateBridge`: `protean://modules`, `.../{id}/versions`; source는 §4 non-parity).
+  그 전까지 subscribe는 받지만 host가 스스로 알림을 보내지 않는다.
+- `tools.listChanged`: Java는 runtime tool 등록(`registerTool`)이 있어 `true`다. Rust는 등록 API가 없어 `false`로 둔다.
+- tool progress·`notifications/cancelled`, `mcp.strict-schema` 입출력 schema 검사, protected resource metadata.
 
 ## 5. debug
 

@@ -114,6 +114,14 @@ traces) read the same ring and metrics as `/platform/traces*`, so the
 start time, and hosted module ids (design 24 §Runtime admin surface).
 `get_module_source` has no Wasm equivalent and returns `UNKNOWN_TOOL`.
 
+Every list method (`tools/list`, `resources/list`, `resources/templates/list`,
+`prompts/list`) returns at most 100 entries and a `nextCursor` to pass back as
+`cursor`. `logging/setLevel`, `completion/complete` (module ids for the
+`protean://modules/{id}/...` templates), and `resources/subscribe` and
+`unsubscribe` behave as in Protean (design 17 §4.6). The log threshold and the
+subscriptions are server-wide, not per session. The host does not yet send
+resource updates by itself when a module changes.
+
 The shared-lib tools (`protean.deploy_shared_lib`, `list_shared_libs`,
 `get_shared_lib`, `remove_shared_lib`) and `/platform/shared-libs` manage the
 live shared-lib store on every topology (design 17 §4.4). Upload a bundle as

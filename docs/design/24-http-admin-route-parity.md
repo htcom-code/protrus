@@ -37,6 +37,9 @@ host provisions DB scopes. Their statuses, bodies, and non-parity are in design 
 
 `RuntimeAdminController`'s `GET /platform/runtimes` is exposed on every topology (§Runtime admin surface).
 
+`McpProtectedResourceMetadataController`'s `GET /.well-known/oauth-protected-resource` is exposed on every topology
+when `mcp.authorization.resource` is set (design 17 §4.6).
+
 `SharedLibAdminController` routes (`GET/POST /platform/shared-libs`, `GET/DELETE /platform/shared-libs/{name}`)
 are exposed by `with_shared_libs` on every topology. Their statuses, bodies, and non-parity are in design 17
 §4.4.

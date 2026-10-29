@@ -34,10 +34,14 @@ use std::time::Duration;
 use tokio::sync::{Mutex, broadcast};
 
 mod mcp_features;
+mod protected_resource;
 mod scope;
 mod shared_lib;
 pub use mcp_features::{
     MCP_DEFAULT_PAGE_SIZE, McpCallContext, McpLogLevel, McpTool, McpToolOutcome,
+};
+pub use protected_resource::{
+    ProtectedResourceList, ProtectedResourceMetadata, with_protected_resource_metadata,
 };
 pub use scope::{ScopeAdminSource, ScopeError, ScopeState, ScopeView, scope_router, with_scopes};
 pub use shared_lib::{
@@ -110,6 +114,16 @@ pub trait RollbackSource: Send + Sync {
 
 pub trait DeploySource: Send + Sync {
     fn deploy(&self, request: protrus_gate::DeployRequest) -> Result<ModuleRecord, String>;
+    /// `deploy` with stage progress and safe-point cancellation (design 17 §4.6). A source that
+    /// cannot report stages deploys without them.
+    fn deploy_with_progress(
+        &self,
+        request: protrus_gate::DeployRequest,
+        progress: &dyn protrus_gate::DeployProgress,
+    ) -> Result<ModuleRecord, String> {
+        let _ = progress;
+        self.deploy(request)
+    }
 }
 pub trait ArtifactSource: Send + Sync {
     fn artifact(
@@ -276,10 +290,19 @@ fn execute_control_command(
     source: &dyn ControlPlaneSource,
     command: ControlCommand,
 ) -> Result<ControlCommandResult, String> {
+    execute_control_command_with_progress(source, command, &protrus_gate::NoDeployProgress)
+}
+
+/// `execute_control_command` whose deploys report stages to `progress` (design 17 §4.6).
+fn execute_control_command_with_progress(
+    source: &dyn ControlPlaneSource,
+    command: ControlCommand,
+    progress: &dyn protrus_gate::DeployProgress,
+) -> Result<ControlCommandResult, String> {
     match command {
-        ControlCommand::Deploy(request) | ControlCommand::Update(request) => {
-            source.deploy(request).map(ControlCommandResult::Module)
-        }
+        ControlCommand::Deploy(request) | ControlCommand::Update(request) => source
+            .deploy_with_progress(request, progress)
+            .map(ControlCommandResult::Module),
         ControlCommand::Uninstall(id) => {
             source.uninstall(&id)?;
             Ok(ControlCommandResult::Uninstalled)
@@ -410,6 +433,15 @@ where
             .map(|outcome| outcome.record)
             .map_err(|e| e.to_string())
     }
+    fn deploy_with_progress(
+        &self,
+        request: protrus_gate::DeployRequest,
+        progress: &dyn protrus_gate::DeployProgress,
+    ) -> Result<ModuleRecord, String> {
+        self.deploy_with_progress(request, progress)
+            .map(|outcome| outcome.record)
+            .map_err(|e| e.to_string())
+    }
 }
 impl<S, B> ArtifactSource for DeploymentService<S, B>
 where
@@ -472,6 +504,8 @@ pub struct McpSessionStore {
     subscriptions: std::sync::Mutex<std::collections::BTreeSet<String>>,
     page_size: std::sync::atomic::AtomicUsize,
     tools: std::sync::RwLock<Vec<Arc<dyn McpTool>>>,
+    inflight: std::sync::Mutex<BTreeMap<String, Arc<mcp_features::McpCancellation>>>,
+    strict_schema: std::sync::atomic::AtomicBool,
 }
 
 impl Default for McpSessionStore {
@@ -483,6 +517,8 @@ impl Default for McpSessionStore {
             subscriptions: std::sync::Mutex::default(),
             page_size: std::sync::atomic::AtomicUsize::new(MCP_DEFAULT_PAGE_SIZE),
             tools: std::sync::RwLock::default(),
+            inflight: std::sync::Mutex::default(),
+            strict_schema: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -829,14 +865,23 @@ fn control_router(
 
 const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 
+/// The optional surfaces a control-plane router may carry, as `mcp_post` extracts them.
+#[derive(Clone)]
+struct McpSurfaces {
+    principal: Option<axum::Extension<AuthenticatedPrincipal>>,
+    config: Option<axum::Extension<Arc<protrus_config::ConfigService>>>,
+    traces: Option<axum::Extension<Arc<ConsoleStreamHub>>>,
+    scopes: Option<axum::Extension<Arc<dyn ScopeAdminSource>>>,
+    shared_libs: Option<axum::Extension<Arc<dyn SharedLibSource>>>,
+}
+
+/// Java's `McpHttpController.post`: every request with an id is registered for
+/// `notifications/cancelled`, and a `tools/call` carrying `_meta.progressToken` is answered as an
+/// SSE stream of `notifications/progress` ending with the response.
 // Each argument is an axum extractor: one per optional surface the router may carry.
 #[allow(clippy::too_many_arguments)]
 async fn mcp_post(
-    State(WebState {
-        source,
-        mcp,
-        authorizer,
-    }): State<WebState>,
+    State(state): State<WebState>,
     principal: Option<axum::Extension<AuthenticatedPrincipal>>,
     config: Option<axum::Extension<Arc<protrus_config::ConfigService>>>,
     traces: Option<axum::Extension<Arc<ConsoleStreamHub>>>,
@@ -844,6 +889,86 @@ async fn mcp_post(
     shared_libs: Option<axum::Extension<Arc<dyn SharedLibSource>>>,
     headers: HeaderMap,
     Json(message): Json<Value>,
+) -> Response {
+    let surfaces = McpSurfaces { principal, config, traces, scopes, shared_libs };
+    let session_id = headers
+        .get("Mcp-Session-Id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let method = message.get("method").and_then(jackson_text);
+    let token = message
+        .pointer("/params/_meta/progressToken")
+        .filter(|token| !token.is_null())
+        .cloned();
+    let streams = token.is_some() && method.as_deref() == Some("tools/call");
+    // Java validates the protocol version and the session before it opens a progress stream.
+    if streams {
+        if let Some(version) = headers
+            .get("MCP-Protocol-Version")
+            .and_then(|value| value.to_str().ok())
+            && version != MCP_PROTOCOL_VERSION
+        {
+            return mcp_problem(version);
+        }
+        if let Some(session_id) = session_id.as_deref()
+            && !state.mcp.contains(session_id).await
+        {
+            return mcp_session_problem(session_id, StatusCode::NOT_FOUND).into_response();
+        }
+    }
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let progress = Arc::new(mcp_features::McpProgress::new(
+        token.filter(|_| streams).map(|token| (token, sender.clone())),
+    ));
+    let key = message.get("id").filter(|id| !id.is_null()).and_then(|id| {
+        state
+            .mcp
+            .begin_request(session_id.as_deref(), id, progress.cancellation.clone())
+    });
+    if !streams {
+        drop(sender);
+        let response = mcp_respond(state.clone(), surfaces, headers, message, progress).await;
+        state.mcp.end_request(key);
+        return response;
+    }
+    tokio::spawn(async move {
+        let response = mcp_respond(state.clone(), surfaces, headers, message, progress).await;
+        state.mcp.end_request(key);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        if let Some(body) = body {
+            let _ = sender.send(body);
+        }
+    });
+    let mut receiver = receiver;
+    let stream = async_stream::stream! {
+        while let Some(payload) = receiver.recv().await {
+            if let Ok(event) = Event::default().json_data(payload) {
+                yield Ok::<Event, Infallible>(event);
+            }
+        }
+    };
+    Sse::new(stream).into_response()
+}
+
+async fn mcp_respond(
+    WebState {
+        source,
+        mcp,
+        authorizer,
+    }: WebState,
+    McpSurfaces {
+        principal,
+        config,
+        traces,
+        scopes,
+        shared_libs,
+    }: McpSurfaces,
+    headers: HeaderMap,
+    message: Value,
+    progress: Arc<mcp_features::McpProgress>,
 ) -> Response {
     let session_id = headers
         .get("Mcp-Session-Id")
@@ -876,6 +1001,25 @@ async fn mcp_post(
     {
         return mcp_session_problem(session_id, StatusCode::NOT_FOUND).into_response();
     }
+    // Every tool the server lists, in Java's registration order, with registered tools laid over.
+    let tool_list = || {
+        let mut tools = mcp_module_tools();
+        if traces.is_some() {
+            tools.extend(mcp_trace_tools());
+        }
+        if config.is_some() {
+            tools.extend(mcp_config_tools());
+        }
+        // Java registers the shared-lib and scope tools whenever MCP is on and gates each call.
+        tools.extend(shared_lib::mcp_shared_lib_tools());
+        tools.extend(scope::mcp_scope_tools());
+        mcp.overlay_registered_tools(&mut tools);
+        tools
+    };
+    let called_tool = (method == "tools/call")
+        .then(|| message.pointer("/params/name").and_then(Value::as_str))
+        .flatten()
+        .and_then(|name| tool_list().into_iter().find(|tool| tool["name"] == name));
     let mut result = match method {
         "initialize" => json!({
             "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -947,7 +1091,19 @@ async fn mcp_post(
                 Err(detail) => return protocol_error("INVALID_ARGUMENT", &detail),
             }
         }
-        "tools/list" => json!({"tools": mcp_module_tools()}),
+        "tools/list" => json!({"tools": tool_list()}),
+        // Java's strict mode validates the arguments before authorization.
+        "tools/call"
+            if let Some(violations) = called_tool.as_ref().filter(|_| mcp.strict_schema()).and_then(|tool| {
+                mcp_features::input_schema_violations(tool, message.pointer("/params/arguments"))
+            }) =>
+        {
+            mcp_tool_problem(
+                "INVALID_ARGUMENT",
+                &format!("arguments violate inputSchema: {violations}"),
+                json!({}),
+            )
+        }
         "tools/call"
             if message
                 .pointer("/params/name")
@@ -960,6 +1116,8 @@ async fn mcp_post(
             let context = McpCallContext {
                 principal: principal.as_ref().map(|principal| principal.0.clone()),
                 session_id: session_id.clone(),
+                meta: message.pointer("/params/_meta").cloned(),
+                progress: Some(progress.clone()),
             };
             match mcp_features::call_registered_tool(&*tool, &*authorizer, &context, arguments) {
                 Ok(result) => result,
@@ -1046,10 +1204,15 @@ async fn mcp_post(
                 principal.as_ref().map(|principal| &principal.0),
                 name,
                 arguments,
+                &*progress,
             ) {
                 Ok(result) => result,
                 Err(detail) => return protocol_problem("INVALID_ARGUMENT", &detail),
             }
+        }
+        "notifications/cancelled" => {
+            mcp.cancel_request(session_id.as_deref(), message.get("params"));
+            Value::Null
         }
         method if method.starts_with("notifications/") => {
             return StatusCode::ACCEPTED.into_response();
@@ -1071,20 +1234,17 @@ async fn mcp_post(
             }),
         );
     }
-    if method == "tools/list"
-        && let Some(tools) = result["tools"].as_array_mut()
+    // Java's `callTool` checks a declared output schema on every successful result.
+    if let Some(tool) = &called_tool
+        && result["isError"] == false
+        && let Some(violation) =
+            mcp_features::output_schema_violation(tool, result.get("structuredContent"), mcp.strict_schema())
     {
-        if traces.is_some() {
-            tools.extend(mcp_trace_tools());
-        }
-        if config.is_some() {
-            tools.extend(mcp_config_tools());
-        }
-        // Java registers the shared-lib and scope tools whenever MCP is on.
-        tools.extend(shared_lib::mcp_shared_lib_tools());
-        // Java registers the scope tools whenever MCP is on and gates each call instead.
-        tools.extend(scope::mcp_scope_tools());
-        mcp.overlay_registered_tools(tools);
+        result = mcp_tool_problem(
+            "OUTPUT_SCHEMA_VIOLATION",
+            &format!("output schema violation: {violation}"),
+            json!({}),
+        );
     }
     // Java pages each list over the complete result.
     let list_field = match method {
@@ -1248,9 +1408,11 @@ fn mcp_config_tools() -> [Value; 3] {
                             "type": "object",
                             "properties": {
                                 "key": {"type": "string"},
-                                "tier": {"type": "string"},
+                                // Java declares both as strings but sends null for an applied or
+                                // unknown key, which its own strict mode rejects (design 17 §4.6).
+                                "tier": {"type": ["string", "null"]},
                                 "outcome": {"type": "string"},
-                                "reason": {"type": "string"}
+                                "reason": {"type": ["string", "null"]}
                             },
                             "required": ["key", "outcome"]
                         }
@@ -1363,6 +1525,7 @@ fn mcp_error_code(code: &str) -> (Option<i32>, &'static str) {
         "STATE_CONFLICT" => (None, "State conflict"),
         "SHARED_LIB_NOT_FOUND" => (None, "Shared lib not found"),
         "GATE_FAILED" => (None, "Promotion gate failed"),
+        "OUTPUT_SCHEMA_VIOLATION" => (None, "Output schema violation"),
         _ => (Some(-32603), "Internal error"),
     }
 }
@@ -1581,7 +1744,7 @@ fn mcp_module_tools() -> Vec<Value> {
                             "properties": {
                                 "runtimeId": {"type": "string", "description": "Opaque host id, joins to a module's runtimeId (main | worker:<uuid> | container:<name>)"},
                                 "mode": {"type": "string", "description": "in-process | worker | container"},
-                                "scope": {"type": "string", "description": "DB scope this runtime is bound to; null when auto-provision is off"},
+                                "scope": {"type": ["string", "null"], "description": "DB scope this runtime is bound to; null when auto-provision is off"},
                                 "state": {"type": "string", "description": "LIVE | RETIRING"},
                                 "sinceEpochMs": {"type": "integer", "description": "Start time (epoch ms) for uptime"},
                                 "moduleIds": {"type": "array", "description": "Modules hosted here; empty when warm/retiring", "items": {"type": "string"}}
@@ -1997,6 +2160,7 @@ fn mcp_module_call(
     principal: Option<&AuthenticatedPrincipal>,
     name: &str,
     arguments: Option<&Value>,
+    progress: &dyn protrus_gate::DeployProgress,
 ) -> Result<Value, String> {
     let tool = name.trim_start_matches("protean.");
     if let Some(denied) = mcp_authorize(authorizer, principal, name, arguments) {
@@ -2051,9 +2215,10 @@ fn mcp_module_call(
             };
             existing
                 .and_then(|()| {
-                    module_result(execute_control_command(
+                    module_result(execute_control_command_with_progress(
                         source,
                         if update { ControlCommand::Update(request) } else { ControlCommand::Deploy(request) },
+                        progress,
                     ))
                 })
                 .map(|saved| {
@@ -2086,7 +2251,11 @@ fn mcp_module_call(
                         }
                         Err(failure) => Err(mcp_patch_failure(tool, &id, failure)),
                         Ok(request) => {
-                            module_result(execute_control_command(source, ControlCommand::Update(request)))
+                            module_result(execute_control_command_with_progress(
+                                source,
+                                ControlCommand::Update(request),
+                                progress,
+                            ))
                                 .map(|saved| {
                                     let text = if reload {
                                         format!("Resources reloaded for module {}", saved.id)
@@ -3991,6 +4160,16 @@ mod tests {
     }
     impl DeploySource for Source {
         fn deploy(&self, request: protrus_gate::DeployRequest) -> Result<ModuleRecord, String> {
+            Ok(request.record)
+        }
+        fn deploy_with_progress(
+            &self,
+            request: protrus_gate::DeployRequest,
+            progress: &dyn protrus_gate::DeployProgress,
+        ) -> Result<ModuleRecord, String> {
+            progress.checkpoint("gates (signature/capability)")?;
+            progress.checkpoint("prepare")?;
+            progress.report("active (ACTIVE)");
             Ok(request.record)
         }
     }
@@ -6463,6 +6642,228 @@ mod tests {
         assert_eq!(names(&after), names(&before));
         let (_, gone) = send(app(), mcp_call("consumer.echo", json!({}))).await;
         assert_eq!(gone["error"]["data"]["code"], "UNKNOWN_TOOL");
+    }
+    /// The `data:` payloads of an SSE body, in order.
+    async fn sse_events(response: Response) -> (String, Vec<Value>) {
+        let content_type = response.headers()["content-type"].to_str().unwrap().to_owned();
+        let body = http_body_util::BodyExt::collect(response.into_body()).await.unwrap().to_bytes();
+        let events = String::from_utf8(body.to_vec())
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        (content_type, events)
+    }
+    fn deploy_envelope() -> Value {
+        let mut record = Source.module(&ModuleId::parse("hello").unwrap()).unwrap().unwrap();
+        record.revision = protrus_core::Revision(2);
+        json!({
+            "idempotency_key": "progress",
+            "record": record,
+            "routes": [{"method": "GET", "path": "/hello"}]
+        })
+    }
+    #[tokio::test]
+    async fn a_progress_token_streams_stage_progress_then_the_response() {
+        let app = || router_with_mcp(Arc::new(Source), true);
+        let call = json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+            "name": "protean.deploy_module", "arguments": deploy_envelope(), "_meta": {"progressToken": "tok"}
+        }});
+        let response = app()
+            .oneshot(
+                Request::post("/platform/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(call.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (content_type, events) = sse_events(response).await;
+        assert!(content_type.starts_with("text/event-stream"), "{content_type}");
+        let progress = |step: u64, message: &str| {
+            json!({"jsonrpc": "2.0", "method": "notifications/progress",
+                   "params": {"progressToken": "tok", "progress": step, "message": message}})
+        };
+        assert_eq!(
+            events[..3],
+            [progress(1, "gates (signature/capability)"), progress(2, "prepare"), progress(3, "active (ACTIVE)")]
+        );
+        assert_eq!(events[3]["id"], 5);
+        assert_eq!(events[3]["result"]["content"][0]["text"], "Module hello deployed (ACTIVE)");
+        assert_eq!(events.len(), 4);
+
+        // Without a token, or on another method, the answer stays plain JSON.
+        let (_, plain) = send(app(), mcp_call("protean.deploy_module", deploy_envelope())).await;
+        assert_eq!(plain["result"]["content"][0]["text"], "Module hello deployed (ACTIVE)");
+        let (status, listed) = send(app(), rpc("tools/list", json!({"_meta": {"progressToken": 1}}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(listed["result"]["tools"].is_array());
+    }
+    #[tokio::test]
+    async fn notifications_cancelled_cancels_the_sessions_in_flight_request() {
+        use protrus_gate::DeployProgress as _;
+        let store = Arc::new(McpSessionStore::default());
+        let app = || router_with_mcp_session_store(Arc::new(Source), store.clone(), Arc::new(PermissiveControlAuthorizer));
+        let session = store.create().await;
+        let cancel = |params: Value, session: &str| {
+            Request::post("/platform/mcp")
+                .header("content-type", "application/json")
+                .header("Mcp-Session-Id", session)
+                .body(Body::from(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": params}).to_string()))
+                .unwrap()
+        };
+        let in_flight = |id: Value| {
+            let progress = mcp_features::McpProgress::new(None);
+            let key = store.begin_request(Some(&session), &id, progress.cancellation.clone());
+            (progress, key)
+        };
+        let (seven, seven_key) = in_flight(json!(7));
+        let (other, other_key) = in_flight(json!("other"));
+        let response = app().oneshot(cancel(json!({"requestId": 7, "reason": "stop"}), &session)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(seven.checkpoint("prepare"), Err("Request cancelled: stop".into()));
+        assert_eq!(other.checkpoint("prepare"), Ok(()));
+        // Another session's id, an unknown id, and a missing id are ignored.
+        let stranger = store.create().await;
+        app().oneshot(cancel(json!({"requestId": "other"}), &stranger)).await.unwrap();
+        app().oneshot(cancel(json!({"requestId": 99}), &session)).await.unwrap();
+        app().oneshot(cancel(json!({}), &session)).await.unwrap();
+        assert_eq!(other.checkpoint("prepare"), Ok(()));
+        app().oneshot(cancel(json!({"requestId": "other"}), &session)).await.unwrap();
+        assert_eq!(other.checkpoint("prepare"), Err("Request cancelled: client cancelled".into()));
+        store.end_request(seven_key);
+        store.end_request(other_key);
+        assert!(store.inflight.lock().unwrap().is_empty());
+    }
+    /// A registered tool that reports progress and stops once cancelled.
+    struct Steps;
+    impl McpTool for Steps {
+        fn name(&self) -> String {
+            "consumer.steps".into()
+        }
+        fn description(&self) -> String {
+            "reports two steps".into()
+        }
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn call(&self, _: &Value, context: &McpCallContext) -> McpToolOutcome {
+            let reported = context
+                .report_progress(1, 2, Some("half"))
+                .and_then(|()| context.report_progress(2, 2, None));
+            match reported {
+                Ok(()) => McpToolOutcome::text(format!("done, meta {}", context.meta.as_ref().unwrap())),
+                Err(cancelled) => McpToolOutcome::Failure(cancelled),
+            }
+        }
+    }
+    #[tokio::test]
+    async fn registered_tools_report_progress_with_a_total() {
+        let store = Arc::new(McpSessionStore::default());
+        store.register_tool(Arc::new(Steps)).await;
+        let app = router_with_mcp_session_store(Arc::new(Source), store.clone(), Arc::new(PermissiveControlAuthorizer));
+        let call = json!({"jsonrpc": "2.0", "id": "c1", "method": "tools/call", "params": {
+            "name": "consumer.steps", "_meta": {"progressToken": 9}
+        }});
+        let response = app
+            .oneshot(Request::post("/platform/mcp").header("content-type", "application/json").body(Body::from(call.to_string())).unwrap())
+            .await
+            .unwrap();
+        let (_, events) = sse_events(response).await;
+        assert_eq!(events[0]["params"], json!({"progressToken": 9, "progress": 1, "total": 2, "message": "half"}));
+        assert_eq!(events[1]["params"], json!({"progressToken": 9, "progress": 2, "total": 2}));
+        assert_eq!(events[2]["result"]["content"][0]["text"], r#"done, meta {"progressToken":9}"#);
+    }
+    #[tokio::test]
+    async fn strict_schema_checks_input_and_accepts_every_built_in_tools_own_output() {
+        let store = Arc::new(McpSessionStore::default());
+        store.set_strict_schema(true);
+        let hub = Arc::new(ConsoleStreamHub::start(
+            Arc::new(TraceStore::new(8)),
+            Arc::new(TraceMetrics::new(4, 8)),
+            Arc::new(Source),
+            || 10_000,
+            ConsoleStreamSettings::default(),
+        ));
+        let (config, _) = config_service_with_bound_approval();
+        let app = || {
+            let router = router_with_mcp_session_store(Arc::new(Source), store.clone(), Arc::new(PermissiveControlAuthorizer));
+            let router = with_trace_surface(router, hub.clone());
+            let router = with_config(router, config.clone(), Arc::new(PermissiveControlAuthorizer));
+            let router = with_shared_libs(router, Arc::new(Libs::new()), Arc::new(PermissiveControlAuthorizer));
+            with_scopes(router, Arc::new(Scopes), Arc::new(PermissiveControlAuthorizer))
+        };
+        for (tool, arguments) in [
+            ("protean.list_modules", json!({})),
+            ("protean.get_module", json!({"id": "hello"})),
+            ("protean.list_runtimes", json!({})),
+            ("protean.module_versions", json!({"id": "hello"})),
+            ("protean.deploy_module", deploy_envelope()),
+            ("protean.query_traces", json!({})),
+            ("protean.module_metrics", json!({})),
+            ("config.list", json!({})),
+            ("config.get", json!({"key": "gate.approval.required"})),
+            ("config.set", json!({"changes": {"gate.approval.required": false}})),
+            ("protean.list_shared_libs", json!({})),
+            ("protean.get_shared_lib", json!({"name": "acme"})),
+            ("protean.deploy_shared_lib", json!({"name": "gizmo", "version": "1", "bytesBase64": "AA=="})),
+            ("protean.scope_list", json!({})),
+            ("protean.scope_get", json!({"name": "tenant-a"})),
+        ] {
+            let (_, called) = send(app(), mcp_call(tool, arguments)).await;
+            assert_eq!(called["result"]["isError"], false, "{tool}: {}", called["result"]);
+        }
+
+        // Strict input validation runs before authorization and the tool, as Java's.
+        let (_, wrong) = send(app(), mcp_call("protean.get_module", json!({"id": 5}))).await;
+        assert_eq!(wrong["result"]["structuredContent"]["code"], "INVALID_ARGUMENT");
+        let text = wrong["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("[INVALID_ARGUMENT] arguments violate inputSchema: "), "{text}");
+
+        // A registered tool's output is held to its schema: fully under strict, only the
+        // top-level guard otherwise.
+        struct Shaped;
+        impl McpTool for Shaped {
+            fn name(&self) -> String {
+                "consumer.shaped".into()
+            }
+            fn description(&self) -> String {
+                "returns a nested field of the wrong type".into()
+            }
+            fn input_schema(&self) -> Value {
+                json!({"type": "object"})
+            }
+            fn output_schema(&self) -> Option<Value> {
+                Some(json!({"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}))
+            }
+            fn call(&self, arguments: &Value, _: &McpCallContext) -> McpToolOutcome {
+                match arguments.get("shape").and_then(Value::as_str) {
+                    Some("missing") => McpToolOutcome::structured("no n", json!({})),
+                    Some("text") => McpToolOutcome::text("no structured content"),
+                    _ => McpToolOutcome::structured("n is text", json!({"n": "one"})),
+                }
+            }
+        }
+        store.register_tool(Arc::new(Shaped)).await;
+        let (_, nested) = send(app(), mcp_call("consumer.shaped", json!({}))).await;
+        assert_eq!(nested["result"]["structuredContent"]["code"], "OUTPUT_SCHEMA_VIOLATION");
+        assert_eq!(nested["result"]["structuredContent"]["title"], "Output schema violation");
+        store.set_strict_schema(false);
+        let (_, slipped) = send(app(), mcp_call("consumer.shaped", json!({}))).await;
+        assert_eq!(slipped["result"]["content"][0]["text"], "n is text");
+        let (_, missing) = send(app(), mcp_call("consumer.shaped", json!({"shape": "missing"}))).await;
+        assert_eq!(
+            missing["result"]["content"][0]["text"],
+            "[OUTPUT_SCHEMA_VIOLATION] output schema violation: missing required field: n"
+        );
+        let (_, absent) = send(app(), mcp_call("consumer.shaped", json!({"shape": "text"}))).await;
+        assert_eq!(
+            absent["result"]["content"][0]["text"],
+            "[OUTPUT_SCHEMA_VIOLATION] output schema violation: structuredContent missing or not an object (outputSchema declared)"
+        );
+        let (_, loose) = send(app(), mcp_call("protean.get_module", json!({"id": 5}))).await;
+        assert_ne!(loose["result"]["structuredContent"]["code"], "INVALID_ARGUMENT", "strict off skips input validation");
     }
     #[tokio::test]
     async fn resource_update_bridge_notifies_the_module_list_and_its_versions() {

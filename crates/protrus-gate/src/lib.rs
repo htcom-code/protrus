@@ -237,6 +237,28 @@ pub enum DeploymentError {
     Superseded,
     #[error("invalid lifecycle operation: {0}")]
     InvalidState(String),
+    /// The caller cancelled at a safe point (Protean's `McpCancellation.Cancelled`); the text is
+    /// the cancellation message.
+    #[error("{0}")]
+    Cancelled(String),
+}
+
+/// Protean `ModuleProgress`: told each deploy stage. A `checkpoint` is also where the caller may
+/// cancel, by answering `Err` with the cancellation message; checkpoints sit only where stopping
+/// leaves the old revision serving (design 17 §4.6).
+pub trait DeployProgress {
+    fn checkpoint(&self, stage: &str) -> Result<(), String>;
+    /// A stage reported after the point of no return; it cannot cancel.
+    fn report(&self, stage: &str);
+}
+
+/// Progress nobody listens to: a deploy without stage reports or cancellation.
+pub struct NoDeployProgress;
+impl DeployProgress for NoDeployProgress {
+    fn checkpoint(&self, _stage: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn report(&self, _stage: &str) {}
 }
 
 pub struct DeploymentService<S: ModuleStore, B: RuntimeBackend> {
@@ -682,7 +704,16 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
     }
 
     pub fn deploy(&self, request: DeployRequest) -> Result<DeploymentOutcome, DeploymentError> {
-        self.deploy_with_approval(request, false)
+        self.deploy_with_approval(request, false, &NoDeployProgress)
+    }
+    /// `deploy`, telling `progress` each stage: gates, prepare, and verification are checkpoints;
+    /// awaiting approval and active are reported after the fact.
+    pub fn deploy_with_progress(
+        &self,
+        request: DeployRequest,
+        progress: &dyn DeployProgress,
+    ) -> Result<DeploymentOutcome, DeploymentError> {
+        self.deploy_with_approval(request, false, progress)
     }
     /// Protean `ModulePlatform.addChangeListener`: after a deploy (install, update, rollback,
     /// propagation), approval, rejection, or uninstall succeeds, the listener is told the module
@@ -709,8 +740,9 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
         &self,
         request: DeployRequest,
         approved: bool,
+        progress: &dyn DeployProgress,
     ) -> Result<DeploymentOutcome, DeploymentError> {
-        let outcome = self.deploy_unobserved(request, approved)?;
+        let outcome = self.deploy_unobserved(request, approved, progress)?;
         if outcome.disposition != DeploymentDisposition::Duplicate {
             self.notify_changed(&outcome.record.module_id);
         }
@@ -720,6 +752,7 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
         &self,
         mut request: DeployRequest,
         approved: bool,
+        progress: &dyn DeployProgress,
     ) -> Result<DeploymentOutcome, DeploymentError> {
         request.record.routes = Self::route_specs(&request.routes);
         request.record.sticky_reason = None;
@@ -735,6 +768,9 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
                 request.idempotency_key,
             ));
         }
+        progress
+            .checkpoint("gates (signature/capability)")
+            .map_err(DeploymentError::Cancelled)?;
         if let Err(error) = self.gates.check(&request) {
             self.audit_event(
                 "deploy",
@@ -768,6 +804,7 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
             self.store.save(&pending).map_err(Self::store_error)?;
             keys.insert(request.idempotency_key.clone(), request);
             self.audit_event("deploy", &pending, "pending_approval");
+            progress.report("awaiting approval (PENDING_APPROVAL)");
             return Ok(DeploymentOutcome {
                 record: pending,
                 disposition: DeploymentDisposition::PendingApproval,
@@ -798,6 +835,10 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
         let previous_generation = old
             .as_ref()
             .and_then(|record| record.provided_generation.clone());
+        // Nothing is written yet, so stopping here changes nothing.
+        progress
+            .checkpoint("prepare")
+            .map_err(DeploymentError::Cancelled)?;
         let mut preparing = request.record.clone();
         preparing.observed_state = ObservedState::Preparing;
         self.store.save(&preparing).map_err(Self::store_error)?;
@@ -805,6 +846,10 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
             self.backend
                 .prepare(&preparing)
                 .map_err(|e| DeploymentError::Runtime(e.to_string()))?;
+            // The candidate is prepared but not serving: stopping takes the failed-candidate path.
+            progress
+                .checkpoint("verification")
+                .map_err(DeploymentError::Cancelled)?;
             self.backend
                 .verify(&preparing)
                 .map_err(|e| DeploymentError::Runtime(e.to_string()))?;
@@ -841,7 +886,10 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
                     absent
                 },
                 |mut old| {
-                    if old.observed_state == ObservedState::Active {
+                    // A cancelled candidate is not a failure of the serving revision.
+                    if old.observed_state == ObservedState::Active
+                        && !matches!(error, DeploymentError::Cancelled(_))
+                    {
                         old.sticky_reason = Some(error.to_string());
                     }
                     old
@@ -900,6 +948,7 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
             }
         }
         drop(keys);
+        progress.report("active (ACTIVE)");
         if let (Some(previous), Some(current)) =
             (previous_generation, active.provided_generation.clone())
             && previous != current
@@ -949,7 +998,7 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
         }
         active_request.record = pending;
         active_request.record.desired_state = DesiredState::Active;
-        self.deploy_with_approval(active_request, true)
+        self.deploy_with_approval(active_request, true, &NoDeployProgress)
     }
     pub fn approve_pending(
         &self,
@@ -2484,6 +2533,66 @@ mod tests {
             .deploy(request("replacement", 2, "/replace"))
             .unwrap();
         assert_eq!(*stops.lock().unwrap(), 1);
+    }
+    /// Records each stage and cancels at `cancel_at`, as Protean's guarded progress sink does.
+    struct Stages {
+        seen: Mutex<Vec<String>>,
+        cancel_at: Option<&'static str>,
+    }
+    impl DeployProgress for Stages {
+        fn checkpoint(&self, stage: &str) -> Result<(), String> {
+            if self.cancel_at == Some(stage) {
+                return Err("Request cancelled: client cancelled".into());
+            }
+            self.seen.lock().unwrap().push(stage.into());
+            Ok(())
+        }
+        fn report(&self, stage: &str) {
+            self.seen.lock().unwrap().push(stage.into());
+        }
+    }
+    #[test]
+    fn deploy_reports_stages_and_cancels_only_while_the_old_revision_serves() {
+        let stops = Arc::new(Mutex::new(0));
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            CountingBackend {
+                stops: stops.clone(),
+            },
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        );
+        let progress = |cancel_at| Stages { seen: Mutex::new(vec![]), cancel_at };
+        let all = progress(None);
+        service.deploy_with_progress(request("first", 1, "/stages"), &all).unwrap();
+        assert_eq!(
+            *all.seen.lock().unwrap(),
+            ["gates (signature/capability)", "prepare", "verification", "active (ACTIVE)"]
+        );
+        let module_id = ModuleId::parse("hello").unwrap();
+        let serving = service.module_record(&module_id).unwrap().unwrap();
+
+        for stage in ["gates (signature/capability)", "prepare", "verification"] {
+            let error = service
+                .deploy_with_progress(request(stage, 2, "/stages"), &progress(Some(stage)))
+                .unwrap_err();
+            assert_eq!(error.to_string(), "Request cancelled: client cancelled");
+            // The old revision keeps serving and is not marked as a failed replacement.
+            assert_eq!(service.module_record(&module_id).unwrap().unwrap(), serving, "{stage}");
+            let key = RouteKey::parse("GET", "/stages").unwrap();
+            assert_eq!(service.router().resolve(&key).unwrap().revision, Revision(1));
+        }
+        // Only the verification cancel had a candidate to stop.
+        assert_eq!(*stops.lock().unwrap(), 1);
+
+        service.set_approval_required(true);
+        service.uninstall(&module_id).unwrap();
+        let parked = progress(None);
+        service.deploy_with_progress(request("parked", 3, "/stages"), &parked).unwrap();
+        assert_eq!(
+            *parked.seen.lock().unwrap(),
+            ["gates (signature/capability)", "awaiting approval (PENDING_APPROVAL)"]
+        );
     }
     #[test]
     fn failed_previous_stop_keeps_lease_until_cleanup_retry() {

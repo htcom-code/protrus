@@ -240,6 +240,13 @@ fn mcp_is_off_by_default_and_mounted_with_protean_tool_names_when_enabled() {
     }
     assert!(!response.contains("protrus."), "{response}");
 
+    // With MCP mounted, strict schema checking is a live switch on its session store.
+    let response = get_path(address, "/platform/config/mcp.strict-schema");
+    assert!(
+        response.contains(r#""value":false"#) && response.contains(r#""liveApplicable":true"#),
+        "{response}"
+    );
+
     // The registry reports the bootstrap value; mcp.enabled is restart-tier.
     let response = get_path(address, "/platform/config/mcp.enabled");
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
@@ -264,6 +271,33 @@ fn shared_lib_store_is_mounted_and_its_signature_switch_is_live() {
         response.contains(r#""value":false"#) && response.contains(r#""liveApplicable":true"#),
         "{response}"
     );
+}
+
+#[test]
+fn protected_resource_metadata_is_served_only_when_the_resource_is_set() {
+    let directory = TestDirectory::new();
+    let (_host, address) = start_host(&directory, async_wasm_config(&directory, false));
+    let response = get_path(address, "/.well-known/oauth-protected-resource");
+    assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+
+    let directory = TestDirectory::new();
+    let mut config = async_wasm_config(&directory, false);
+    config["config"] = json!({
+        "mcp.authorization.resource": "https://host/platform/mcp",
+        "mcp.authorization.authorization-servers": ["https://as.example.com"],
+        "mcp.authorization.scopes-supported": ["mcp.read", "mcp.write"]
+    });
+    let (_host, address) = start_host(&directory, config);
+    let response = get_path(address, "/.well-known/oauth-protected-resource");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        response.ends_with(
+            r#"{"resource":"https://host/platform/mcp","authorization_servers":["https://as.example.com"],"scopes_supported":["mcp.read","mcp.write"],"bearer_methods_supported":["header"]}"#
+        ),
+        "{response}"
+    );
+    let response = get_path(address, "/platform/config/mcp.authorization.scopes-supported");
+    assert!(response.contains(r#""liveApplicable":true"#), "{response}");
 }
 
 #[test]

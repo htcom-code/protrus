@@ -161,6 +161,49 @@ pub fn config_service(registry: ConfigRegistry) -> Arc<ConfigService> {
     )
 }
 
+/// Protean mounts `/.well-known/oauth-protected-resource` only when `mcp.authorization.resource`
+/// is set (`@ConditionalOnProperty`: any value but `false`), and reads the three lists live; this
+/// binds them to the metadata it returns.
+pub fn protected_resource_metadata(
+    registry: &mut ConfigRegistry,
+) -> Result<Option<Arc<protrus_web::ProtectedResourceMetadata>>, String> {
+    use protrus_web::ProtectedResourceList::*;
+    let Some(resource) = registry
+        .get("mcp.authorization.resource")
+        .and_then(|entry| entry.value().as_str().map(str::to_owned))
+        .filter(|resource| !resource.eq_ignore_ascii_case("false"))
+    else {
+        return Ok(None);
+    };
+    let metadata = Arc::new(protrus_web::ProtectedResourceMetadata::new(resource));
+    for (key, list) in [
+        ("mcp.authorization.authorization-servers", AuthorizationServers),
+        ("mcp.authorization.scopes-supported", ScopesSupported),
+        ("mcp.authorization.bearer-methods-supported", BearerMethodsSupported),
+    ] {
+        let (get, set) = (metadata.clone(), metadata.clone());
+        registry.bind(
+            key,
+            Arc::new(FnCell {
+                get: move || json!(get.get(list)),
+                set: move |value: &Value| {
+                    let values = value
+                        .as_array()
+                        .map(|values| {
+                            values
+                                .iter()
+                                .filter_map(|value| value.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    set.set(list, values)
+                },
+            }),
+        )?;
+    }
+    Ok(Some(metadata))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,3 +325,4 @@ mod tests {
         assert!(!policy.enabled());
     }
 }
+

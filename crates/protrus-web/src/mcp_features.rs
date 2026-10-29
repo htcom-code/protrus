@@ -287,11 +287,36 @@ impl McpToolOutcome {
     }
 }
 
-/// Who called a runtime-registered tool: Java's `McpCallContext` caller and session.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Java's `McpCallContext` for a runtime-registered tool: the caller, the session, the request's
+/// `_meta`, and its progress sink, which also carries the request's cancellation.
+#[derive(Clone, Default)]
 pub struct McpCallContext {
     pub principal: Option<super::AuthenticatedPrincipal>,
     pub session_id: Option<String>,
+    pub meta: Option<Value>,
+    pub(super) progress: Option<std::sync::Arc<McpProgress>>,
+}
+
+impl McpCallContext {
+    /// `ctx.progress().report(current, total, message)`: `Err` once the request was cancelled
+    /// (Java's `McpCancellation.Cancelled`); return it as `McpToolOutcome::Failure`.
+    pub fn report_progress(
+        &self,
+        current: u64,
+        total: u64,
+        message: Option<&str>,
+    ) -> Result<(), String> {
+        match &self.progress {
+            Some(progress) => progress.report(current, total, message),
+            None => Ok(()),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.progress
+            .as_ref()
+            .is_some_and(|progress| progress.cancellation.is_cancelled())
+    }
 }
 
 /// Protean's `McpTool`: a tool an embedder registers at runtime with
@@ -455,4 +480,220 @@ pub(super) fn call_registered_tool(
         McpToolOutcome::Failure(text) => Ok(super::mcp_tool_error(&text)),
         McpToolOutcome::InvalidParams(detail) => Err(detail),
     }
+}
+
+/// Protean's `McpCancellation`: set by `notifications/cancelled`, observed at the next progress
+/// checkpoint.
+#[derive(Default)]
+pub struct McpCancellation {
+    reason: std::sync::Mutex<Option<String>>,
+}
+
+impl McpCancellation {
+    pub fn cancel(&self, reason: &str) {
+        *self
+            .reason
+            .lock()
+            .expect("cancellation lock is not poisoned") = Some(reason.to_owned());
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.reason
+            .lock()
+            .expect("cancellation lock is not poisoned")
+            .is_some()
+    }
+
+    /// `throwIfCancelled`'s message: `Request cancelled: <reason>`.
+    fn check(&self) -> Result<(), String> {
+        match &*self
+            .reason
+            .lock()
+            .expect("cancellation lock is not poisoned")
+        {
+            Some(reason) => Err(format!("Request cancelled: {reason}")),
+            None => Ok(()),
+        }
+    }
+}
+
+/// One request's progress sink: `notifications/progress` on the request's own stream when the
+/// call carried `_meta.progressToken`, guarded by the request's cancellation as Java's
+/// dispatcher wraps the sink.
+pub struct McpProgress {
+    stream: Option<(Value, tokio::sync::mpsc::UnboundedSender<Value>)>,
+    step: std::sync::atomic::AtomicU64,
+    pub(super) cancellation: std::sync::Arc<McpCancellation>,
+}
+
+impl McpProgress {
+    pub(super) fn new(stream: Option<(Value, tokio::sync::mpsc::UnboundedSender<Value>)>) -> Self {
+        Self {
+            stream,
+            step: std::sync::atomic::AtomicU64::new(0),
+            cancellation: std::sync::Arc::default(),
+        }
+    }
+
+    /// `ProgressSink.report(current, total, message)`: `total` is sent only when positive.
+    pub fn report(&self, current: u64, total: u64, message: Option<&str>) -> Result<(), String> {
+        self.cancellation.check()?;
+        if let Some((token, sender)) = &self.stream {
+            let mut params = json!({"progressToken": token, "progress": current});
+            if total > 0 {
+                params["total"] = json!(total);
+            }
+            if let Some(message) = message {
+                params["message"] = json!(message);
+            }
+            let _ = sender.send(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": params
+            }));
+        }
+        Ok(())
+    }
+
+    /// The deploy tools' stage counter: Java's `report(++step, 0, stage)`.
+    fn stage(&self, stage: &str) -> Result<(), String> {
+        let step = self.step.fetch_add(1, Ordering::SeqCst) + 1;
+        self.report(step, 0, Some(stage))
+    }
+}
+
+impl protrus_gate::DeployProgress for McpProgress {
+    fn checkpoint(&self, stage: &str) -> Result<(), String> {
+        self.stage(stage)
+    }
+    fn report(&self, stage: &str) {
+        let step = self.step.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some((token, sender)) = &self.stream {
+            let _ = sender.send(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {"progressToken": token, "progress": step, "message": stage}
+            }));
+        }
+    }
+}
+
+/// Java's in-flight key: the session id (or `null`) and the request id as text.
+fn inflight_key(session_id: Option<&str>, request_id: &str) -> String {
+    format!("{}|{request_id}", session_id.unwrap_or("null"))
+}
+
+impl McpSessionStore {
+    /// Registers a request that has an id, so `notifications/cancelled` can reach it.
+    pub(super) fn begin_request(
+        &self,
+        session_id: Option<&str>,
+        request_id: &Value,
+        cancellation: std::sync::Arc<McpCancellation>,
+    ) -> Option<String> {
+        let key = inflight_key(session_id, &jackson_text(request_id)?);
+        self.inflight
+            .lock()
+            .expect("MCP in-flight lock is not poisoned")
+            .insert(key.clone(), cancellation);
+        Some(key)
+    }
+
+    pub(super) fn end_request(&self, key: Option<String>) {
+        if let Some(key) = key {
+            self.inflight
+                .lock()
+                .expect("MCP in-flight lock is not poisoned")
+                .remove(&key);
+        }
+    }
+
+    /// `notifications/cancelled`: cancels the session's in-flight request with that id. An
+    /// unknown or finished id is ignored.
+    pub(super) fn cancel_request(&self, session_id: Option<&str>, params: Option<&Value>) {
+        let Some(request_id) = params
+            .and_then(|params| params.get("requestId"))
+            .filter(|id| !id.is_null())
+            .and_then(jackson_text)
+        else {
+            return;
+        };
+        let reason = params
+            .and_then(|params| params.get("reason"))
+            .and_then(jackson_text)
+            .unwrap_or_else(|| "client cancelled".into());
+        if let Some(cancellation) = self
+            .inflight
+            .lock()
+            .expect("MCP in-flight lock is not poisoned")
+            .get(&inflight_key(session_id, &request_id))
+        {
+            cancellation.cancel(&reason);
+        }
+    }
+}
+
+impl McpSessionStore {
+    /// `mcp.strict-schema` (LIVE, default off): full JSON Schema checks of tool input and output.
+    pub fn strict_schema(&self) -> bool {
+        self.strict_schema.load(Ordering::SeqCst)
+    }
+
+    pub fn set_strict_schema(&self, strict: bool) {
+        self.strict_schema.store(strict, Ordering::SeqCst);
+    }
+}
+
+/// Every message of validating `instance` against `schema` (draft 2020-12, as Java's networknt
+/// validator), or the reason the schema itself does not compile.
+fn schema_violations(schema: &Value, instance: &Value) -> Vec<String> {
+    match jsonschema::draft202012::new(schema) {
+        Ok(validator) => validator
+            .iter_errors(instance)
+            // Java's networknt messages lead with the JSON path of the offending value.
+            .map(|error| {
+                format!(
+                    "${}: {error}",
+                    error.instance_path().as_str().replace('/', ".")
+                )
+            })
+            .collect(),
+        Err(error) => vec![format!("invalid schema: {error}")],
+    }
+}
+
+/// Strict mode's input check: the arguments (`{}` when absent or null, as Java substitutes)
+/// against the tool's `inputSchema`, violations joined by `; `.
+pub(super) fn input_schema_violations(tool: &Value, arguments: Option<&Value>) -> Option<String> {
+    let schema = tool.get("inputSchema")?;
+    let empty = json!({});
+    let arguments = arguments
+        .filter(|arguments| !arguments.is_null())
+        .unwrap_or(&empty);
+    let violations = schema_violations(schema, arguments);
+    (!violations.is_empty()).then(|| violations.join("; "))
+}
+
+/// Java's `outputSchemaViolation`, or under strict mode a full validation: a successful result of
+/// a tool that declares `outputSchema` must carry an object `structuredContent` that conforms.
+pub(super) fn output_schema_violation(
+    tool: &Value,
+    structured: Option<&Value>,
+    strict: bool,
+) -> Option<String> {
+    let schema = tool.get("outputSchema")?;
+    let Some(structured) = structured.filter(|structured| structured.is_object()) else {
+        return Some("structuredContent missing or not an object (outputSchema declared)".into());
+    };
+    if strict {
+        let violations = schema_violations(schema, structured);
+        return (!violations.is_empty()).then(|| violations.join("; "));
+    }
+    schema
+        .get("required")
+        .and_then(Value::as_array)?
+        .iter()
+        .map(|field| jackson_text(field).unwrap_or_default())
+        .find(|field| structured.get(field).is_none())
+        .map(|field| format!("missing required field: {field}"))
 }

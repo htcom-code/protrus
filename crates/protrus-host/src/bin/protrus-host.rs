@@ -72,6 +72,7 @@ async fn serve_worker(
     ));
     let mut registry = protrus_host::config_registry(&config.config)?;
     let mcp = McpTransport::from_registry(&registry);
+    let metadata = protrus_host::protected_resource_metadata(&mut registry)?;
     let shared_libs =
         SharedLibStore::from_registry(&registry, &config.state_root, config.trusted_signers()?)?;
     shared_libs.bind_config(&mut registry)?;
@@ -88,7 +89,7 @@ async fn serve_worker(
         deployment.service.clone(),
     )?;
     let service = deployment.service.clone();
-    let mount = mcp.mount(move |listener| service.add_change_listener(listener));
+    let mount = mcp.mount(&mut registry, move |listener| service.add_change_listener(listener))?;
     let application = with_scopes(
         protrus_web::router_with_worker_dispatch_and_mcp(
             deployment.service.clone(),
@@ -102,13 +103,15 @@ async fn serve_worker(
     );
     let application = protrus_web::with_shared_libs(application, shared_libs, authorizer.clone());
     let application = apply_identity(
-        protrus_web::with_trace_surface(
+        with_metadata(protrus_web::with_trace_surface(
             protrus_web::with_config(
                 application,
                 protrus_host::config_service(registry),
                 authorizer,
             ),
             traces,
+        ),
+        metadata,
         ),
         identity,
     );
@@ -122,6 +125,7 @@ async fn serve_oci(
     let config = HostBootstrapConfig::from_json_file(config_path)?;
     let mut registry = protrus_host::config_registry(&config.config)?;
     let mcp = McpTransport::from_registry(&registry);
+    let metadata = protrus_host::protected_resource_metadata(&mut registry)?;
     let shared_libs =
         SharedLibStore::from_registry(&registry, &config.state_root, config.trusted_signers()?)?;
     shared_libs.bind_config(&mut registry)?;
@@ -143,7 +147,7 @@ async fn serve_oci(
     let deployment = bootstrap.into_deployment(protrus_runtime_worker::MAX_PROXY_BODY_BYTES);
     deployment.bind_config(&mut registry)?;
     let service = deployment.service.clone();
-    let mount = mcp.mount(move |listener| service.add_change_listener(listener));
+    let mount = mcp.mount(&mut registry, move |listener| service.add_change_listener(listener))?;
     let database_credentials = deployment.database_credentials.clone();
     let auto_restart = Arc::new(LiveAutoRestart::default());
     registry.bind("worker.container.auto-restart", auto_restart.clone())?;
@@ -180,13 +184,15 @@ async fn serve_oci(
     );
     let application = protrus_web::with_shared_libs(application, shared_libs, authorizer.clone());
     let application = apply_identity(
-        protrus_web::with_trace_surface(
+        with_metadata(protrus_web::with_trace_surface(
             protrus_web::with_config(
                 application,
                 protrus_host::config_service(registry),
                 authorizer,
             ),
             traces,
+        ),
+        metadata,
         ),
         identity,
     );
@@ -207,6 +213,7 @@ async fn serve_async_wasm(
     ));
     let mut registry = protrus_host::config_registry(&config.config)?;
     let mcp = McpTransport::from_registry(&registry);
+    let metadata = protrus_host::protected_resource_metadata(&mut registry)?;
     let shared_libs =
         SharedLibStore::from_registry(&registry, &config.state_root, config.trusted_signers()?)?;
     shared_libs.bind_config(&mut registry)?;
@@ -218,11 +225,11 @@ async fn serve_async_wasm(
         deployment.control_plane_source(),
     )?;
     let application = apply_identity(
-        protrus_web::with_trace_surface(
+        with_metadata(protrus_web::with_trace_surface(
             protrus_web::with_config(
                 protrus_web::with_shared_libs(
                     deployment.router_with_authorizer(
-                        mcp.mount(|listener| deployment.add_change_listener(listener)),
+                        mcp.mount(&mut registry, |listener| deployment.add_change_listener(listener))?,
                         authorizer.clone(),
                     ),
                     shared_libs,
@@ -233,9 +240,23 @@ async fn serve_async_wasm(
             ),
             traces,
         ),
+        metadata,
+        ),
         identity,
     );
     serve(application, listen_address, mcp).await
+}
+
+/// Protean mounts `/.well-known/oauth-protected-resource` only when
+/// `mcp.authorization.resource` is set (design 17 §4.6).
+fn with_metadata(
+    application: axum::Router,
+    metadata: Option<Arc<protrus_web::ProtectedResourceMetadata>>,
+) -> axum::Router {
+    match metadata {
+        Some(metadata) => protrus_web::with_protected_resource_metadata(application, metadata),
+        None => application,
+    }
 }
 
 /// Protean mounts `/platform/scopes` only under auto-provision, which in Protrus is a configured
@@ -260,21 +281,33 @@ struct McpTransport {
 }
 
 impl McpTransport {
-    /// Mounts MCP over one session store and hands its resource-update bridge to `listen`, the
-    /// deployment's module-change listener (Protean's `McpResourceUpdateBridge`).
+    /// Mounts MCP over one session store, binds `mcp.strict-schema` (LIVE) to it, and hands its
+    /// resource-update bridge to `listen`, the deployment's module-change listener (Protean's
+    /// `McpResourceUpdateBridge`).
     fn mount(
         self,
+        registry: &mut protrus_config::ConfigRegistry,
         listen: impl FnOnce(protrus_gate::ModuleChangeListener),
-    ) -> protrus_web::McpMount {
+    ) -> Result<protrus_web::McpMount, String> {
         if !self.http {
-            return protrus_web::McpMount::Off;
+            return Ok(protrus_web::McpMount::Off);
         }
         let store = Arc::new(protrus_web::McpSessionStore::default());
+        let (reader, writer) = (store.clone(), store.clone());
+        registry.bind(
+            "mcp.strict-schema",
+            Arc::new(protrus_config::FnCell {
+                get: move || serde_json::json!(reader.strict_schema()),
+                set: move |value: &serde_json::Value| {
+                    writer.set_strict_schema(value.as_bool().unwrap_or(false))
+                },
+            }),
+        )?;
         let bridge = store.resource_update_bridge();
         listen(Arc::new(move |module_id: &protrus_core::ModuleId| {
             bridge(module_id.as_str())
         }));
-        protrus_web::McpMount::On(store)
+        Ok(protrus_web::McpMount::On(store))
     }
 
     fn from_registry(registry: &protrus_config::ConfigRegistry) -> Self {
@@ -372,12 +405,27 @@ async fn serve_stdio(
         if response.status() == StatusCode::ACCEPTED {
             continue;
         }
+        let streamed = response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/event-stream"));
         let response_body = axum::body::to_bytes(response.into_body(), 2 * 1024 * 1024).await?;
-        if !response_body.is_empty() {
-            std::io::stdout().write_all(&response_body)?;
+        // A tools/call with a progress token answers as SSE; stdio writes each progress
+        // notification, then the response, as its own line, as Protean's stdio server does.
+        let lines: Vec<&[u8]> = if streamed {
+            response_body
+                .split(|byte| *byte == b'\n')
+                .filter_map(|line| line.strip_prefix(b"data: ".as_slice()))
+                .collect()
+        } else {
+            vec![&response_body[..]]
+        };
+        for line in lines.into_iter().filter(|line| !line.is_empty()) {
+            std::io::stdout().write_all(line)?;
             std::io::stdout().write_all(b"\n")?;
-            std::io::stdout().flush()?;
         }
+        std::io::stdout().flush()?;
     }
     if let Some(session_id) = mcp_session_id {
         let request = Request::delete("/platform/mcp")

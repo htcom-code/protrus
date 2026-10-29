@@ -256,3 +256,203 @@ pub(super) fn complete(
         };
     Ok(json!({"completion": {"total": values.len(), "values": values, "hasMore": false}}))
 }
+
+/// What a runtime-registered tool reports back: Java's `McpToolResult` (text, structured content,
+/// `isError`, or a stable-code problem), or a protocol error (Java's `McpException`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum McpToolOutcome {
+    /// The tool result as sent: `{content, structuredContent?, isError}`.
+    Result(Value),
+    /// A domain failure with a stable code: Java's `ProteanException`, rendered as a problem
+    /// result with the extension members.
+    Problem {
+        code: String,
+        detail: String,
+        extensions: Value,
+    },
+    /// Any other failure: Java's plain `RuntimeException`, a code-less `isError` text.
+    Failure(String),
+    /// Java's `McpException.invalidParams`: a protocol-level `INVALID_ARGUMENT` error.
+    InvalidParams(String),
+}
+
+impl McpToolOutcome {
+    /// `McpToolResult.ok(text)`.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Result(super::mcp_tool_text(text.into()))
+    }
+    /// `McpToolResult.ok(text, structured)`.
+    pub fn structured(text: impl Into<String>, structured: Value) -> Self {
+        Self::Result(super::mcp_tool_ok(text.into(), structured))
+    }
+}
+
+/// Who called a runtime-registered tool: Java's `McpCallContext` caller and session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct McpCallContext {
+    pub principal: Option<super::AuthenticatedPrincipal>,
+    pub session_id: Option<String>,
+}
+
+/// Protean's `McpTool`: a tool an embedder registers at runtime with
+/// `McpSessionStore::register_tool` (Java's `McpDispatcher.registerTool`).
+pub trait McpTool: Send + Sync {
+    fn name(&self) -> String;
+    fn description(&self) -> String;
+    fn input_schema(&self) -> Value;
+    fn title(&self) -> Option<String> {
+        None
+    }
+    fn output_schema(&self) -> Option<Value> {
+        None
+    }
+    /// The `annotations` object, e.g. `{"readOnlyHint": true}`.
+    fn annotations(&self) -> Option<Value> {
+        None
+    }
+    /// Java's default is `CUSTOM`.
+    fn action(&self) -> super::ControlAction {
+        super::ControlAction::Custom
+    }
+    /// Java's default: the `id` argument read as text.
+    fn target_module_id(&self, arguments: &Value) -> Option<String> {
+        arguments.get("id").and_then(jackson_text)
+    }
+    fn call(&self, arguments: &Value, context: &McpCallContext) -> McpToolOutcome;
+}
+
+impl McpSessionStore {
+    /// `registerTool`: adds or replaces (by name, built-in tools included) a tool, then sends
+    /// `notifications/tools/list_changed` to every session.
+    pub async fn register_tool(&self, tool: std::sync::Arc<dyn McpTool>) {
+        {
+            let mut tools = self.tools.write().expect("MCP tool lock is not poisoned");
+            let name = tool.name();
+            match tools.iter().position(|existing| existing.name() == name) {
+                Some(index) => tools[index] = tool,
+                None => tools.push(tool),
+            }
+        }
+        self.notify_tools_changed().await;
+    }
+
+    /// `unregisterTool`: removes a registered tool; sends nothing when the name was not there.
+    pub async fn unregister_tool(&self, name: &str) {
+        let removed = {
+            let mut tools = self.tools.write().expect("MCP tool lock is not poisoned");
+            let before = tools.len();
+            tools.retain(|tool| tool.name() != name);
+            tools.len() != before
+        };
+        if removed {
+            self.notify_tools_changed().await;
+        }
+    }
+
+    async fn notify_tools_changed(&self) {
+        self.broadcast(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}))
+            .await;
+    }
+
+    pub(super) fn registered_tool(&self, name: &str) -> Option<std::sync::Arc<dyn McpTool>> {
+        self.tools
+            .read()
+            .expect("MCP tool lock is not poisoned")
+            .iter()
+            .find(|tool| tool.name() == name)
+            .cloned()
+    }
+
+    /// Lays the registered tools over the built-in list: a registered name replaces the built-in
+    /// entry in place, a new name is appended, as Java's name-keyed tool map holds one per name.
+    pub(super) fn overlay_registered_tools(&self, tools: &mut Vec<Value>) {
+        for tool in self
+            .tools
+            .read()
+            .expect("MCP tool lock is not poisoned")
+            .iter()
+        {
+            let mut descriptor = json!({"name": tool.name()});
+            if let Some(title) = tool.title() {
+                descriptor["title"] = json!(title);
+            }
+            descriptor["description"] = json!(tool.description());
+            descriptor["inputSchema"] = tool.input_schema();
+            if let Some(output) = tool.output_schema() {
+                descriptor["outputSchema"] = output;
+            }
+            if let Some(annotations) = tool.annotations() {
+                descriptor["annotations"] = annotations;
+            }
+            match tools
+                .iter()
+                .position(|existing| existing["name"] == descriptor["name"])
+            {
+                Some(index) => tools[index] = descriptor,
+                None => tools.push(descriptor),
+            }
+        }
+    }
+
+    /// Java's `McpResourceUpdateBridge` as a module-change listener: each changed module updates
+    /// `protean://modules` and `protean://modules/{id}/versions` for their subscribers. Java also
+    /// updates `.../source`, a resource Protrus does not have (§4). The notifications go out in
+    /// order from a task on the current Tokio runtime, so the listener never blocks the caller.
+    pub fn resource_update_bridge(
+        self: &std::sync::Arc<Self>,
+    ) -> impl Fn(&str) + Send + Sync + 'static {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let store = self.clone();
+        tokio::spawn(async move {
+            while let Some(module_id) = receiver.recv().await {
+                store.notify_resource_updated("protean://modules").await;
+                store
+                    .notify_resource_updated(&format!("protean://modules/{module_id}/versions"))
+                    .await;
+            }
+        });
+        move |module_id: &str| {
+            let _ = sender.send(module_id.to_owned());
+        }
+    }
+}
+
+/// Runs a registered tool in Java's `callTool` order: authorization, then the call. `Err` is a
+/// protocol-level `INVALID_ARGUMENT`.
+pub(super) fn call_registered_tool(
+    tool: &dyn McpTool,
+    authorizer: &dyn super::ControlAuthorizer,
+    context: &McpCallContext,
+    arguments: Option<&Value>,
+) -> Result<Value, String> {
+    // Java substitutes `{}` for absent or null arguments.
+    let empty = json!({});
+    let arguments = arguments.unwrap_or(&empty);
+    let action = tool.action();
+    if let Err(reason) = authorizer.authorize(
+        context.principal.as_ref(),
+        action,
+        tool.target_module_id(arguments).as_deref(),
+    ) {
+        let reason = if reason.is_empty() {
+            "authorizer denied".to_owned()
+        } else {
+            reason
+        };
+        return Ok(super::mcp_tool_problem(
+            "PERMISSION_DENIED",
+            &reason,
+            json!({"action": action.java_name(), "tool": tool.name()}),
+        ));
+    }
+    match tool.call(arguments, context) {
+        McpToolOutcome::Result(result) => Ok(result),
+        McpToolOutcome::Problem {
+            code,
+            detail,
+            extensions,
+        } => Ok(super::mcp_tool_problem(&code, &detail, extensions)),
+        McpToolOutcome::Failure(text) => Ok(super::mcp_tool_error(&text)),
+        McpToolOutcome::InvalidParams(detail) => Err(detail),
+    }
+}

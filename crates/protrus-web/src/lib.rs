@@ -36,7 +36,9 @@ use tokio::sync::{Mutex, broadcast};
 mod mcp_features;
 mod scope;
 mod shared_lib;
-pub use mcp_features::{MCP_DEFAULT_PAGE_SIZE, McpLogLevel};
+pub use mcp_features::{
+    MCP_DEFAULT_PAGE_SIZE, McpCallContext, McpLogLevel, McpTool, McpToolOutcome,
+};
 pub use scope::{ScopeAdminSource, ScopeError, ScopeState, ScopeView, scope_router, with_scopes};
 pub use shared_lib::{
     IncomingLib, SharedLibError, SharedLibSource, SharedLibsView, StoredLib, java_base64_decode,
@@ -173,6 +175,27 @@ pub enum ControlAction {
     DeploySharedLib,
     /// Dropping a shared lib from future generations (`remove_shared_lib`, CUSTOM).
     RemoveSharedLib,
+    /// A tool the embedder registered at runtime, unless it says otherwise (Java's default
+    /// `CUSTOM`).
+    Custom,
+}
+
+impl ControlAction {
+    /// The Java `ModuleAction` name MCP reports for this action.
+    pub fn java_name(self) -> &'static str {
+        match self {
+            Self::Read => "READ",
+            Self::Deploy => "DEPLOY",
+            Self::Update | Self::Rollback => "UPDATE",
+            Self::Uninstall | Self::DetachScope | Self::DestroyScope => "DELETE",
+            Self::Approve | Self::Reject => "APPROVE",
+            Self::Configure
+            | Self::ManageScope
+            | Self::DeploySharedLib
+            | Self::RemoveSharedLib
+            | Self::Custom => "CUSTOM",
+        }
+    }
 }
 
 /// Protean's `ModuleActionAuthorizer`: the host's policy, asked before every control command and
@@ -448,6 +471,7 @@ pub struct McpSessionStore {
     log_level: std::sync::atomic::AtomicU8,
     subscriptions: std::sync::Mutex<std::collections::BTreeSet<String>>,
     page_size: std::sync::atomic::AtomicUsize,
+    tools: std::sync::RwLock<Vec<Arc<dyn McpTool>>>,
 }
 
 impl Default for McpSessionStore {
@@ -458,6 +482,7 @@ impl Default for McpSessionStore {
             log_level: std::sync::atomic::AtomicU8::new(McpLogLevel::Info as u8),
             subscriptions: std::sync::Mutex::default(),
             page_size: std::sync::atomic::AtomicUsize::new(MCP_DEFAULT_PAGE_SIZE),
+            tools: std::sync::RwLock::default(),
         }
     }
 }
@@ -677,7 +702,7 @@ impl ComponentDispatch {
     pub fn router_for_service_with_mcp<S, B>(
         &self,
         service: Arc<DeploymentService<S, B>>,
-        mcp_enabled: bool,
+        mcp: impl Into<McpMount>,
     ) -> Router
     where
         S: protrus_core::ModuleStore + 'static,
@@ -689,7 +714,7 @@ impl ComponentDispatch {
             source,
             routes,
             self.activation.invocations().clone(),
-            mcp_enabled,
+            mcp,
         )
     }
 }
@@ -700,20 +725,44 @@ pub fn router(source: Arc<dyn ControlPlaneSource>) -> Router {
 
 /// Adds the evidence-backed first MCP slice only when explicitly enabled. The default `router`
 /// keeps the `/platform/mcp` surface absent, matching Protean's fail-safe configuration.
-pub fn router_with_mcp(source: Arc<dyn ControlPlaneSource>, mcp_enabled: bool) -> Router {
-    router_with_mcp_and_authorizer(source, mcp_enabled, Arc::new(PermissiveControlAuthorizer))
+pub fn router_with_mcp(source: Arc<dyn ControlPlaneSource>, mcp: impl Into<McpMount>) -> Router {
+    router_with_mcp_and_authorizer(source, mcp, Arc::new(PermissiveControlAuthorizer))
+}
+
+/// Whether a router serves `/platform/mcp`, and over which session store. `true` mounts MCP over
+/// a store of its own; a shared store lets the embedder register tools and push notifications.
+#[derive(Clone)]
+pub enum McpMount {
+    Off,
+    On(Arc<McpSessionStore>),
+}
+
+impl From<bool> for McpMount {
+    fn from(enabled: bool) -> Self {
+        if enabled {
+            Self::On(Arc::new(McpSessionStore::default()))
+        } else {
+            Self::Off
+        }
+    }
+}
+
+impl From<Arc<McpSessionStore>> for McpMount {
+    fn from(store: Arc<McpSessionStore>) -> Self {
+        Self::On(store)
+    }
 }
 
 pub fn router_with_mcp_and_authorizer(
     source: Arc<dyn ControlPlaneSource>,
-    mcp_enabled: bool,
+    mcp: impl Into<McpMount>,
     authorizer: Arc<dyn ControlAuthorizer>,
 ) -> Router {
-    control_router(
-        source,
-        mcp_enabled.then(|| Arc::new(McpSessionStore::default())),
-        authorizer,
-    )
+    let mcp = match mcp.into() {
+        McpMount::Off => None,
+        McpMount::On(store) => Some(store),
+    };
+    control_router(source, mcp, authorizer)
 }
 
 /// The control plane with MCP mounted over a store the embedder keeps, so it can push
@@ -830,10 +879,9 @@ async fn mcp_post(
     let mut result = match method {
         "initialize" => json!({
             "protocolVersion": MCP_PROTOCOL_VERSION,
-            // Java advertises only what it implements; tools list-changed waits on runtime tool
-            // registration (design 17 §4.6).
+            // Java advertises only what it implements (design 17 §4.6).
             "capabilities": {
-                "tools": {"listChanged": false},
+                "tools": {"listChanged": true},
                 "resources": {"subscribe": true},
                 "prompts": {},
                 "logging": {},
@@ -900,6 +948,24 @@ async fn mcp_post(
             }
         }
         "tools/list" => json!({"tools": mcp_module_tools()}),
+        "tools/call"
+            if message
+                .pointer("/params/name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| mcp.registered_tool(name).is_some()) =>
+        {
+            let name = message["params"]["name"].as_str().unwrap_or_default();
+            let tool = mcp.registered_tool(name).expect("guarded by the match arm");
+            let arguments = message.pointer("/params/arguments").filter(|arguments| !arguments.is_null());
+            let context = McpCallContext {
+                principal: principal.as_ref().map(|principal| principal.0.clone()),
+                session_id: session_id.clone(),
+            };
+            match mcp_features::call_registered_tool(&*tool, &*authorizer, &context, arguments) {
+                Ok(result) => result,
+                Err(detail) => return protocol_error("INVALID_ARGUMENT", &detail),
+            }
+        }
         "tools/call"
             if traces.is_some()
                 && message
@@ -1018,6 +1084,7 @@ async fn mcp_post(
         tools.extend(shared_lib::mcp_shared_lib_tools());
         // Java registers the scope tools whenever MCP is on and gates each call instead.
         tools.extend(scope::mcp_scope_tools());
+        mcp.overlay_registered_tools(tools);
     }
     // Java pages each list over the complete result.
     let list_field = match method {
@@ -1839,7 +1906,7 @@ fn mcp_trace_call(hub: &ConsoleStreamHub, name: &str, arguments: Option<&Value>)
 
 /// Each built-in tool's `McpTool.action()`: the Rust action the host authorizes and the Java
 /// action name a denial reports.
-fn mcp_tool_action(name: &str) -> Option<(ControlAction, &'static str)> {
+fn mcp_tool_action(name: &str) -> Option<ControlAction> {
     Some(match name {
         "protean.list_modules"
         | "protean.get_module"
@@ -1848,25 +1915,27 @@ fn mcp_tool_action(name: &str) -> Option<(ControlAction, &'static str)> {
         | "protean.query_traces"
         | "protean.module_metrics"
         | "config.list"
-        | "config.get" => (ControlAction::Read, "READ"),
-        "protean.deploy_module" => (ControlAction::Deploy, "DEPLOY"),
+        | "config.get"
+        | "protean.scope_list"
+        | "protean.scope_get"
+        | "protean.list_shared_libs"
+        | "protean.get_shared_lib" => ControlAction::Read,
+        "protean.deploy_module" => ControlAction::Deploy,
         "protean.update_module" | "protean.patch_module" | "protean.reload_module_resources" => {
-            (ControlAction::Update, "UPDATE")
+            ControlAction::Update
         }
-        "protean.rollback_module" => (ControlAction::Rollback, "UPDATE"),
-        "protean.uninstall_module" => (ControlAction::Uninstall, "DELETE"),
-        "protean.approve_module" => (ControlAction::Approve, "APPROVE"),
-        "protean.reject_module" => (ControlAction::Reject, "APPROVE"),
-        "config.set" => (ControlAction::Configure, "CUSTOM"),
-        "protean.scope_list" | "protean.scope_get" => (ControlAction::Read, "READ"),
+        "protean.rollback_module" => ControlAction::Rollback,
+        "protean.uninstall_module" => ControlAction::Uninstall,
+        "protean.approve_module" => ControlAction::Approve,
+        "protean.reject_module" => ControlAction::Reject,
+        "config.set" => ControlAction::Configure,
         "protean.scope_create" | "protean.scope_open" | "protean.scope_close" => {
-            (ControlAction::ManageScope, "CUSTOM")
+            ControlAction::ManageScope
         }
-        "protean.scope_detach" => (ControlAction::DetachScope, "DELETE"),
-        "protean.scope_destroy" => (ControlAction::DestroyScope, "DELETE"),
-        "protean.list_shared_libs" | "protean.get_shared_lib" => (ControlAction::Read, "READ"),
-        "protean.deploy_shared_lib" => (ControlAction::DeploySharedLib, "CUSTOM"),
-        "protean.remove_shared_lib" => (ControlAction::RemoveSharedLib, "CUSTOM"),
+        "protean.scope_detach" => ControlAction::DetachScope,
+        "protean.scope_destroy" => ControlAction::DestroyScope,
+        "protean.deploy_shared_lib" => ControlAction::DeploySharedLib,
+        "protean.remove_shared_lib" => ControlAction::RemoveSharedLib,
         _ => return None,
     })
 }
@@ -1881,7 +1950,8 @@ fn mcp_authorize(
     name: &str,
     arguments: Option<&Value>,
 ) -> Option<Value> {
-    let (action, java_action) = mcp_tool_action(name)?;
+    let action = mcp_tool_action(name)?;
+    let java_action = action.java_name();
     // `ScopeTools.targetModuleId` is null: scope tools name a scope, not a module.
     let module_id = if scope::MCP_SCOPE_TOOLS.contains(&name) {
         None
@@ -2369,10 +2439,10 @@ pub fn router_with_worker_dispatch_and_mcp(
     source: Arc<dyn ControlPlaneSource>,
     routes: Arc<protrus_router::RouteRegistry>,
     worker_proxy: Arc<WorkerHttpProxy>,
-    mcp_enabled: bool,
+    mcp: impl Into<McpMount>,
     authorizer: Arc<dyn ControlAuthorizer>,
 ) -> Router {
-    router_with_mcp_and_authorizer(source, mcp_enabled, authorizer).merge(component_dispatch_router_with_worker(
+    router_with_mcp_and_authorizer(source, mcp, authorizer).merge(component_dispatch_router_with_worker(
         routes,
         Arc::new(ComponentInvocationRegistry::default()),
         worker_proxy,
@@ -2385,13 +2455,13 @@ pub fn router_with_component_dispatch_and_mcp(
     source: Arc<dyn ControlPlaneSource>,
     routes: Arc<protrus_router::RouteRegistry>,
     invocations: Arc<ComponentInvocationRegistry>,
-    mcp_enabled: bool,
+    mcp: impl Into<McpMount>,
 ) -> Router {
     router_with_component_dispatch_and_mcp_and_authorizer(
         source,
         routes,
         invocations,
-        mcp_enabled,
+        mcp,
         Arc::new(PermissiveControlAuthorizer),
     )
 }
@@ -2400,10 +2470,10 @@ pub fn router_with_component_dispatch_and_mcp_and_authorizer(
     source: Arc<dyn ControlPlaneSource>,
     routes: Arc<protrus_router::RouteRegistry>,
     invocations: Arc<ComponentInvocationRegistry>,
-    mcp_enabled: bool,
+    mcp: impl Into<McpMount>,
     authorizer: Arc<dyn ControlAuthorizer>,
 ) -> Router {
-    router_with_mcp_and_authorizer(source, mcp_enabled, authorizer)
+    router_with_mcp_and_authorizer(source, mcp, authorizer)
         .merge(component_dispatch_router(routes, invocations))
 }
 
@@ -6194,7 +6264,7 @@ mod tests {
         let (_, initialized) = send(router_with_mcp(Arc::new(Source), true), rpc("initialize", json!({}))).await;
         assert_eq!(
             initialized["result"]["capabilities"],
-            json!({"tools": {"listChanged": false}, "resources": {"subscribe": true}, "prompts": {}, "logging": {}, "completions": {}})
+            json!({"tools": {"listChanged": true}, "resources": {"subscribe": true}, "prompts": {}, "logging": {}, "completions": {}})
         );
     }
     #[tokio::test]
@@ -6301,6 +6371,121 @@ mod tests {
             let (_, missing) = send(app(), rpc(method, json!({"uri": null}))).await;
             assert_eq!(missing["error"]["message"], format!("[INVALID_ARGUMENT] {method}: uri required"));
         }
+    }
+    /// A consumer tool, as Java's `McpExtensionPointsTest` registers one.
+    struct Echo(&'static str);
+    impl McpTool for Echo {
+        fn name(&self) -> String {
+            self.0.into()
+        }
+        fn description(&self) -> String {
+            "echoes its text".into()
+        }
+        fn input_schema(&self) -> Value {
+            json!({"type": "object", "properties": {"text": {"type": "string"}}})
+        }
+        fn title(&self) -> Option<String> {
+            Some("Echo".into())
+        }
+        fn call(&self, arguments: &Value, context: &McpCallContext) -> McpToolOutcome {
+            match arguments.get("text").and_then(Value::as_str) {
+                Some("boom") => McpToolOutcome::Failure("echo failed".into()),
+                Some("bad") => McpToolOutcome::InvalidParams("echo: text is invalid".into()),
+                Some("gate") => McpToolOutcome::Problem {
+                    code: "STATE_CONFLICT".into(),
+                    detail: "echo refused".into(),
+                    extensions: json!({"text": "gate"}),
+                },
+                Some(text) => McpToolOutcome::structured(
+                    format!("echo: {text}"),
+                    json!({"text": text, "session": context.session_id}),
+                ),
+                None => McpToolOutcome::text("echo: nothing"),
+            }
+        }
+    }
+    #[tokio::test]
+    async fn runtime_registered_tools_are_listed_called_and_announce_list_changes() {
+        let store = Arc::new(McpSessionStore::default());
+        let authorizer = Arc::new(DenyAndRecordAuthorizer(std::sync::Mutex::new(Vec::new())));
+        let app = || router_with_mcp_session_store(Arc::new(Source), store.clone(), Arc::new(PermissiveControlAuthorizer));
+        let names = |listed: &Value| -> Vec<String> {
+            listed["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap().to_owned()).collect()
+        };
+        let session = store.create().await;
+        let (_, before) = send(app(), rpc("tools/list", json!({}))).await;
+
+        store.register_tool(Arc::new(Echo("consumer.echo"))).await;
+        let events = store.open(&session, 0).await.unwrap().0;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].1, json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+        let (_, listed) = send(app(), rpc("tools/list", json!({}))).await;
+        assert_eq!(names(&listed).len(), names(&before).len() + 1);
+        assert_eq!(
+            listed["result"]["tools"].as_array().unwrap().last().unwrap(),
+            &json!({"name": "consumer.echo", "title": "Echo", "description": "echoes its text",
+                    "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}})
+        );
+
+        let (_, echoed) = send(app(), mcp_call("consumer.echo", json!({"text": "hello"}))).await;
+        assert_eq!(echoed["result"]["content"][0]["text"], "echo: hello");
+        assert_eq!(echoed["result"]["structuredContent"], json!({"text": "hello", "session": null}));
+        let (_, nothing) = send(app(), rpc("tools/call", json!({"name": "consumer.echo"}))).await;
+        assert_eq!(nothing["result"], json!({"content": [{"type": "text", "text": "echo: nothing"}], "isError": false}));
+        let (_, failed) = send(app(), mcp_call("consumer.echo", json!({"text": "boom"}))).await;
+        assert_eq!(failed["result"], json!({"content": [{"type": "text", "text": "echo failed"}], "isError": true}));
+        let (_, refused) = send(app(), mcp_call("consumer.echo", json!({"text": "gate"}))).await;
+        assert_eq!(refused["result"]["structuredContent"]["code"], "STATE_CONFLICT");
+        assert_eq!(refused["result"]["structuredContent"]["text"], "gate");
+        let (_, invalid) = send(app(), mcp_call("consumer.echo", json!({"text": "bad"}))).await;
+        assert_eq!(invalid["error"]["message"], "[INVALID_ARGUMENT] echo: text is invalid");
+
+        // A consumer tool is authorized as CUSTOM against the `id` argument, as Java's defaults.
+        let denied_app = router_with_mcp_session_store(Arc::new(Source), store.clone(), authorizer.clone());
+        let (_, denied) = send(denied_app, mcp_call("consumer.echo", json!({"id": "hello"}))).await;
+        assert_eq!(denied["result"]["structuredContent"]["code"], "PERMISSION_DENIED");
+        assert_eq!(denied["result"]["structuredContent"]["action"], "CUSTOM");
+        assert_eq!(denied["result"]["structuredContent"]["tool"], "consumer.echo");
+        assert_eq!(authorizer.0.lock().unwrap().pop(), Some((None, ControlAction::Custom, Some("hello".into()))));
+
+        // A registered name replaces a built-in tool in place, as Java's name-keyed map does.
+        store.register_tool(Arc::new(Echo("protean.get_module"))).await;
+        let (_, replaced) = send(app(), rpc("tools/list", json!({}))).await;
+        assert_eq!(names(&replaced), names(&listed));
+        let (_, called) = send(app(), mcp_call("protean.get_module", json!({"text": "mine"}))).await;
+        assert_eq!(called["result"]["content"][0]["text"], "echo: mine");
+
+        store.unregister_tool("consumer.echo").await;
+        store.unregister_tool("protean.get_module").await;
+        store.unregister_tool("consumer.echo").await;
+        assert_eq!(store.open(&session, 0).await.unwrap().0.len(), 4, "an absent name announces nothing");
+        let (_, after) = send(app(), rpc("tools/list", json!({}))).await;
+        assert_eq!(names(&after), names(&before));
+        let (_, gone) = send(app(), mcp_call("consumer.echo", json!({}))).await;
+        assert_eq!(gone["error"]["data"]["code"], "UNKNOWN_TOOL");
+    }
+    #[tokio::test]
+    async fn resource_update_bridge_notifies_the_module_list_and_its_versions() {
+        let store = Arc::new(McpSessionStore::default());
+        let app = || router_with_mcp_session_store(Arc::new(Source), store.clone(), Arc::new(PermissiveControlAuthorizer));
+        let session = store.create().await;
+        for uri in ["protean://modules", "protean://modules/hello/versions"] {
+            send(app(), rpc("resources/subscribe", json!({"uri": uri}))).await;
+        }
+        let bridge = store.resource_update_bridge();
+        bridge("hello");
+        bridge("other");
+        let mut events = Vec::new();
+        for _ in 0..100 {
+            events = store.open(&session, 0).await.unwrap().0;
+            if events.len() == 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let uris: Vec<_> = events.iter().map(|(_, event)| event["params"]["uri"].as_str().unwrap().to_owned()).collect();
+        // `other`'s versions are not subscribed; the module list is, for both changes.
+        assert_eq!(uris, ["protean://modules", "protean://modules/hello/versions", "protean://modules"]);
     }
     #[tokio::test]
     async fn mcp_completion_suggests_deployed_module_ids() {

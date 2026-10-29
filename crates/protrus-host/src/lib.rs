@@ -438,6 +438,11 @@ impl AsyncWasmDeployment {
         self.service.clone()
     }
 
+    /// Protean `ModulePlatform.addChangeListener` on this deployment's service.
+    pub fn add_change_listener(&self, listener: protrus_gate::ModuleChangeListener) {
+        self.service.add_change_listener(listener);
+    }
+
     pub fn router(&self) -> axum::Router {
         let source = self.control_plane_source();
         protrus_web::router(source).merge(protrus_web::component_dispatch_router_with_async(
@@ -449,11 +454,11 @@ impl AsyncWasmDeployment {
 
     pub fn router_with_authorizer(
         &self,
-        mcp_enabled: bool,
+        mcp: impl Into<protrus_web::McpMount>,
         authorizer: Arc<dyn protrus_web::ControlAuthorizer>,
     ) -> axum::Router {
         let source: Arc<dyn ControlPlaneSource> = self.service.clone();
-        protrus_web::router_with_mcp_and_authorizer(source, mcp_enabled, authorizer).merge(
+        protrus_web::router_with_mcp_and_authorizer(source, mcp, authorizer).merge(
             protrus_web::component_dispatch_router_with_async(
                 self.service.router().clone(),
                 Arc::new(
@@ -1329,7 +1334,7 @@ impl WorkerProcessDeployment {
 
     pub fn application_with_mcp_identity_provider<F>(
         &self,
-        mcp_enabled: bool,
+        mcp: impl Into<protrus_web::McpMount>,
         authorizer: Arc<dyn protrus_web::ControlAuthorizer>,
         identity_provider: Arc<F>,
     ) -> axum::Router
@@ -1348,7 +1353,7 @@ impl WorkerProcessDeployment {
             source,
             self.router.clone(),
             self.worker_proxy.clone(),
-            mcp_enabled,
+            mcp,
             authorizer,
         );
         app.layer(middleware::from_fn(move |request: Request, next: Next| {

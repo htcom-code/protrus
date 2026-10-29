@@ -550,6 +550,27 @@ impl protrus_web::ControlAuthorizer for AllowAll {
 }
 
 #[tokio::test]
+async fn deployment_change_listeners_hear_installs_and_uninstalls() {
+    let directory = TestDirectory::new();
+    let key = SigningKey::from_bytes(&[31; 32]);
+    let deployment = AsyncWasmDeployment::from_config(config(&directory, &key)).unwrap();
+    let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = heard.clone();
+    deployment.add_change_listener(std::sync::Arc::new(move |id: &ModuleId| {
+        sink.lock().unwrap().push(id.to_string())
+    }));
+    deployment
+        .deploy(deploy_request(artifact(&key, "1", &[]), 1, None, "listened"))
+        .unwrap();
+    protrus_web::UninstallSource::uninstall(
+        &*deployment.control_plane_source(),
+        &ModuleId::parse("hello").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(*heard.lock().unwrap(), ["hello", "hello"]);
+}
+
+#[tokio::test]
 async fn signed_scope_is_inert_on_the_wasm_topology() {
     let directory = TestDirectory::new();
     let key = SigningKey::from_bytes(&[29; 32]);

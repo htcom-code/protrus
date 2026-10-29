@@ -119,8 +119,12 @@ Every list method (`tools/list`, `resources/list`, `resources/templates/list`,
 `cursor`. `logging/setLevel`, `completion/complete` (module ids for the
 `protean://modules/{id}/...` templates), and `resources/subscribe` and
 `unsubscribe` behave as in Protean (design 17 §4.6). The log threshold and the
-subscriptions are server-wide, not per session. The host does not yet send
-resource updates by itself when a module changes.
+subscriptions are server-wide, not per session. When a module is deployed,
+approved, rejected, rolled back, rebound, or uninstalled, subscribers of
+`protean://modules` and `protean://modules/{id}/versions` get
+`notifications/resources/updated`. `initialize` advertises
+`tools.listChanged`: an embedder that registers or removes a tool at runtime
+(`McpSessionStore::register_tool`) sends `notifications/tools/list_changed`.
 
 The shared-lib tools (`protean.deploy_shared_lib`, `list_shared_libs`,
 `get_shared_lib`, `remove_shared_lib`) and `/platform/shared-libs` manage the

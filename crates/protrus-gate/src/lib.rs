@@ -183,6 +183,10 @@ impl Gate for CapabilityPolicyGate {
     }
 }
 
+/// Protean `ModulePlatform.addChangeListener`'s listener: told the module id after an
+/// operation that changed a module succeeds.
+pub type ModuleChangeListener = Arc<dyn Fn(&ModuleId) + Send + Sync>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeploymentDisposition {
     Activated,
@@ -254,6 +258,7 @@ pub struct DeploymentService<S: ModuleStore, B: RuntimeBackend> {
     approval_required: AtomicBool,
     /// When this host process started serving, reported as the `main` runtime's uptime.
     started_epoch_ms: u64,
+    change_listeners: Mutex<Vec<ModuleChangeListener>>,
 }
 
 impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
@@ -326,6 +331,7 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
             audit_sink,
             approval_required: AtomicBool::new(false),
             started_epoch_ms: protrus_core::epoch_millis_now(),
+            change_listeners: Mutex::new(vec![]),
         }
     }
     pub fn approval_required(&self) -> bool {
@@ -678,8 +684,39 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
     pub fn deploy(&self, request: DeployRequest) -> Result<DeploymentOutcome, DeploymentError> {
         self.deploy_with_approval(request, false)
     }
+    /// Protean `ModulePlatform.addChangeListener`: after a deploy (install, update, rollback,
+    /// propagation), approval, rejection, or uninstall succeeds, the listener is told the module
+    /// id. A replayed request changes nothing and tells no one. A panicking listener is ignored,
+    /// as Java swallows a listener's exception.
+    pub fn add_change_listener(&self, listener: ModuleChangeListener) {
+        self.change_listeners
+            .lock()
+            .expect("change listener lock is not poisoned")
+            .push(listener);
+    }
+    fn notify_changed(&self, module_id: &ModuleId) {
+        let listeners = self
+            .change_listeners
+            .lock()
+            .expect("change listener lock is not poisoned")
+            .clone();
+        for listener in listeners {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener(module_id)));
+        }
+    }
     /// `approved` is set only by `approve`, whose request already passed the approval gate.
     fn deploy_with_approval(
+        &self,
+        request: DeployRequest,
+        approved: bool,
+    ) -> Result<DeploymentOutcome, DeploymentError> {
+        let outcome = self.deploy_unobserved(request, approved)?;
+        if outcome.disposition != DeploymentDisposition::Duplicate {
+            self.notify_changed(&outcome.record.module_id);
+        }
+        Ok(outcome)
+    }
+    fn deploy_unobserved(
         &self,
         mut request: DeployRequest,
         approved: bool,
@@ -1036,6 +1073,7 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
             .remove(module_id);
         self.dependencies.unbind(module_id);
         self.audit_event(operation, &record, "absent");
+        self.notify_changed(module_id);
         Ok(())
     }
 
@@ -1971,6 +2009,33 @@ mod tests {
         assert_eq!(duplicate.disposition, DeploymentDisposition::Duplicate);
         assert_eq!(duplicate.record.observed_state, ObservedState::Active);
         assert!(duplicate.record.observed_binding.is_some());
+    }
+    #[test]
+    fn change_listeners_hear_each_successful_change_but_not_a_replay() {
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            Backend::default(),
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        );
+        let heard = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = heard.clone();
+        service.add_change_listener(Arc::new(move |id: &ModuleId| {
+            sink.lock().unwrap().push(id.to_string())
+        }));
+        // A failing listener does not stop the next one or the operation.
+        service.add_change_listener(Arc::new(|_: &ModuleId| panic!("listener failure")));
+        let deploy = request("changes", 1, "/changes");
+        let module_id = deploy.record.module_id.clone();
+        service.deploy(deploy.clone()).unwrap();
+        service.deploy(deploy).unwrap();
+        service.uninstall(&module_id).unwrap();
+        let pending = request("parked", 1, "/parked");
+        service.set_approval_required(true);
+        service.deploy(pending.clone()).unwrap();
+        service.reject(&pending.record.module_id).unwrap();
+        // deploy, uninstall, parked install, reject; the replayed deploy is not heard.
+        assert_eq!(*heard.lock().unwrap(), ["hello"; 4]);
     }
     #[test]
     fn stored_reconcile_restores_only_desired_active_routes() {

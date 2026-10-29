@@ -87,12 +87,14 @@ async fn serve_worker(
         Arc::new(TraceStore::new(1)),
         deployment.service.clone(),
     )?;
+    let service = deployment.service.clone();
+    let mount = mcp.mount(move |listener| service.add_change_listener(listener));
     let application = with_scopes(
         protrus_web::router_with_worker_dispatch_and_mcp(
             deployment.service.clone(),
             deployment.router.clone(),
             deployment.worker_proxy.clone(),
-            mcp.http,
+            mount,
             authorizer.clone(),
         ),
         scopes,
@@ -140,6 +142,8 @@ async fn serve_oci(
     )?;
     let deployment = bootstrap.into_deployment(protrus_runtime_worker::MAX_PROXY_BODY_BYTES);
     deployment.bind_config(&mut registry)?;
+    let service = deployment.service.clone();
+    let mount = mcp.mount(move |listener| service.add_change_listener(listener));
     let database_credentials = deployment.database_credentials.clone();
     let auto_restart = Arc::new(LiveAutoRestart::default());
     registry.bind("worker.container.auto-restart", auto_restart.clone())?;
@@ -168,7 +172,7 @@ async fn serve_oci(
             control,
             routes,
             worker_proxy,
-            mcp.http,
+            mount,
             authorizer.clone(),
         ),
         scopes,
@@ -217,7 +221,10 @@ async fn serve_async_wasm(
         protrus_web::with_trace_surface(
             protrus_web::with_config(
                 protrus_web::with_shared_libs(
-                    deployment.router_with_authorizer(mcp.http, authorizer.clone()),
+                    deployment.router_with_authorizer(
+                        mcp.mount(|listener| deployment.add_change_listener(listener)),
+                        authorizer.clone(),
+                    ),
                     shared_libs,
                     authorizer.clone(),
                 ),
@@ -253,6 +260,23 @@ struct McpTransport {
 }
 
 impl McpTransport {
+    /// Mounts MCP over one session store and hands its resource-update bridge to `listen`, the
+    /// deployment's module-change listener (Protean's `McpResourceUpdateBridge`).
+    fn mount(
+        self,
+        listen: impl FnOnce(protrus_gate::ModuleChangeListener),
+    ) -> protrus_web::McpMount {
+        if !self.http {
+            return protrus_web::McpMount::Off;
+        }
+        let store = Arc::new(protrus_web::McpSessionStore::default());
+        let bridge = store.resource_update_bridge();
+        listen(Arc::new(move |module_id: &protrus_core::ModuleId| {
+            bridge(module_id.as_str())
+        }));
+        protrus_web::McpMount::On(store)
+    }
+
     fn from_registry(registry: &protrus_config::ConfigRegistry) -> Self {
         let enabled = protrus_host::config_flag(registry, "mcp.enabled");
         Self {

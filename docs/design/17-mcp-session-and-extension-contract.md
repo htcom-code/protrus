@@ -266,13 +266,28 @@ stream(replay buffer 포함)으로 보낸다.
 | `completion/complete` | params 없으면 `completion/complete: params required`. `ref/prompt`은 후보 없음, `ref/resource`는 uri가 `protean://modules/`로 시작하고 인자가 `id`일 때 활성 module id를 prefix로 골라 정렬·최대 100. 다른 ref type은 `unknown completion ref type: <type|null>`. 결과 `{completion: {values, total, hasMore: false}}` |
 | `resources/subscribe`·`unsubscribe` | `uri` 필수(`<method>: uri required`), 멱등, 결과 `{}`. subscribe된 uri만 `notifications/resources/updated {uri}` |
 
-`initialize`는 Java처럼 구현한 것만 알린다: `resources.subscribe`, `prompts`, `logging`, `completions`.
+`initialize`는 Java처럼 구현한 것만 알린다: `tools.listChanged: true`, `resources.subscribe`, `prompts`, `logging`,
+`completions`.
 
-**아직 남은 것**(순차 구현, Java 기준):
-- module 변경 → `notify_resource_updated`(Java `McpResourceUpdateBridge`: `protean://modules`, `.../{id}/versions`; source는 §4 non-parity).
-  그 전까지 subscribe는 받지만 host가 스스로 알림을 보내지 않는다.
-- `tools.listChanged`: Java는 runtime tool 등록(`registerTool`)이 있어 `true`다. Rust는 등록 API가 없어 `false`로 둔다.
-- tool progress·`notifications/cancelled`, `mcp.strict-schema` 입출력 schema 검사, protected resource metadata.
+**module 변경 알림.** `DeploymentService::add_change_listener`는 Java `ModulePlatform.addChangeListener`다. deploy(install·
+update·rollback·propagation rebind 포함)·approve가 성공하면(같은 요청의 replay `Duplicate`는 제외), reject·uninstall이
+성공하면 module id를 알린다. listener의 panic은 Java가 예외를 삼키듯 무시한다. `McpSessionStore::resource_update_bridge`는
+Java `McpResourceUpdateBridge`로, 바뀐 module마다 `protean://modules`와 `protean://modules/{id}/versions`를 갱신 알림한다
+(Java의 `.../source`는 §4 non-parity라 없다). 알림은 Tokio task 하나가 순서대로 보내므로 deploy 호출을 막지 않는다.
+host 바이너리는 MCP가 켜진 세 `execution_mode` 모두에서 store 하나를 router(`McpMount::On`)와 bridge에 함께 쓴다.
+
+**runtime tool 등록.** `McpTool` trait는 Java `McpTool`이다(name·description·inputSchema 필수, title·outputSchema·
+annotations 선택, `action` 기본 `ControlAction::Custom`(`CUSTOM`), `target_module_id` 기본 `id` 인자).
+`McpSessionStore::register_tool`은 Java `registerTool`처럼 이름으로 추가하거나 **built-in 도구까지** 교체하고,
+`unregister_tool`은 있던 이름일 때만 지운다. 둘 다 모든 session에 `notifications/tools/list_changed`를 보낸다.
+`tools/list`는 등록 도구를 built-in 목록 위에 겹친다(같은 이름은 그 자리에서 교체, 새 이름은 끝에). 호출은 Java
+`callTool` 순서대로 권한(`PERMISSION_DENIED`의 `action`은 `ControlAction::java_name`) → `call`이며, 결과
+`McpToolOutcome`은 `Result`(그대로), `Problem`(code problem), `Failure`(code 없는 `isError` text),
+`InvalidParams`(protocol `INVALID_ARGUMENT`)로 Java의 `McpToolResult`·`ProteanException`·`RuntimeException`·
+`McpException`에 대응한다.
+
+**아직 남은 것**(순차 구현, Java 기준): tool progress·`notifications/cancelled`, `mcp.strict-schema` 입출력 schema 검사,
+protected resource metadata.
 
 ## 5. debug
 

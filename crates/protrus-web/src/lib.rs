@@ -33,6 +33,7 @@ use std::sync::{
 use std::time::Duration;
 use tokio::sync::{Mutex, broadcast};
 
+mod debug;
 mod mcp_features;
 mod protected_resource;
 mod scope;
@@ -43,6 +44,7 @@ pub use mcp_features::{
 pub use protected_resource::{
     ProtectedResourceList, ProtectedResourceMetadata, with_protected_resource_metadata,
 };
+pub use debug::{DebugSurface, with_debug_surface};
 pub use scope::{ScopeAdminSource, ScopeError, ScopeState, ScopeView, scope_router, with_scopes};
 pub use shared_lib::{
     IncomingLib, SharedLibError, SharedLibSource, SharedLibsView, StoredLib, java_base64_decode,
@@ -189,6 +191,8 @@ pub enum ControlAction {
     DeploySharedLib,
     /// Dropping a shared lib from future generations (`remove_shared_lib`, CUSTOM).
     RemoveSharedLib,
+    /// Reading a module's guest traps through the debug tools (Protean's `DEBUG`).
+    Debug,
     /// A tool the embedder registered at runtime, unless it says otherwise (Java's default
     /// `CUSTOM`).
     Custom,
@@ -203,6 +207,7 @@ impl ControlAction {
             Self::Update | Self::Rollback => "UPDATE",
             Self::Uninstall | Self::DetachScope | Self::DestroyScope => "DELETE",
             Self::Approve | Self::Reject => "APPROVE",
+            Self::Debug => "DEBUG",
             Self::Configure
             | Self::ManageScope
             | Self::DeploySharedLib
@@ -873,6 +878,7 @@ struct McpSurfaces {
     traces: Option<axum::Extension<Arc<ConsoleStreamHub>>>,
     scopes: Option<axum::Extension<Arc<dyn ScopeAdminSource>>>,
     shared_libs: Option<axum::Extension<Arc<dyn SharedLibSource>>>,
+    debug: Option<axum::Extension<Arc<DebugSurface>>>,
 }
 
 /// Java's `McpHttpController.post`: every request with an id is registered for
@@ -887,10 +893,11 @@ async fn mcp_post(
     traces: Option<axum::Extension<Arc<ConsoleStreamHub>>>,
     scopes: Option<axum::Extension<Arc<dyn ScopeAdminSource>>>,
     shared_libs: Option<axum::Extension<Arc<dyn SharedLibSource>>>,
+    debug: Option<axum::Extension<Arc<DebugSurface>>>,
     headers: HeaderMap,
     Json(message): Json<Value>,
 ) -> Response {
-    let surfaces = McpSurfaces { principal, config, traces, scopes, shared_libs };
+    let surfaces = McpSurfaces { principal, config, traces, scopes, shared_libs, debug };
     let session_id = headers
         .get("Mcp-Session-Id")
         .and_then(|value| value.to_str().ok())
@@ -965,6 +972,7 @@ async fn mcp_respond(
         traces,
         scopes,
         shared_libs,
+        debug,
     }: McpSurfaces,
     headers: HeaderMap,
     message: Value,
@@ -1013,6 +1021,8 @@ async fn mcp_respond(
         // Java registers the shared-lib and scope tools whenever MCP is on and gates each call.
         tools.extend(shared_lib::mcp_shared_lib_tools());
         tools.extend(scope::mcp_scope_tools());
+        // Java's `DebugMcpConfiguration` registers the debug tools with MCP and gates each call.
+        tools.extend(debug::mcp_debug_tools());
         mcp.overlay_registered_tools(&mut tools);
         tools
     };
@@ -1092,6 +1102,16 @@ async fn mcp_respond(
             }
         }
         "tools/list" => json!({"tools": tool_list()}),
+        // Java's debug execution gate runs first, before strict-schema checks and authorization.
+        "tools/call"
+            if message
+                .pointer("/params/name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| debug::MCP_DEBUG_TOOLS.contains(&name))
+                && !debug.as_ref().is_some_and(|surface| surface.enabled()) =>
+        {
+            mcp_tool_problem("DEBUG_DISABLED", debug::DEBUG_DISABLED_DETAIL, json!({}))
+        }
         // Java's strict mode validates the arguments before authorization.
         "tools/call"
             if let Some(violations) = called_tool.as_ref().filter(|_| mcp.strict_schema()).and_then(|tool| {
@@ -1183,6 +1203,28 @@ async fn mcp_respond(
                 message["params"]["name"].as_str().unwrap_or_default(),
                 arguments,
             ) {
+                Ok(result) => result,
+                Err(detail) => return protocol_error("INVALID_ARGUMENT", &detail),
+            }
+        }
+        "tools/call"
+            if let Some(surface) = debug.as_ref().filter(|_| {
+                message
+                    .pointer("/params/name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| debug::MCP_DEBUG_TOOLS.contains(&name))
+            }) =>
+        {
+            let arguments = message.pointer("/params/arguments").filter(|arguments| !arguments.is_null());
+            match debug::mcp_debug_call(
+                surface,
+                &*authorizer,
+                principal.as_ref().map(|principal| &principal.0),
+                message["params"]["name"].as_str().unwrap_or_default(),
+                arguments,
+            )
+            .await
+            {
                 Ok(result) => result,
                 Err(detail) => return protocol_error("INVALID_ARGUMENT", &detail),
             }
@@ -1526,6 +1568,7 @@ fn mcp_error_code(code: &str) -> (Option<i32>, &'static str) {
         "SHARED_LIB_NOT_FOUND" => (None, "Shared lib not found"),
         "GATE_FAILED" => (None, "Promotion gate failed"),
         "OUTPUT_SCHEMA_VIOLATION" => (None, "Output schema violation"),
+        "DEBUG_DISABLED" => (None, "Debug surface disabled"),
         _ => (Some(-32603), "Internal error"),
     }
 }
@@ -2098,6 +2141,7 @@ fn mcp_tool_action(name: &str) -> Option<ControlAction> {
         "protean.approve_module" => ControlAction::Approve,
         "protean.reject_module" => ControlAction::Reject,
         "config.set" => ControlAction::Configure,
+        "debug.frames" | "debug.await_stop" | "debug.traps" => ControlAction::Debug,
         "protean.scope_create" | "protean.scope_open" | "protean.scope_close" => {
             ControlAction::ManageScope
         }
@@ -6789,6 +6833,109 @@ mod tests {
         assert_eq!(events[2]["result"]["content"][0]["text"], r#"done, meta {"progressToken":9}"#);
     }
     #[tokio::test]
+    async fn debug_tools_are_gated_first_then_read_the_guest_traps() {
+        use protrus_observe::{GuestFrame, GuestTrap, TrapStore};
+        let traps = Arc::new(TrapStore::new(8));
+        let trap = |module_id: &str, revision: u64| GuestTrap {
+            seq: 0,
+            module_id: module_id.into(),
+            revision,
+            epoch_millis: 5,
+            trap: "wasm trap: wasm `unreachable` instruction executed".into(),
+            frames: vec![GuestFrame {
+                index: 0,
+                module: None,
+                function: "inner".into(),
+                offset: Some(42),
+                file: Some("lib.rs".into()),
+                line: Some(7),
+            }],
+        };
+        let store = Arc::new(McpSessionStore::default());
+        store.set_strict_schema(true);
+        let deny = Arc::new(DenyAndRecordAuthorizer(std::sync::Mutex::new(Vec::new())));
+        let surface = Arc::new(DebugSurface::new(traps.clone(), false));
+        let app = |authorizer: Arc<dyn ControlAuthorizer>, surface: Option<Arc<DebugSurface>>| {
+            let router = router_with_mcp_session_store(Arc::new(Source), store.clone(), authorizer);
+            match surface {
+                Some(surface) => with_debug_surface(router, surface),
+                None => router,
+            }
+        };
+
+        // Off (or no surface at all, as Java's null state): DEBUG_DISABLED before strict-schema
+        // checks and before the authorizer is asked.
+        for surface in [Some(surface.clone()), None] {
+            let (_, off) = send(app(deny.clone(), surface), mcp_call("debug.frames", json!({"id": 7}))).await;
+            assert_eq!(off["result"]["isError"], true);
+            assert_eq!(
+                off["result"]["content"][0]["text"],
+                "[DEBUG_DISABLED] debug surface disabled (protean.mcp.debug.enabled=false)"
+            );
+            let problem = &off["result"]["_meta"][MCP_PROBLEM_META_KEY];
+            assert_eq!(problem["type"], "urn:protean:error:debug-disabled");
+            assert_eq!(problem["title"], "Debug surface disabled");
+        }
+        assert!(deny.0.lock().unwrap().is_empty());
+
+        // On: the authorizer is asked for DEBUG on the named module.
+        surface.set_enabled(true);
+        let (_, denied) = send(app(deny.clone(), Some(surface.clone())), mcp_call("debug.frames", json!({"id": "hello"}))).await;
+        let problem = &denied["result"]["_meta"][MCP_PROBLEM_META_KEY];
+        assert_eq!((&problem["code"], &problem["action"]), (&json!("PERMISSION_DENIED"), &json!("DEBUG")));
+        assert_eq!(deny.0.lock().unwrap().pop(), Some((None, ControlAction::Debug, Some("hello".into()))));
+
+        // Past the gate, strict mode checks the arguments; without it the tool reads them.
+        let open = || app(Arc::new(PermissiveControlAuthorizer), Some(surface.clone()));
+        let (_, strict) = send(open(), mcp_call("debug.frames", json!({}))).await;
+        assert_eq!(strict["result"]["_meta"][MCP_PROBLEM_META_KEY]["code"], "INVALID_ARGUMENT");
+        store.set_strict_schema(false);
+        let (_, missing) = send(open(), mcp_call("debug.frames", json!({}))).await;
+        assert_eq!(missing["error"]["message"], "[INVALID_ARGUMENT] missing required argument: id");
+        let (_, none) = send(open(), mcp_call("debug.frames", json!({"id": "hello"}))).await;
+        assert_eq!(none["result"]["structuredContent"], json!({"frames": [], "trap": null, "revision": null}));
+
+        traps.record(trap("hello", 3));
+        traps.record(trap("other", 1));
+        let (_, frames) = send(open(), mcp_call("debug.frames", json!({"id": "hello"}))).await;
+        assert_eq!(frames["result"]["content"][0]["text"], "1 frame(s)");
+        assert_eq!(frames["result"]["structuredContent"]["revision"], 3);
+        assert_eq!(
+            frames["result"]["structuredContent"]["frames"][0],
+            json!({"index": 0, "module": null, "function": "inner", "offset": 42, "file": "lib.rs", "line": 7})
+        );
+        let (_, listed) = send(open(), mcp_call("debug.traps", json!({}))).await;
+        let modules: Vec<_> = listed["result"]["structuredContent"]["traps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|trap| trap["moduleId"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(modules, ["other", "hello"]);
+        let (_, one) = send(open(), mcp_call("debug.traps", json!({"id": "hello", "limit": 5}))).await;
+        assert_eq!(one["result"]["content"][0]["text"], "1 trap(s)");
+
+        // await_stop waits for the next trap, not one already recorded.
+        let (_, idle) = send(open(), mcp_call("debug.await_stop", json!({"id": "hello", "timeoutMs": 50}))).await;
+        assert_eq!(idle["result"]["structuredContent"], json!({"stopped": false}));
+        assert_eq!(idle["result"]["content"][0]["text"], "No stop (timeout)");
+        let recorder = traps.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            recorder.record(trap("other", 2));
+            recorder.record(trap("hello", 4));
+        });
+        let (_, stopped) =
+            send(open(), mcp_call("debug.await_stop", json!({"id": "hello", "timeoutMs": 5000}))).await;
+        assert_eq!(stopped["result"]["structuredContent"]["stopped"], true);
+        assert_eq!(stopped["result"]["structuredContent"]["revision"], 4);
+        assert_eq!(
+            stopped["result"]["content"][0]["text"],
+            "wasm trap: wasm `unreachable` instruction executed at inner"
+        );
+    }
+
+    #[tokio::test]
     async fn strict_schema_checks_input_and_accepts_every_built_in_tools_own_output() {
         let store = Arc::new(McpSessionStore::default());
         store.set_strict_schema(true);
@@ -6960,7 +7107,9 @@ mod tests {
         let shared_libs = MCP_MODULE_TOOLS.len() + shared_lib::MCP_SHARED_LIB_TOOLS.len();
         assert_eq!(names[..MCP_MODULE_TOOLS.len()], MCP_MODULE_TOOLS);
         assert_eq!(names[MCP_MODULE_TOOLS.len()..shared_libs], shared_lib::MCP_SHARED_LIB_TOOLS);
-        assert_eq!(names[shared_libs..], scope::MCP_SCOPE_TOOLS);
+        let scopes = shared_libs + scope::MCP_SCOPE_TOOLS.len();
+        assert_eq!(names[shared_libs..scopes], scope::MCP_SCOPE_TOOLS);
+        assert_eq!(names[scopes..], debug::MCP_DEBUG_TOOLS);
         let uninstall = tools.iter().find(|tool| tool["name"] == "protean.uninstall_module").unwrap();
         assert_eq!(uninstall["inputSchema"]["required"], json!(["id"]));
 
@@ -7417,6 +7566,7 @@ mod tests {
             .iter()
             .chain(&shared_lib::MCP_SHARED_LIB_TOOLS)
             .chain(&scope::MCP_SCOPE_TOOLS)
+            .chain(&debug::MCP_DEBUG_TOOLS)
             .map(|name| (*name).to_owned())
             .collect();
         assert!(names(&listed).ends_with(&tail));

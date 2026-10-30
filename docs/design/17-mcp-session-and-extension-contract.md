@@ -383,6 +383,40 @@ Protean의 `debug.*` tools는 JDI로 JVM에 붙어 breakpoint·evaluate·redefin
 도구 등록과 실행 gate(`mcp.debug.enabled`)를 나누어 이식하고, evaluate·redefine에 해당하는 기능은 Wasm 런타임이
 제공하는 수단을 조사해 같은 순서로 붙인다. 노출 여부는 Java와 같이 소비자의 설정과 authorizer가 정한다.
 
+### 5.1 1단계: guest trap (사용자 결정 2026-10-30)
+
+- **포착**: in-process component 호출(async·sync)이 trap으로 끝나면, 오류를 문자열로 바꾸기 전에 wasmtime `Trap`과
+  `WasmBacktrace`를 꺼내 `TraceStore`의 `TrapStore`(host당 최근 256개)에 `{seq, moduleId, revision, epochMillis, trap,
+  frames}`로 남긴다. frame은 안쪽부터 `{index, module, function(이름 없으면 func[N]), offset, file, line}`이다.
+  engine은 `wasm_backtrace_details`를 켜서 module에 DWARF가 있으면 file:line을 싣는다. file은 **파일 이름만** 남긴다
+  (설계 08: build machine 경로를 내보내지 않는다). epoch interrupt(취소·deadline)는 host가 일으킨 것이라 기록하지 않는다.
+  관찰은 요청 DB finalizer보다 먼저 한다(finalizer 실패가 trap을 가리지 않게).
+- **도구**: Java처럼 MCP가 켜지면 늘 `tools/list`에 있다(scope 도구 뒤). 뜻이 맞는 것만 Java 이름을 쓴다.
+
+| tool | 인자 | 결과 | Java 대응 |
+| --- | --- | --- | --- |
+| `debug.frames` | `id`(필수) | module의 마지막 trap `{frames[], trap, revision}`(없으면 빈 frames·null) | `debug.frames`(멈춘 thread의 stack) |
+| `debug.await_stop` | `id`(필수), `timeoutMs`(기본 10000) | 호출 뒤 그 module의 **다음** trap `{stopped:true, trap, revision, frames}` 또는 `{stopped:false}`(`No stop (timeout)`) | `debug.await_stop`(다음 breakpoint/step 정지) |
+| `debug.traps` | `id`(선택), `limit`(기본 20) | 최근 trap, 최신 먼저 `{traps[]}` | 없음(Wasm 전용) |
+
+- **gate**: `mcp.debug.enabled`(RESTART_CONDITIONAL, 기본 false)를 host가 기동 때 읽어 `DebugSurface`에 싣고
+  (`DebugSurface::set_enabled`가 Java `DebugSurfaceState`처럼 실행 중 전환), 꺼져 있거나 surface가 없으면(Java의 null
+  state) strict-schema 검사와 authorizer **전에** `DEBUG_DISABLED` problem
+  `debug surface disabled (protean.mcp.debug.enabled=false)`로 끝낸다. 켜져 있으면 authorizer에 `ControlAction::Debug`
+  (`DEBUG`)를 묻는다. 필수 인자 누락은 Java `str(args, key)`처럼 protocol `INVALID_ARGUMENT`
+  `missing required argument: <key>`다. annotation은 Java `OBSERVE`(readOnly·idempotent, openWorld false).
+- **범위**: host 바이너리는 `async-wasm`에서만 surface를 붙인다(사용자 결정 ③). `worker`·`oci`의 trap은 worker 프로세스
+  안에 있어 protocol 메시지가 필요하므로 후속이고, 그 모드에서 debug 도구는 `DEBUG_DISABLED`다.
+
+**non-parity**
+
+| Java | Rust | 사용자 영향 | 검증 |
+| --- | --- | --- | --- |
+| JDI 12개 도구(attach·launch·set_breakpoint·continue·step·get_variables·evaluate·redefine·terminate·list_sessions 포함) | 위 3개만 등록. breakpoint·step·evaluate는 wasmtime 38에 guest-debug API가 없어 미등록(재검토 조건: wasmtime이 guest debug API를 제공할 때, 사용자 결정 ④). redefine은 새 revision 재배포로 대체 | 대화형 디버깅이 없다. trap 사후 분석만 된다 | `debug_tools_are_gated_first_then_read_the_guest_traps` |
+| `debug.frames`·`await_stop`은 `sessionId`로 세션을 고른다. `targetModuleId`는 null | module `id`로 고르고 authorizer에 그 id를 넘긴다. 세션이 없어 `mcp.debug.session-idle-timeout`은 미지원 | 세션 없이 module을 지정한다 | 같은 테스트 |
+| frame은 `{index, className, method, line}` | `{index, module, function, offset, file, line}` | Wasm에는 class가 없다 | `a_guest_trap_keeps_its_code_and_named_frames` |
+| `tools/list` 순서는 HashMap 순서(2026-10-30 jar 실측: 정해진 순서 없음) | 등록 순서(module → trace → config → shared-lib → scope → debug) | 순서에 기대지 않는다 | `mcp_module_tools_follow_the_protean_contract` |
+
 ## 6. acceptance tests
 
 1. initialize/session header, stateless POST, missing/unknown session, unsupported version을 구분한다.

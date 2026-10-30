@@ -2665,6 +2665,50 @@ fn signed_oci_provisioning_off_keeps_sticky_route_and_reports_status() {
 }
 
 #[tokio::test]
+async fn a_guest_trap_is_kept_with_its_frames_for_the_debug_surface() {
+    let directory = TestDirectory::new();
+    let key = SigningKey::from_bytes(&[47; 32]);
+    let database_path = directory.0.join("trap.sqlite");
+    let database_url = format!("sqlite://{}?mode=rwc", database_path.display());
+    let pool = sqlx::SqlitePool::connect(&database_url).await.unwrap();
+    // The fixture's `/db-trap` deletes row 1 and then executes `unreachable`.
+    sqlx::query("CREATE TABLE records (id INTEGER PRIMARY KEY, payload BLOB NOT NULL)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO records (id, payload) VALUES (1, x'00')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let mut granted = config(&directory, &key);
+    granted.sqlite_scopes.insert("test".into(), database_url);
+    granted
+        .module_db_scopes
+        .insert("hello".into(), BTreeSet::from(["test".into()]));
+    let deployment = AsyncWasmDeployment::from_config(granted).unwrap();
+    let mut bundle = artifact(&key, "1", &["db"]).bundle;
+    bundle.manifest.routes.push(Route {
+        method: "GET".into(),
+        path: "/db-trap".into(),
+    });
+    let signed = SignedArtifact::sign(bundle, "host-test", &key).unwrap();
+    let mut request = deploy_request(signed, 1, None, "trap");
+    request.routes.push(RouteKey::parse("GET", "/db-trap").unwrap());
+    deployment.deploy(request).unwrap();
+
+    assert_eq!(get(deployment.router(), "/hello").await.0, StatusCode::OK);
+    assert!(deployment.traces.traps().recent(None, 0, 10).is_empty(), "a served request records no trap");
+    assert_eq!(get(deployment.router(), "/db-trap").await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    let traps = deployment.traces.traps().recent(Some("hello"), 0, 10);
+    assert_eq!(traps.len(), 1, "{traps:?}");
+    assert_eq!((traps[0].module_id.as_str(), traps[0].revision), ("hello", 1));
+    assert!(traps[0].trap.contains("unreachable"), "{}", traps[0].trap);
+    assert!(!traps[0].frames.is_empty());
+    assert!(traps[0].frames.iter().all(|frame| frame.file.as_deref().is_none_or(|file| !file.contains('/'))));
+}
+
+#[tokio::test]
 async fn database_grants_reject_unassigned_modules_and_unknown_scopes_and_shutdown_rolls_back() {
     let directory = TestDirectory::new();
     let key = SigningKey::from_bytes(&[31; 32]);

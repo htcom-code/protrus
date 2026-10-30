@@ -34,7 +34,7 @@
 | MCP HTTP/stdio/tools | 이식 | 06, 08 | M5 |
 | MCP resources/prompts/notifications | 이식 | 08 | M5, protocol pin required |
 | MCP authorization metadata | 이식 | 08, 10 | M5 |
-| JDI debug/evaluate/redefine | 대체/후속 | 00, 06 | WASM/worker diagnostic design; no Java parity |
+| JDI debug/evaluate/redefine | 대체/후속 | 00, 06, 17 §5.1 | guest trap 도구(`debug.frames`·`await_stop`·`traps`, `mcp.debug.enabled` gate)는 async-wasm에 이식. breakpoint·evaluate는 wasmtime guest-debug API 이후, worker/OCI trap은 후속 |
 | SPI extension points | 이식(축소) | 11 | conformance-gated traits |
 | startup reconcile | 이식 | 04, 09 | M1 |
 | consumer build/publish operations | 이식 | 11 | M0 onward |

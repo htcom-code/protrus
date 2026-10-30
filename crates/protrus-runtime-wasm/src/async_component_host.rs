@@ -171,6 +171,8 @@ pub struct AsyncBridgeCapability {
 pub fn async_component_engine() -> Result<Engine, String> {
     let mut config = Config::new();
     config.wasm_component_model(true);
+    // A guest trap's frames carry file:line when the module has DWARF (design 17 §5).
+    config.wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Enable);
     config.async_support(true);
     config.consume_fuel(true);
     config.epoch_interruption(true);
@@ -404,9 +406,12 @@ impl AsyncComponentInvocation {
         let method = request.method.clone();
         let path = request.path.clone();
         let started = std::time::Instant::now();
+        let on_trap = |error: &wasmtime::Error| {
+            crate::trap::record_trap(&self.traces, &self.record, epoch_millis, error)
+        };
         let result = match self.component_abi_version {
             1 => {
-                invoke_component_http_async_linked(
+                invoke_component_http_async_observed(
                     &self.bytes,
                     &self.shared_libs,
                     request,
@@ -416,6 +421,7 @@ impl AsyncComponentInvocation {
                     cancellation,
                     self.database.as_ref(),
                     None,
+                    Some(&on_trap),
                 )
                 .await
             }
@@ -425,13 +431,14 @@ impl AsyncComponentInvocation {
                     std::time::Instant::now() + self.deadline,
                     crate::stream::DEFAULT_STREAM_TOTAL_BYTES,
                 )?;
-                invoke_component_http_stream_async_linked(
+                invoke_component_http_stream_async_observed(
                     &self.bytes,
                     &self.shared_libs,
                     request,
                     self.limits,
                     self.fuel,
                     host,
+                    Some(&on_trap),
                 )
                 .await
             }
@@ -644,6 +651,38 @@ pub async fn invoke_component_http_async_linked(
     database: Option<&AsyncDatabaseCapability>,
     bridge: Option<&AsyncBridgeCapability>,
 ) -> Result<HttpResponse, String> {
+    invoke_component_http_async_observed(
+        bytes,
+        shared_libs,
+        request,
+        limits,
+        fuel,
+        deadline,
+        cancellation,
+        database,
+        bridge,
+        None,
+    )
+    .await
+}
+
+/// Told the error of a failed instantiation or call before it is flattened to text, so a guest
+/// trap keeps its backtrace (design 17 §5).
+pub(crate) type TrapObserver<'a> = Option<&'a (dyn Fn(&wasmtime::Error) + Sync)>;
+
+#[allow(clippy::too_many_arguments)] // Keeps the explicit capability/deadline boundary visible.
+async fn invoke_component_http_async_observed(
+    bytes: &[u8],
+    shared_libs: &[LinkedSharedLib],
+    request: HttpRequest,
+    limits: HttpLimits,
+    fuel: u64,
+    deadline: Option<Duration>,
+    cancellation: CancellationToken,
+    database: Option<&AsyncDatabaseCapability>,
+    bridge: Option<&AsyncBridgeCapability>,
+    on_trap: TrapObserver<'_>,
+) -> Result<HttpResponse, String> {
     if cancellation.is_cancelled() {
         return Err("invocation cancelled".into());
     }
@@ -701,7 +740,12 @@ pub async fn invoke_component_http_async_linked(
     let instantiated = match link_shared_libs_async(&engine, &mut linker, &mut store, shared_libs).await {
         Ok(()) => bindings::Module::instantiate_async(&mut store, &component, &linker)
             .await
-            .map_err(|error| error.to_string()),
+            .map_err(|error| {
+                if let Some(observe) = on_trap {
+                    observe(&error);
+                }
+                error.to_string()
+            }),
         Err(error) => Err(error),
     };
     let instance = match instantiated {
@@ -735,6 +779,10 @@ pub async fn invoke_component_http_async_linked(
         )
         .await;
     completed.store(true, Ordering::Release);
+    // Observed before the finalizer, whose own failure would otherwise hide the trap.
+    if let (Err(error), Some(observe)) = (&response, on_trap) {
+        observe(error);
+    }
     let cleanup = store.data_mut().finish().await;
     if let Some(cleanup_error) = cleanup.first() {
         return Err(format!(
@@ -773,6 +821,20 @@ pub async fn invoke_component_http_stream_async(
     invoke_component_http_stream_async_linked(bytes, &[], request, limits, fuel, host).await
 }
 
+/// [`invoke_component_http_stream_async_linked`] telling `on_trap` a failed call's error.
+async fn invoke_component_http_stream_async_observed(
+    bytes: &[u8],
+    shared_libs: &[LinkedSharedLib],
+    request: HttpRequest,
+    limits: HttpLimits,
+    fuel: u64,
+    host: AsyncStreamingHost,
+    on_trap: TrapObserver<'_>,
+) -> Result<HttpResponse, String> {
+    invoke_component_http_stream_async_inner(bytes, shared_libs, request, limits, fuel, host, on_trap)
+        .await
+}
+
 /// [`invoke_component_http_stream_async`] with `shared_libs` linked into the module's imports.
 pub async fn invoke_component_http_stream_async_linked(
     bytes: &[u8],
@@ -781,6 +843,18 @@ pub async fn invoke_component_http_stream_async_linked(
     limits: HttpLimits,
     fuel: u64,
     host: AsyncStreamingHost,
+) -> Result<HttpResponse, String> {
+    invoke_component_http_stream_async_inner(bytes, shared_libs, request, limits, fuel, host, None).await
+}
+
+async fn invoke_component_http_stream_async_inner(
+    bytes: &[u8],
+    shared_libs: &[LinkedSharedLib],
+    request: HttpRequest,
+    limits: HttpLimits,
+    fuel: u64,
+    host: AsyncStreamingHost,
+    on_trap: TrapObserver<'_>,
 ) -> Result<HttpResponse, String> {
     if request.body.len() > limits.max_request_body {
         return Err("request body exceeds host limit".into());
@@ -802,7 +876,12 @@ pub async fn invoke_component_http_stream_async_linked(
     let instance =
         http_stream_bindings::HttpStreamModule::instantiate_async(&mut store, &component, &linker)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| {
+                if let Some(observe) = on_trap {
+                    observe(&error);
+                }
+                error.to_string()
+            })?;
     let response = instance
         .call_handle(
             &mut store,
@@ -814,7 +893,12 @@ pub async fn invoke_component_http_stream_async_linked(
             },
         )
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|error| {
+            if let Some(observe) = on_trap {
+                observe(&error);
+            }
+            error.to_string()
+        })?
         .map_err(|error| format!("guest error: {error:?}"))?;
     if response.body.len() > limits.max_response_body {
         return Err("response body exceeds host limit".into());

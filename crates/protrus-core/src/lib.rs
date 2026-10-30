@@ -273,6 +273,11 @@ pub trait ModuleStore: Send + Sync {
     fn save(&self, record: &ModuleRecord) -> Result<(), Self::Error>;
     fn load(&self, module_id: &ModuleId) -> Result<Option<ModuleRecord>, Self::Error>;
     fn list_active(&self) -> Result<Vec<ModuleRecord>, Self::Error>;
+    /// Every installed module's current record: the active ones and those awaiting approval.
+    /// A store that does not keep pending records apart answers `list_active`.
+    fn list_current(&self) -> Result<Vec<ModuleRecord>, Self::Error> {
+        self.list_active()
+    }
     fn history(&self, module_id: &ModuleId) -> Result<Vec<ModuleRecord>, Self::Error>;
 }
 

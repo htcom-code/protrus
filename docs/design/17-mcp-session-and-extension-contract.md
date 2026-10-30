@@ -230,7 +230,7 @@ trace surface가 붙었을 때만(`with_trace_surface`) `tools/list`에 넣는�
 | Java | Rust | 사용자 영향 | 검증 |
 | --- | --- | --- | --- |
 | lib은 native jar이고 generation이 parent-tier ClassLoader가 된다. 모든 module이 모든 jar를 보고, 실제 사용은 javac 파일 접근으로 관측한다 | lib은 interface를 export하는 Wasm component이고, module은 서명된 manifest에 쓸 lib을 이름으로 선언한다. 아래 「링크」 절 | lib을 쓰려면 manifest `dependencies`에 이름을 적어야 한다. 선언하지 않은 lib은 보이지 않는다 | `a_declared_shared_lib_is_bound_at_deploy_and_linked_into_each_request` |
-| `SharedLibInvalidator`가 바뀌거나 지워진 jar를 쓴 module을 rebind한다(`module.shared-lib.eager-invalidation`) | 아직 rebind하지 않는다. module은 배포 때 고정한 bytes를 계속 쓴다. eager-invalidation은 pending(3b-2에서 bind) | lib을 바꿔도 다음 배포까지 기존 module은 옛 lib을 쓴다 | — |
+| `SharedLibInvalidator`가 바뀐 jar를 쓴 module을 같은 revision 안에서 hot-swap rebind한다 | 아래 「무효화」 절대로 module을 **새 revision으로 재배포**한다(사용자 결정 ④). 실패하면 옛 revision이 sticky로 남는다 | module 이력에 lib 교체마다 revision이 하나 쌓인다 | `a_changed_shared_lib_rebinds_its_modules_and_a_failing_one_stays_sticky` |
 | `module.shared-lib-dir` seed jar가 모든 generation에 합쳐진다 | seed가 없다(그 key는 JVM 전용 X) | generation의 활성 집합은 store뿐이다 | — |
 | store가 bundle의 lib을 하나씩 저장하다 뒤 lib에서 실패하면 앞 lib만 남는다(generation은 그대로) | bundle 전체를 검사한 뒤에만 쓴다 | 거부된 bundle은 store를 바꾸지 않는다 | `malformed_input_is_rejected_and_a_rejected_bundle_writes_nothing` |
 | 신뢰 key는 `gate.signature.keys`(Base64 X.509) | host 부트스트랩 `trusted_signers_hex`(module 배포와 같은 trust store). 서명 형식(Base64 64-byte Ed25519)은 같다 | key 등록 위치만 다르다 | `signature_gate_is_off_by_default_and_verifies_when_required` |
@@ -253,7 +253,7 @@ component**로 두고 module의 같은 이름 import에 연결한다(사용자 �
   않는 배포(store 없는 embedder·worker·OCI — 3b-3 전)는 `shared lib <name> cannot be linked: this deployment links no shared
   libs`로 거부한다. Java는 없는 class가 컴파일 실패로 gate에서 떨어진다.
 - **보관**: store는 bytes를 `blobs/<sha256>`에도 둔다. 교체·삭제해도 blob은 남아 옛 generation에 묶인 module이 계속
-  링크한다(정리는 3b-2의 GC). 링크할 때 bytes가 digest와 다르면 거부한다.
+  링크한다. 링크할 때 bytes가 digest와 다르면 거부한다. 아래 「무효화」의 GC가 아무도 쓰지 않는 blob을 지운다.
 - **검사(배포 시)**: lib을 선언 순서대로 컴파일하고, 각 lib의 import가 host interface와 앞선 lib으로 채워지는지,
   export interface가 `protrus:` 이름공간이 아닌지, 두 lib이 같은 interface를 export하지 않는지, resource를 주고받지
   않는지 본다. 그다음 module이 lib에서 가져오는 함수마다 lib export와 **타입이 구조적으로 같은지** 비교한다(전달 함수는
@@ -268,6 +268,25 @@ component**로 두고 module의 같은 이름 import에 연결한다(사용자 �
 | 모든 jar가 모든 module에 보인다 | 선언한 lib만 링크한다 | manifest에 이름을 적는다 | `preflight_rejects_a_missing_lib_a_type_mismatch_and_a_host_namespace_export` |
 | class 공유(객체 전달 포함) | 값 타입만 주고받는다. resource를 쓰는 lib은 거부한다 | lib API를 값 타입으로 설계한다 | 같은 테스트 |
 | worker·container도 store를 받는다(`WorkerSharedLibPropagator`) | 3b-3 전에는 `async-wasm`만 링크한다 | worker·OCI 모드에서 lib을 선언한 module은 배포되지 않는다 | — |
+
+#### 무효화
+
+Java `SharedLibInvalidator`·`SharedLibUsageIndex`를 따른다.
+
+- store가 바뀌면(deploy·remove) 교체된 lib(sha가 달라진 것)과 지워진 lib의 이전 generation을 listener에 알린다. 추가된
+  lib과 bytes가 같은 새 version은 아무 module도 바꾸지 않으므로 알리지 않는다(Java `diff`).
+- `module.shared-lib.eager-invalidation`(LIVE, 기본 true, `async-wasm`에서 bound)이 켜져 있으면 그 lib **이름**을 쓰는
+  active module마다(Java usage index처럼 sha 무관) 새 revision으로 재배포한다. 재배포가 store의 현재 bytes로 다시
+  고정하고 검사를 거친다. 실패하면 옛 revision이 계속 서비스하고 `sticky_reason`이 남는다(Java Plan B). lib을 지워도
+  허용되고(Java `remove`), 그 lib을 쓰던 module은 `shared lib not found`로 sticky가 된다. 결과마다 stderr
+  `protrus_shared_lib_rebind`(`lib`, `module_id`, `outcome`)를 남긴다. 꺼져 있으면 module은 다음 배포까지 옛 bytes를 쓴다.
+- 그다음, 그리고 기동 때 reconcile 뒤에 GC가 live lib과 설치된 module의 현재 record(active와 승인 대기,
+  `ModuleStore::list_current`)가 쓰지 않는 blob을 지운다(Java `closeUnreferencedGenerations`).
+
+| Java | Rust | 사용자 영향 | 검증 |
+| --- | --- | --- | --- |
+| in-process module은 같은 revision에서 hot-swap, worker는 `admin.redeploy` | 모든 module을 새 revision으로 재배포(drain·rollback 경로 그대로) | 교체마다 revision이 오른다 | `a_changed_shared_lib_rebinds_its_modules_and_a_failing_one_stays_sticky` |
+| 추가된 jar도 worker로 밀어 넣는다 | 추가는 아무 module도 바꾸지 않는다(선언한 lib만 링크하므로) | — | `a_change_reports_replaced_and_removed_libs_but_not_additions` |
 
 ### 4.5 아직 구현하지 않은 Java 도구
 

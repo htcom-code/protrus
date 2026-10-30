@@ -372,6 +372,72 @@ impl RuntimeBackend for AsyncWasmRuntimeBackend {
 
 type AsyncWasmService = DeploymentService<FsModuleStore, AsyncWasmRuntimeBackend>;
 
+/// Protean's `SharedLibInvalidator` (design 17 §4.4): after a lib is replaced or removed, and
+/// while `module.shared-lib.eager-invalidation` is on, each module bound to the previous bytes is
+/// redeployed against the store as it is now; then blobs nothing uses are dropped.
+fn invalidate_on_shared_lib_change<S, B>(
+    service: &Arc<DeploymentService<S, B>>,
+    store: &Arc<shared_lib::SharedLibStore>,
+) where
+    S: protrus_core::ModuleStore + 'static,
+    B: RuntimeBackend + 'static,
+{
+    let (service, weak_store) = (Arc::downgrade(service), Arc::downgrade(store));
+    store.add_change_listener(Arc::new(move |previous| {
+        let (Some(service), Some(store)) = (service.upgrade(), weak_store.upgrade()) else {
+            return;
+        };
+        if store.eager_invalidation() {
+            let names: std::collections::BTreeSet<_> = previous
+                .iter()
+                .filter_map(protrus_core::GenerationId::as_shared_lib)
+                .map(|(name, _)| name)
+                .collect();
+            for name in names {
+                let outcomes = service.rebind_shared_lib(name).unwrap_or_else(|error| {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "event": "protrus_shared_lib_rebind_error",
+                            "lib": name,
+                            "error": error.to_string(),
+                        })
+                    );
+                    Vec::new()
+                });
+                for (module_id, outcome) in outcomes {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "event": "protrus_shared_lib_rebind",
+                            "lib": name,
+                            "module_id": module_id.as_str(),
+                            "outcome": match &outcome {
+                                Ok(()) => "rebound".to_owned(),
+                                Err(error) => format!("sticky: {error}"),
+                            },
+                        })
+                    );
+                }
+            }
+        }
+        collect_shared_lib_garbage(&service, &store);
+    }));
+}
+
+fn collect_shared_lib_garbage<S, B>(
+    service: &DeploymentService<S, B>,
+    store: &shared_lib::SharedLibStore,
+) where
+    S: protrus_core::ModuleStore,
+    B: RuntimeBackend,
+{
+    // Without the bound set nothing is safe to drop.
+    if let Ok(bound) = service.bound_generations() {
+        store.collect_garbage(&bound);
+    }
+}
+
 /// Production composition for the opted-in async Wasm topology. It shares the canonical
 /// deployment service, signed artifact repository, route registry, and async invocation registry.
 pub struct AsyncWasmDeployment {
@@ -436,12 +502,16 @@ impl AsyncWasmDeployment {
             Arc::new(FsArtifactRepository::new(config.artifact_root)),
         )
         .with_data_plane_activation(activation);
-        let service = Arc::new(match shared_libs {
-            Some(catalog) => service.with_shared_lib_catalog(catalog),
+        let service = Arc::new(match &shared_libs {
+            Some(catalog) => service.with_shared_lib_catalog(catalog.clone()),
             None => service,
         });
         startup_reconcile(&service)
             .map_err(|error| format!("async Wasm startup reconcile failed: {error}"))?;
+        if let Some(store) = &shared_libs {
+            invalidate_on_shared_lib_change(&service, store);
+            collect_shared_lib_garbage(&service, store);
+        }
         Ok(Self {
             service,
             invocations,

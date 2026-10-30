@@ -54,7 +54,7 @@
 |---|---|---|---|---|
 | gate.tests-enabled | LIVE | true | P\* | test gate |
 | gate.review-enabled | LIVE | true | P (D1/D4) | false면 capability policy gate를 건너뛴다 |
-| module.shared-lib.eager-invalidation | LIVE | true | P\* | shared-lib 링크는 이식됨(설계 17 §4.4), rebind가 남았다 |
+| module.shared-lib.eager-invalidation | LIVE | true | P | 바뀐·지워진 lib을 쓰는 module을 새 revision으로 재배포(설계 17 §4.4 「무효화」). `async-wasm`에서 bound |
 | gate.signature.required | LIVE | false → **Protrus true** | P (D1, non-parity 기본값) | false면 서명 검증을 건너뛴다 |
 | gate.signature.shared-lib-required | LIVE | false | P | shared-lib store의 서명 gate(설계 17 §4.4). 세 토폴로지에서 bound |
 | gate.signature.keys | LIVE | {} | P | trusted signers (live 교체) |
@@ -149,7 +149,7 @@
      인가하고, 거부되면 `PERMISSION_DENIED`(`action: CUSTOM`, `tool`)다. Java처럼 MCP가 켜져 있을 때만 보인다.
    - 세 `execution_mode` 모두 `/platform/config`를 마운트하고 부트스트랩 `config` map으로 레지스트리를 초기화한다.
    - bound key: `gate.approval.required`(세 토폴로지), `worker.container.auto-restart`(OCI),
-     `worker.db.allow-destroy`(DB provisioning이 있는 worker·OCI), `gate.signature.shared-lib-required`(세 토폴로지),
+     `worker.db.allow-destroy`(DB provisioning이 있는 worker·OCI), `gate.signature.shared-lib-required`(세 토폴로지), `module.shared-lib.eager-invalidation`(`async-wasm`),
      `mcp.strict-schema`(MCP가 켜졌을 때), `mcp.authorization.*` 세 목록(`mcp.authorization.resource`가 있을 때).
      기동 시 읽는 restart key: `mcp.enabled`, `mcp.stdio`, `module.shared-lib-store-dir`, `mcp.authorization.resource`.
    - audit: 적용된 batch마다 stderr에 `{"event":"protrus_config_changed","actor":…,"keys":[…]}`를 쓴다. actor는

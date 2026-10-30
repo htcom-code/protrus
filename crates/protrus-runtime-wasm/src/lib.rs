@@ -4,6 +4,7 @@ pub mod async_component_host;
 pub mod component_host;
 pub mod request_db;
 pub mod shared_lib;
+mod trap;
 pub mod stream;
 use protrus_artifact::SignedArtifact;
 use protrus_core::{ModuleId, ModuleRecord, Revision, RuntimeBackend, RuntimeError};

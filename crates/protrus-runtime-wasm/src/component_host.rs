@@ -809,7 +809,10 @@ fn invoke_component_http_traced_with_database(
     let method = request.method.clone();
     let path = request.path.clone();
     let started = Instant::now();
-    let result = invoke_component_http_with_cancellation_and_deadline(
+    let on_trap = |error: &wasmtime::Error| {
+        crate::trap::record_trap(trace.store, trace.record, trace.epoch_millis, error)
+    };
+    let result = invoke_component_http_observed(
         bytes,
         request,
         limits,
@@ -818,6 +821,7 @@ fn invoke_component_http_traced_with_database(
         deadline,
         database,
         shared_libs,
+        Some(&on_trap),
     );
     let trace_result = match &result {
         Ok(response) => Ok(response.status),
@@ -862,6 +866,33 @@ fn invoke_component_http_with_cancellation_and_deadline(
     database: Option<&DatabaseCapability>,
     shared_libs: &[LinkedSharedLib],
 ) -> Result<HttpResponse, String> {
+    invoke_component_http_observed(
+        bytes,
+        request,
+        limits,
+        fuel,
+        cancellation,
+        deadline,
+        database,
+        shared_libs,
+        None,
+    )
+}
+
+/// [`invoke_component_http_with_cancellation_and_deadline`] telling `on_trap` the error of a
+/// failed instantiation or call before it becomes text (design 17 §5).
+#[allow(clippy::too_many_arguments)] // The request, its limits, and each optional host capability.
+fn invoke_component_http_observed(
+    bytes: &[u8],
+    request: HttpRequest,
+    limits: HttpLimits,
+    fuel: u64,
+    cancellation: CancellationToken,
+    deadline: Option<Duration>,
+    database: Option<&DatabaseCapability>,
+    shared_libs: &[LinkedSharedLib],
+    on_trap: Option<&dyn Fn(&wasmtime::Error)>,
+) -> Result<HttpResponse, String> {
     if cancellation.is_cancelled() {
         return Err("invocation cancelled".into());
     }
@@ -877,6 +908,7 @@ fn invoke_component_http_with_cancellation_and_deadline(
     }
     let mut config = Config::new();
     config.wasm_component_model(true);
+    config.wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Enable);
     config.consume_fuel(true);
     config.epoch_interruption(true);
     let engine = Engine::new(&config).map_err(|error| error.to_string())?;
@@ -919,8 +951,14 @@ fn invoke_component_http_with_cancellation_and_deadline(
     store.set_fuel(fuel).map_err(|error| error.to_string())?;
     store.set_epoch_deadline(u64::MAX);
     link_shared_libs(&engine, &mut linker, &mut store, shared_libs)?;
-    let instance = bindings::Module::instantiate(&mut store, &component, &linker)
-        .map_err(|error| error.to_string())?;
+    let observe = |error: wasmtime::Error| {
+        if let Some(on_trap) = on_trap {
+            on_trap(&error);
+        }
+        error.to_string()
+    };
+    let instance =
+        bindings::Module::instantiate(&mut store, &component, &linker).map_err(observe)?;
     let completed = Arc::new(AtomicBool::new(false));
     let deadline_fired = Arc::new(AtomicBool::new(false));
     if let Some(deadline) = deadline {
@@ -952,7 +990,7 @@ fn invoke_component_http_with_cancellation_and_deadline(
         return Err("deadline exceeded".into());
     }
     let response = response
-        .map_err(|error| error.to_string())?
+        .map_err(observe)?
         .map_err(|error| format!("guest error: {error:?}"))?;
     if response.body.len() > limits.max_response_body {
         return Err("response body exceeds host limit".into());

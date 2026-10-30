@@ -226,13 +226,25 @@ async fn serve_async_wasm(
         deployment.traces.clone(),
         deployment.control_plane_source(),
     )?;
+    // Guest traps are captured in this process, so the debug surface is served here (design 17 §5).
+    let debug_enabled = registry
+        .get("mcp.debug.enabled")
+        .and_then(|entry| entry.value().as_bool())
+        .unwrap_or(false);
+    let debug = Arc::new(protrus_web::DebugSurface::new(
+        deployment.traces.traps().clone(),
+        debug_enabled,
+    ));
     let application = apply_identity(
         with_metadata(protrus_web::with_trace_surface(
             protrus_web::with_config(
                 protrus_web::with_shared_libs(
-                    deployment.router_with_authorizer(
-                        mcp.mount(&mut registry, |listener| deployment.add_change_listener(listener))?,
-                        authorizer.clone(),
+                    protrus_web::with_debug_surface(
+                        deployment.router_with_authorizer(
+                            mcp.mount(&mut registry, |listener| deployment.add_change_listener(listener))?,
+                            authorizer.clone(),
+                        ),
+                        debug,
                     ),
                     shared_libs,
                     authorizer.clone(),

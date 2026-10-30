@@ -74,6 +74,86 @@ pub struct TraceStore {
     enabled: AtomicBool,
     capacity: AtomicUsize,
     state: Mutex<TraceState>,
+    /// Guest traps of the modules whose requests this store records (design 17 §5).
+    traps: std::sync::Arc<TrapStore>,
+}
+
+/// One Wasm frame of a guest trap's backtrace, innermost first. `file` is the source file's name
+/// only (design 08: no build-machine paths), and `file`/`line` need DWARF in the module.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuestFrame {
+    pub index: usize,
+    /// The core module's name inside the component, when it has one.
+    pub module: Option<String>,
+    /// The function's name, or `func[<index>]` without a name section.
+    pub function: String,
+    /// Byte offset of the trapping instruction in the core module.
+    pub offset: Option<usize>,
+    pub file: Option<String>,
+    pub line: Option<u32>,
+}
+
+/// A guest trap as recorded: which module revision, when, the trap, and its frames.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuestTrap {
+    pub seq: u64,
+    pub module_id: String,
+    pub revision: u64,
+    pub epoch_millis: u64,
+    pub trap: String,
+    pub frames: Vec<GuestFrame>,
+}
+
+/// The guest traps recorded last, newest kept, at most `capacity` of them.
+pub struct TrapStore {
+    capacity: usize,
+    state: Mutex<(u64, VecDeque<GuestTrap>)>,
+}
+
+/// How many traps a host keeps across its modules.
+pub const TRAP_CAPACITY: usize = 256;
+
+impl TrapStore {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            state: Mutex::new((0, VecDeque::new())),
+        }
+    }
+
+    /// Records a trap, giving it the next sequence number; returns that number.
+    pub fn record(&self, mut trap: GuestTrap) -> u64 {
+        let mut state = self.state.lock().expect("trap store lock is not poisoned");
+        state.0 += 1;
+        trap.seq = state.0;
+        state.1.push_back(trap);
+        while state.1.len() > self.capacity {
+            state.1.pop_front();
+        }
+        state.0
+    }
+
+    /// The sequence number of the last trap recorded, 0 before any.
+    pub fn last_seq(&self) -> u64 {
+        self.state.lock().expect("trap store lock is not poisoned").0
+    }
+
+    /// Kept traps, newest first, of `module_id` (or every module), after sequence `after`, at
+    /// most `limit`.
+    pub fn recent(&self, module_id: Option<&str>, after: u64, limit: usize) -> Vec<GuestTrap> {
+        let state = self.state.lock().expect("trap store lock is not poisoned");
+        state
+            .1
+            .iter()
+            .rev()
+            .filter(|trap| trap.seq > after)
+            .filter(|trap| module_id.is_none_or(|id| trap.module_id == id))
+            .take(limit)
+            .cloned()
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -381,7 +461,13 @@ impl TraceStore {
                 next_seq: 0,
                 buffer: VecDeque::new(),
             }),
+            traps: std::sync::Arc::new(TrapStore::new(TRAP_CAPACITY)),
         }
+    }
+
+    /// The guest traps of the modules recorded here; the debug surface reads them.
+    pub fn traps(&self) -> &std::sync::Arc<TrapStore> {
+        &self.traps
     }
 
     pub fn record(&self, input: TraceInput) -> RequestTrace {

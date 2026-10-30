@@ -646,7 +646,7 @@ impl McpSessionStore {
 
 /// Every message of validating `instance` against `schema` (draft 2020-12, as Java's networknt
 /// validator), or the reason the schema itself does not compile.
-fn schema_violations(schema: &Value, instance: &Value) -> Vec<String> {
+pub(super) fn schema_violations(schema: &Value, instance: &Value) -> Vec<String> {
     match jsonschema::draft202012::new(schema) {
         Ok(validator) => validator
             .iter_errors(instance)

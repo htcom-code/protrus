@@ -145,7 +145,7 @@
 1. **등록부와 REST.** `protrus-config` crate(64 key, 원자 apply, masking)와 `GET/PATCH /platform/config`.
 2. **host 연결과 MCP.**
    - MCP `config.list`·`config.get`·`config.set`: 이름, schema, 요약 문구, 오류 결과(`[CODE]` 접두 text와 RFC 9457
-     problem `structuredContent`, abort 시 `outcomes` 확장)가 Java와 같다. set은 `ControlAction::Configure`로
+     problem을 result `_meta["org.htcom.protean/problem"]`에, abort 시 `outcomes` 확장)가 Java와 같다. set은 `ControlAction::Configure`로
      인가하고, 거부되면 `PERMISSION_DENIED`(`action: CUSTOM`, `tool`)다. Java처럼 MCP가 켜져 있을 때만 보인다.
    - 세 `execution_mode` 모두 `/platform/config`를 마운트하고 부트스트랩 `config` map으로 레지스트리를 초기화한다.
    - bound key: `gate.approval.required`(세 토폴로지), `worker.container.auto-restart`(OCI),

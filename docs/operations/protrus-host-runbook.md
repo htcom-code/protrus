@@ -38,6 +38,11 @@ cargo run -p protrus-host --bin protrus-host -- \
 curl --fail http://127.0.0.1:8088/platform/modules
 ```
 
+Once the listener is bound, the host writes a `protrus_host_listening` event
+with the bound `address` to stderr (stdout stays free for MCP stdio). With
+port `0` the operating system picks the port, and this event is how to find
+it.
+
 Deploy only through the established signed `/platform/modules` workflow.
 After an active deployment, confirm that Docker shows a worker and its
 associated gateway pair, while only the gateway has a host-loopback published

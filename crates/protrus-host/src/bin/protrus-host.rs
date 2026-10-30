@@ -341,18 +341,32 @@ async fn serve(
     if mcp.stdio {
         return serve_stdio(application, listen_address).await;
     }
-    let listener = tokio::net::TcpListener::bind(listen_address).await?;
+    let listener = bind(listen_address).await?;
     axum::serve(listener, application)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
 }
 
+/// Binds the HTTP listener and reports the bound address on stderr (stdout carries MCP stdio),
+/// so a host started on port 0 can be found.
+async fn bind(listen_address: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    let listener = tokio::net::TcpListener::bind(listen_address).await?;
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "event": "protrus_host_listening",
+            "address": listener.local_addr()?.to_string(),
+        })
+    );
+    Ok(listener)
+}
+
 async fn serve_stdio(
     application: axum::Router,
     listen_address: SocketAddr,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let listener = tokio::net::TcpListener::bind(listen_address).await?;
+    let listener = bind(listen_address).await?;
     let http_application = application.clone();
     let http_server = tokio::spawn(async move { axum::serve(listener, http_application).await });
     let (sender, mut receiver) = tokio::sync::mpsc::channel::<String>(8);

@@ -54,7 +54,7 @@
 |---|---|---|---|---|
 | gate.tests-enabled | LIVE | true | P\* | test gate |
 | gate.review-enabled | LIVE | true | P (D1/D4) | false면 capability policy gate를 건너뛴다 |
-| module.shared-lib.eager-invalidation | LIVE | true | P\* | LIBRARY linking |
+| module.shared-lib.eager-invalidation | LIVE | true | P\* | shared-lib 링크는 이식됨(설계 17 §4.4), rebind가 남았다 |
 | gate.signature.required | LIVE | false → **Protrus true** | P (D1, non-parity 기본값) | false면 서명 검증을 건너뛴다 |
 | gate.signature.shared-lib-required | LIVE | false | P | shared-lib store의 서명 gate(설계 17 §4.4). 세 토폴로지에서 bound |
 | gate.signature.keys | LIVE | {} | P | trusted signers (live 교체) |

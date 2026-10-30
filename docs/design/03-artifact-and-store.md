@@ -45,12 +45,17 @@ Manifest는 UTF-8 JSON object다. JSON은 control plane과 MCP에서 다루기 �
     "routes": [{ "method": "GET", "path": "/hello" }],
     "runtime": { "preferred": "in-process" },
     "capabilities": ["config.read", "trace.write"],
-    "dependencies": [{ "name": "acme.types", "digest": "sha256:..." }],
+    "dependencies": [{ "name": "acme.types" }],
     "verification": { "live": [{ "method": "GET", "path": "/hello", "expectStatus": 200 }] }
   },
   "signer": { "keyId": "dev-1", "algorithm": "ed25519" }
 }
 ```
+
+`dependencies`는 shared lib 이름만 서명한다(2026-10-30 변경, 원안은 `{name, digest}`). 서버가 배포 때 store의
+현재 bytes digest로 고정해 `dependency_generations`에 기록한다(설계 17 §4.4 「링크」). digest를 서명하면 lib 교체마다
+module을 다시 서명해야 하고 Protean처럼 현재 lib에 다시 묶일 수 없기 때문이다. Protrus `ManifestV1`에서는 최상위
+`dependencies` 필드다.
 
 `metadata.id`는 ASCII lowercase, digit, `-`로 제한하고 빈 문자열·경로 구분자·`..`을 거부한다.
 `version`은 opaque display string이 아니라 SemVer v2로 파싱한다. route path는 `/`로 시작하는

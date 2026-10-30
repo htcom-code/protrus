@@ -217,7 +217,7 @@ async fn serve_async_wasm(
     let shared_libs =
         SharedLibStore::from_registry(&registry, &config.state_root, config.trusted_signers()?)?;
     shared_libs.bind_config(&mut registry)?;
-    let deployment = AsyncWasmDeployment::from_config(config)?;
+    let deployment = AsyncWasmDeployment::from_config_with_shared_libs(config, Some(shared_libs.clone()))?;
     deployment.bind_config(&mut registry)?;
     let traces = protrus_host::trace_surface(
         &mut registry,

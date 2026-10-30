@@ -11,6 +11,7 @@ use std::sync::{
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use std::time::Instant;
+use crate::shared_lib::{LinkedSharedLib, link_shared_libs};
 use wasmtime::component::{Component, HasSelf, Linker, Resource};
 use wasmtime::{Config, Engine, Store};
 
@@ -273,6 +274,7 @@ pub struct ComponentInvocation {
     pub deadline: Duration,
     traces: Arc<TraceStore>,
     database: Option<DatabaseCapability>,
+    shared_libs: Vec<LinkedSharedLib>,
 }
 
 /// Immutable lookup table shared with a route snapshot. Keys include revision so an old request
@@ -392,11 +394,18 @@ impl ComponentInvocation {
             deadline,
             traces,
             database: None,
+            shared_libs: Vec::new(),
         }
     }
 
     pub fn with_database(mut self, database: DatabaseCapability) -> Self {
         self.database = Some(database);
+        self
+    }
+
+    /// Links `shared_libs`, in order, into every invocation of this revision.
+    pub fn with_shared_libs(mut self, shared_libs: Vec<LinkedSharedLib>) -> Self {
+        self.shared_libs = shared_libs;
         self
     }
 
@@ -414,6 +423,7 @@ impl ComponentInvocation {
             CancellationToken::default(),
             Some(self.deadline),
             self.database.as_ref(),
+            &self.shared_libs,
             ComponentTraceContext {
                 store: &self.traces,
                 record: &self.record,
@@ -733,6 +743,7 @@ pub fn invoke_component_http_with_cancellation(
         cancellation,
         None,
         None,
+        &[],
     )
 }
 
@@ -754,6 +765,7 @@ pub fn invoke_component_http_with_deadline(
         cancellation,
         Some(deadline),
         None,
+        &[],
     )
 }
 
@@ -777,6 +789,7 @@ pub fn invoke_component_http_traced(
         cancellation,
         deadline,
         None,
+        &[],
         trace,
     )
 }
@@ -790,6 +803,7 @@ fn invoke_component_http_traced_with_database(
     cancellation: CancellationToken,
     deadline: Option<Duration>,
     database: Option<&DatabaseCapability>,
+    shared_libs: &[LinkedSharedLib],
     trace: ComponentTraceContext<'_>,
 ) -> Result<HttpResponse, String> {
     let method = request.method.clone();
@@ -803,6 +817,7 @@ fn invoke_component_http_traced_with_database(
         cancellation,
         deadline,
         database,
+        shared_libs,
     );
     let trace_result = match &result {
         Ok(response) => Ok(response.status),
@@ -836,6 +851,7 @@ fn component_runtime_error(message: &str) -> RuntimeError {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // The request, its limits, and each optional host capability.
 fn invoke_component_http_with_cancellation_and_deadline(
     bytes: &[u8],
     request: HttpRequest,
@@ -844,6 +860,7 @@ fn invoke_component_http_with_cancellation_and_deadline(
     cancellation: CancellationToken,
     deadline: Option<Duration>,
     database: Option<&DatabaseCapability>,
+    shared_libs: &[LinkedSharedLib],
 ) -> Result<HttpResponse, String> {
     if cancellation.is_cancelled() {
         return Err("invocation cancelled".into());
@@ -901,6 +918,7 @@ fn invoke_component_http_with_cancellation_and_deadline(
     let mut store = Store::new(&engine, host);
     store.set_fuel(fuel).map_err(|error| error.to_string())?;
     store.set_epoch_deadline(u64::MAX);
+    link_shared_libs(&engine, &mut linker, &mut store, shared_libs)?;
     let instance = bindings::Module::instantiate(&mut store, &component, &linker)
         .map_err(|error| error.to_string())?;
     let completed = Arc::new(AtomicBool::new(false));
@@ -1276,6 +1294,7 @@ mod tests {
                 scope: None,
                 routes: vec![],
                 capabilities: vec![],
+                dependencies: Vec::new(),
             },
             files: BTreeMap::from([("component.wasm".into(), vec![0, 97, 115, 109])]),
         };
@@ -1502,6 +1521,7 @@ mod tests {
                 scope: None,
                 routes: vec![],
                 capabilities: vec![],
+                dependencies: Vec::new(),
             },
             files: BTreeMap::from([("component.wasm".into(), vec![0, 97, 115, 109])]),
         };

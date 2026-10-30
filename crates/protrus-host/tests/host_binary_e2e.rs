@@ -61,6 +61,7 @@ fn host_binary_defaults_to_oci_and_binds_its_listener_without_launching_a_worker
                 scope: None,
                 routes: vec![],
                 capabilities: vec![],
+                dependencies: Vec::new(),
             },
             files: BTreeMap::from([(
                 "gateway-image.digest".into(),

@@ -265,6 +265,7 @@ struct AsyncWasmActivation {
     module_scopes: BTreeMap<String, BTreeSet<String>>,
     executor: Option<Arc<dyn AsyncDbExecutor>>,
     stream_bridges: AsyncStreamBridgeRegistry,
+    shared_libs: Option<Arc<shared_lib::SharedLibStore>>,
 }
 
 impl protrus_gate::DataPlaneActivation for AsyncWasmActivation {
@@ -274,10 +275,18 @@ impl protrus_gate::DataPlaneActivation for AsyncWasmActivation {
             .files
             .get("component.wasm")
             .ok_or_else(|| "signed artifact is missing component.wasm".to_owned())?;
+        let shared_libs = match &self.shared_libs {
+            Some(store) => store.linked_libs(&record.dependency_generations)?,
+            None => Vec::new(),
+        };
         match artifact.bundle.manifest.component_abi_version {
-            1 => protrus_runtime_wasm::async_component_host::preflight_async_component(component)?,
-            2 => protrus_runtime_wasm::async_component_host::preflight_http_stream_component(
+            1 => protrus_runtime_wasm::async_component_host::preflight_async_component_linked(
                 component,
+                &shared_libs,
+            )?,
+            2 => protrus_runtime_wasm::async_component_host::preflight_http_stream_component_linked(
+                component,
+                &shared_libs,
             )?,
             version => return Err(format!("unsupported component ABI version {version}")),
         }
@@ -329,6 +338,7 @@ impl protrus_gate::DataPlaneActivation for AsyncWasmActivation {
                 self.traces.clone(),
                 database,
                 self.stream_bridges.clone(),
+                shared_libs,
             )
             .map(|_| ())
     }
@@ -374,6 +384,15 @@ pub struct AsyncWasmDeployment {
 
 impl AsyncWasmDeployment {
     pub fn from_config(config: AsyncWasmBootstrapConfig) -> Result<Self, String> {
+        Self::from_config_with_shared_libs(config, None)
+    }
+
+    /// `from_config` whose modules link the shared libs they declare from `shared_libs`
+    /// (design 17 §4.4). Without a store, a module that declares a lib does not deploy.
+    pub fn from_config_with_shared_libs(
+        config: AsyncWasmBootstrapConfig,
+        shared_libs: Option<Arc<shared_lib::SharedLibStore>>,
+    ) -> Result<Self, String> {
         config.validate()?;
         let trusted_signers = config.trusted_signers()?;
         let pools = config
@@ -401,23 +420,26 @@ impl AsyncWasmDeployment {
             module_scopes: config.module_db_scopes,
             executor,
             stream_bridges: stream_bridges.clone(),
+            shared_libs: shared_libs.clone(),
         });
         let routes = Arc::new(RouteRegistry::default());
         let gates = GatePipeline::new(vec![
             Arc::new(SignatureGate::new(trusted_signers)),
             Arc::new(CapabilityPolicyGate::new(config.allowed_capabilities)),
         ]);
-        let service = Arc::new(
-            DeploymentService::new_with_dependencies_and_artifacts(
-                FsModuleStore::new(config.state_root),
-                AsyncWasmRuntimeBackend,
-                routes,
-                gates,
-                Arc::new(DependencyRegistry::default()),
-                Arc::new(FsArtifactRepository::new(config.artifact_root)),
-            )
-            .with_data_plane_activation(activation),
-        );
+        let service = DeploymentService::new_with_dependencies_and_artifacts(
+            FsModuleStore::new(config.state_root),
+            AsyncWasmRuntimeBackend,
+            routes,
+            gates,
+            Arc::new(DependencyRegistry::default()),
+            Arc::new(FsArtifactRepository::new(config.artifact_root)),
+        )
+        .with_data_plane_activation(activation);
+        let service = Arc::new(match shared_libs {
+            Some(catalog) => service.with_shared_lib_catalog(catalog),
+            None => service,
+        });
         startup_reconcile(&service)
             .map_err(|error| format!("async Wasm startup reconcile failed: {error}"))?;
         Ok(Self {
@@ -2686,6 +2708,7 @@ mod tests {
                     scope: None,
                     routes: vec![],
                     capabilities: vec![],
+                    dependencies: Vec::new(),
                 },
                 files: BTreeMap::from([("module/component.wasm".into(), vec![1, 2, 3])]),
             },
@@ -2724,6 +2747,7 @@ mod tests {
                     scope: None,
                     routes: vec![],
                     capabilities: vec![],
+                    dependencies: Vec::new(),
                 },
                 files: BTreeMap::from([(
                     "gateway-image.digest".into(),
@@ -2832,6 +2856,7 @@ mod tests {
                     scope: None,
                     routes: vec![],
                     capabilities: vec!["observe".into()],
+                    dependencies: Vec::new(),
                 },
                 files: BTreeMap::from([("component.wasm".into(), vec![0])]),
             },
@@ -2883,6 +2908,7 @@ mod tests {
                     scope: None,
                     routes: vec![],
                     capabilities: vec!["observe".into()],
+                    dependencies: Vec::new(),
                 },
                 files: BTreeMap::from([("component.wasm".into(), vec![0])]),
             },
@@ -2932,6 +2958,7 @@ mod tests {
                     scope: None,
                     routes: vec![],
                     capabilities: vec![],
+                    dependencies: Vec::new(),
                 },
                 files: BTreeMap::from([(
                     "gateway-image.digest".into(),
@@ -2978,6 +3005,7 @@ mod tests {
                     scope: None,
                     routes: vec![],
                     capabilities: vec![],
+                    dependencies: Vec::new(),
                 },
                 files: BTreeMap::from([(
                     "gateway-image.digest".into(),

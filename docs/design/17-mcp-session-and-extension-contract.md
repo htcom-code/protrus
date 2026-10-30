@@ -229,13 +229,45 @@ trace surface가 붙었을 때만(`with_trace_surface`) `tools/list`에 넣는�
 
 | Java | Rust | 사용자 영향 | 검증 |
 | --- | --- | --- | --- |
-| lib은 native jar이고 generation이 parent-tier ClassLoader가 된다. `SharedLibInvalidator`가 바뀐 jar를 쓴 module을 rebind한다 | lib은 이름·버전이 붙은 bytes(Wasm component 등)이고 generation은 store의 관측 버전일 뿐이다. 아직 module에 link하지 않는다(LIBRARY linking, 설계 30 P\*). `module.shared-lib.eager-invalidation`은 pending으로 남는다 | 올린 lib을 module이 쓰지 못한다. store·generation·서명 계약은 그대로 쓸 수 있다 | `deploy_persists_and_advances_the_generation` |
+| lib은 native jar이고 generation이 parent-tier ClassLoader가 된다. 모든 module이 모든 jar를 보고, 실제 사용은 javac 파일 접근으로 관측한다 | lib은 interface를 export하는 Wasm component이고, module은 서명된 manifest에 쓸 lib을 이름으로 선언한다. 아래 「링크」 절 | lib을 쓰려면 manifest `dependencies`에 이름을 적어야 한다. 선언하지 않은 lib은 보이지 않는다 | `a_declared_shared_lib_is_bound_at_deploy_and_linked_into_each_request` |
+| `SharedLibInvalidator`가 바뀌거나 지워진 jar를 쓴 module을 rebind한다(`module.shared-lib.eager-invalidation`) | 아직 rebind하지 않는다. module은 배포 때 고정한 bytes를 계속 쓴다. eager-invalidation은 pending(3b-2에서 bind) | lib을 바꿔도 다음 배포까지 기존 module은 옛 lib을 쓴다 | — |
 | `module.shared-lib-dir` seed jar가 모든 generation에 합쳐진다 | seed가 없다(그 key는 JVM 전용 X) | generation의 활성 집합은 store뿐이다 | — |
 | store가 bundle의 lib을 하나씩 저장하다 뒤 lib에서 실패하면 앞 lib만 남는다(generation은 그대로) | bundle 전체를 검사한 뒤에만 쓴다 | 거부된 bundle은 store를 바꾸지 않는다 | `malformed_input_is_rejected_and_a_rejected_bundle_writes_nothing` |
 | 신뢰 key는 `gate.signature.keys`(Base64 X.509) | host 부트스트랩 `trusted_signers_hex`(module 배포와 같은 trust store). 서명 형식(Base64 64-byte Ed25519)은 같다 | key 등록 위치만 다르다 | `signature_gate_is_off_by_default_and_verifies_when_required` |
 | 빈 `module.shared-lib-store-dir`는 `java.io.tmpdir/protean-shared-libs` | `<state_root>/shared-libs` | host 상태가 한 root 아래에 남고 host끼리 섞이지 않는다 | `shared_lib_store_is_mounted_and_its_signature_switch_is_live` |
 | controller에 권한 검사가 없다 | REST 변경(deploy·remove)도 authorizer를 거친다(scope와 같다) | 거부되면 403 `FORBIDDEN` | `shared_lib_rest_changes_are_authorized_and_reads_are_not` |
 | multipart 누락은 Spring 기본 오류 JSON, 크기 한도는 Spring 기본(file 1MB, request 10MB) | 같은 문구의 `INVALID_ARGUMENT` problem, request 한도 10 MiB(file 한도 없음) | 오류가 problem 형식이다 | `shared_lib_rest_follows_protean_shared_lib_admin` |
+
+#### 링크
+
+Java는 store의 모든 jar를 한 generation의 parent-tier ClassLoader로 묶어 모든 module에 주고, 매 (재)컴파일이 현재
+generation에 묶인다. Wasm component는 import를 이름과 타입으로 선언하므로 Protrus는 lib을 **interface를 export하는
+component**로 두고 module의 같은 이름 import에 연결한다(사용자 결정 2026-10-30).
+
+- **선언**: 서명된 `ManifestV1.dependencies: [{name}]`(store lib 이름, 링크 순서). 비어 있으면 직렬화하지 않아 기존
+  artifact digest가 바뀌지 않는다. 설계 03의 `{name, digest}` 원안은 **이름만**으로 바꿨다 — digest를 서명하면 lib을
+  바꿀 때마다 module을 다시 서명해야 하고, Java처럼 store의 현재 lib에 묶이는 동작(그리고 3b-2의 eager rebind)이 불가능하다.
+- **고정**: 배포(설치·갱신·rollback·reconcile, 승인은 pending 때 고정한 값) 때 서버가 선언된 이름마다 store의 현재
+  bytes를 `shared-lib:<name>@<sha256>` generation으로 `dependency_generations`에 넣는다. 호출자가 record에 넣은 shared-lib
+  generation은 버린다(서버 소유). store에 없으면 `dependency resolution failure: shared lib not found: <name>`, lib을 링크하지
+  않는 배포(store 없는 embedder·worker·OCI — 3b-3 전)는 `shared lib <name> cannot be linked: this deployment links no shared
+  libs`로 거부한다. Java는 없는 class가 컴파일 실패로 gate에서 떨어진다.
+- **보관**: store는 bytes를 `blobs/<sha256>`에도 둔다. 교체·삭제해도 blob은 남아 옛 generation에 묶인 module이 계속
+  링크한다(정리는 3b-2의 GC). 링크할 때 bytes가 digest와 다르면 거부한다.
+- **검사(배포 시)**: lib을 선언 순서대로 컴파일하고, 각 lib의 import가 host interface와 앞선 lib으로 채워지는지,
+  export interface가 `protrus:` 이름공간이 아닌지, 두 lib이 같은 interface를 export하지 않는지, resource를 주고받지
+  않는지 본다. 그다음 module이 lib에서 가져오는 함수마다 lib export와 **타입이 구조적으로 같은지** 비교한다(전달 함수는
+  동적이라 wasmtime이 instantiate 때 검사하지 않는다). 실패하면 그 revision이 거부되고 옛 revision이 계속 서비스한다.
+- **실행(요청마다)**: module과 같은 store에서 lib을 먼저 instantiate하고, export 함수를 linker에 같은 interface 이름으로
+  전달(`call` + `post_return`)한 뒤 module을 instantiate한다. lib은 module의 store·fuel·deadline·host capability를 함께 쓴다
+  (jar가 module ClassLoader 안에서 도는 것과 같다). async(`async-wasm` 토폴로지)와 sync(`ComponentInvocation::with_shared_libs`)
+  모두 지원한다. core-module `WasmBackend`는 링크하지 않는다(non-parity, core module은 이름 있는 interface가 없다).
+
+| Java | Rust | 사용자 영향 | 검증 |
+| --- | --- | --- | --- |
+| 모든 jar가 모든 module에 보인다 | 선언한 lib만 링크한다 | manifest에 이름을 적는다 | `preflight_rejects_a_missing_lib_a_type_mismatch_and_a_host_namespace_export` |
+| class 공유(객체 전달 포함) | 값 타입만 주고받는다. resource를 쓰는 lib은 거부한다 | lib API를 값 타입으로 설계한다 | 같은 테스트 |
+| worker·container도 store를 받는다(`WorkerSharedLibPropagator`) | 3b-3 전에는 `async-wasm`만 링크한다 | worker·OCI 모드에서 lib을 선언한 module은 배포되지 않는다 | — |
 
 ### 4.5 아직 구현하지 않은 Java 도구
 

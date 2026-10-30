@@ -146,7 +146,18 @@ the next generation id. Libs are kept under `module.shared-lib-store-dir`,
 or `<state_root>/shared-libs` when that key is empty, and are restored at
 startup. With `gate.signature.shared-lib-required: true` (a live key) every
 lib needs a Base64 Ed25519 signature over its bytes from a key in
-`trusted_signers_hex`. Protrus does not link a stored lib into modules yet.
+`trusted_signers_hex`.
+
+A module links a stored lib by naming it in its signed manifest,
+`"dependencies": [{"name": "math"}]`. The lib is a Wasm component; each
+interface it exports satisfies the module's import of the same name. At deploy
+the host binds the name to the lib's current bytes and records them in the
+module's `dependencyGenerations` as `shared-lib:<name>@<sha256>`. A lib that is
+not stored, does not compile, or does not match what the module imports fails
+the deploy while the previous revision keeps serving. A replaced or removed lib
+does not affect modules already bound to it until they are redeployed. Only the
+`async-wasm` execution mode links libs so far; in `worker` and `oci` a module
+that declares one does not deploy.
 
 The scope tools and `/platform/scopes` manage DB scopes when the bootstrap
 has `database_provisioning` (Protrus's auto-provision; design 29). The REST

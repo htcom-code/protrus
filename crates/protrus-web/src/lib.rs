@@ -4086,6 +4086,7 @@ mod tests {
                         scope: None,
                         routes: vec![],
                         capabilities: vec![],
+                        dependencies: Vec::new(),
                     },
                     files: BTreeMap::from([("component.wasm".into(), vec![0])]),
                 },
@@ -4946,6 +4947,7 @@ mod tests {
                 scope: None,
                 routes: vec![],
                 capabilities: vec![],
+                dependencies: Vec::new(),
             },
             files: BTreeMap::from([("component.wasm".into(), vec![0, 97, 115, 109])]),
         };
@@ -4998,6 +5000,7 @@ mod tests {
                 scope: None,
                 routes: vec![],
                 capabilities: vec![],
+                dependencies: Vec::new(),
             },
             files: BTreeMap::from([("component.wasm".into(), bytes)]),
         };
@@ -5259,6 +5262,7 @@ mod tests {
                     scope: None,
                     routes: vec![],
                     capabilities: vec![],
+                    dependencies: Vec::new(),
                 },
                 files: BTreeMap::from([("component.wasm".into(), bytes.clone())]),
             },
@@ -5451,6 +5455,7 @@ mod tests {
                 scope: None,
                 routes: vec![],
                 capabilities: vec![],
+                dependencies: Vec::new(),
             },
             files: BTreeMap::from([("component.wasm".into(), vec![0, 97, 115, 109])]),
         };
@@ -5493,6 +5498,7 @@ mod tests {
                 scope: None,
                 routes: vec![],
                 capabilities: vec![],
+                dependencies: Vec::new(),
             },
             files: BTreeMap::from([("component.wasm".into(), vec![0, 97, 115, 110])]),
         };

@@ -3,10 +3,14 @@
 //!
 //! A lib is keyed by name, one active version per name. Each store-changing deploy or remove
 //! publishes the next generation id; a deploy whose every lib already matches the store publishes
-//! none. Nothing links a generation into a module yet (LIBRARY linking), so the generation is the
-//! store's observable version only.
+//! none. A module that declares a lib binds, at deploy, to the lib's current bytes as
+//! `shared-lib:<name>@<sha256>` ([`SharedLibCatalog`]); the bytes are also kept under
+//! `blobs/<sha256>`, so a module bound to an earlier version still links it after a replacement.
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use protrus_core::GenerationId;
+use protrus_gate::SharedLibCatalog;
+use protrus_runtime_wasm::shared_lib::LinkedSharedLib;
 use protrus_web::{IncomingLib, SharedLibError, SharedLibSource, SharedLibsView, StoredLib};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -83,6 +87,7 @@ impl SharedLibStore {
                         )
                     })?;
             if is_safe(&lib.name) && lib_file(&directory, &lib.name).is_file() {
+                ensure_blob(&directory, &lib)?;
                 live.push(lib);
             } else {
                 eprintln!(
@@ -204,10 +209,11 @@ impl SharedLibStore {
                 lib.name
             ))
         };
-        fs::create_dir_all(&self.directory).map_err(failed)?;
+        fs::create_dir_all(self.directory.join("blobs")).map_err(failed)?;
         let metadata = serde_json::to_vec_pretty(lib)
             .map_err(|error| SharedLibError::Internal(error.to_string()))?;
         for (target, contents) in [
+            (blob_file(&self.directory, &lib.sha256), bytes),
             (lib_file(&self.directory, &lib.name), bytes),
             (
                 metadata_file(&self.directory, &lib.name),
@@ -235,6 +241,54 @@ impl SharedLibStore {
         self.state
             .lock()
             .expect("shared-lib store lock is not poisoned")
+    }
+}
+
+fn blob_file(directory: &Path, sha256: &str) -> PathBuf {
+    directory.join("blobs").join(sha256)
+}
+
+/// A store written before blobs existed has only `<name>.lib`; copy it under its digest.
+fn ensure_blob(directory: &Path, lib: &StoredLib) -> Result<(), String> {
+    let blob = blob_file(directory, &lib.sha256);
+    if blob.is_file() {
+        return Ok(());
+    }
+    let failed = |error: std::io::Error| format!("failed to keep shared lib {}: {error}", lib.name);
+    fs::create_dir_all(directory.join("blobs")).map_err(failed)?;
+    fs::copy(lib_file(directory, &lib.name), blob).map_err(failed)?;
+    Ok(())
+}
+
+impl SharedLibStore {
+    /// The bytes of each shared-lib generation in `generations`, in order, for linking; other
+    /// generations are skipped. The bytes must still hash to the generation's digest.
+    pub fn linked_libs(&self, generations: &[GenerationId]) -> Result<Vec<LinkedSharedLib>, String> {
+        generations
+            .iter()
+            .filter_map(GenerationId::as_shared_lib)
+            .map(|(name, sha256)| {
+                let bytes = fs::read(blob_file(&self.directory, sha256))
+                    .map_err(|error| format!("shared lib {name}@{sha256} is not stored: {error}"))?;
+                if sha256_hex(&bytes) != sha256 {
+                    return Err(format!("shared lib {name}@{sha256} does not match its digest"));
+                }
+                Ok(LinkedSharedLib {
+                    name: name.to_owned(),
+                    bytes: bytes.into(),
+                })
+            })
+            .collect()
+    }
+}
+
+impl SharedLibCatalog for SharedLibStore {
+    fn current(&self, name: &str) -> Option<GenerationId> {
+        self.lock()
+            .live
+            .iter()
+            .find(|lib| lib.name == name)
+            .map(|lib| GenerationId::shared_lib(&lib.name, &lib.sha256))
     }
 }
 
@@ -316,7 +370,7 @@ impl SharedLibSource for SharedLibStore {
         Ok(state.generation)
     }
 
-    /// Future generations only: nothing in Protrus holds an earlier generation yet.
+    /// The lib leaves the store; its blob stays for modules still bound to it.
     fn remove(&self, name: &str) -> Result<u64, SharedLibError> {
         let mut state = self.lock();
         let index = state
@@ -558,5 +612,40 @@ mod tests {
             Some("k1")
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_bound_generation_keeps_its_bytes_after_a_replacement_or_removal() {
+        let dir = directory("blobs");
+        let store = SharedLibStore::open(&dir, BTreeMap::new()).unwrap();
+        store.deploy(vec![lib("acme", "1", b"A")]).unwrap();
+        let first = store.current("acme").unwrap();
+        assert_eq!(first, GenerationId::shared_lib("acme", &sha256_hex(b"A")));
+        store.deploy(vec![lib("acme", "2", b"B")]).unwrap();
+        let second = store.current("acme").unwrap();
+        assert_ne!(first, second);
+        store.remove("acme").unwrap();
+        assert_eq!(store.current("acme"), None);
+        let linked = store
+            .linked_libs(&[first.clone(), GenerationId("module:other".into()), second])
+            .unwrap();
+        let bytes: Vec<_> = linked.iter().map(|lib| (lib.name.as_str(), &*lib.bytes)).collect();
+        assert_eq!(bytes, vec![("acme", &b"A"[..]), ("acme", &b"B"[..])]);
+
+        // A blob whose bytes no longer hash to the generation is refused.
+        fs::write(blob_file(&dir, &sha256_hex(b"A")), b"tampered").unwrap();
+        let error = store.linked_libs(&[first]).unwrap_err();
+        assert_eq!(error, format!("shared lib acme@{} does not match its digest", sha256_hex(b"A")));
+
+        // A store written before blobs gets one at open.
+        let legacy = directory("legacy");
+        let old = SharedLibStore::open(&legacy, BTreeMap::new()).unwrap();
+        old.deploy(vec![lib("acme", "1", b"A")]).unwrap();
+        fs::remove_dir_all(legacy.join("blobs")).unwrap();
+        let reopened = SharedLibStore::open(&legacy, BTreeMap::new()).unwrap();
+        let current = reopened.current("acme").unwrap();
+        assert_eq!(&*reopened.linked_libs(&[current]).unwrap()[0].bytes, b"A");
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(legacy);
     }
 }

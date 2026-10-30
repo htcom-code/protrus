@@ -22,7 +22,7 @@
 | worker pool/supervision/reaper | 이식 | 05 | M4 |
 | worker→host RPC bridge | 대체(기본 왕복) | 07 | P4 private frame/registry; P7 stream ABI |
 | reverse proxy routing | 이식 | 04, 05 | M3/M4 |
-| shared-lib generation/invalidation | 이식(ABI로 대체) | 00, 01, 04, 07, 17 §4.4 | M2/M5. store·REST·MCP·서명 gate는 이식됨, link·invalidation은 LIBRARY linking 후속 |
+| shared-lib generation/invalidation | 이식(ABI로 대체) | 00, 01, 04, 07, 17 §4.4 | M2/M5. store·REST·MCP·서명 gate 이식, 선언 lib의 component 링크는 async-wasm에 이식(17 §4.4 「링크」), invalidation·worker/OCI는 후속 |
 | LIBRARY module typed sharing | 대체 | 01, 07 | WIT package/interface version |
 | DB scopes/auto provisioning | 이식 | 09 | M5 (P4 matrix required) |
 | DB dialect SPI | 이식 | 09, 11 | optional provisioner crate |

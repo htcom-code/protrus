@@ -715,6 +715,9 @@ pub struct VerifiedOciLaunchPolicy {
     pub control_secret: Arc<dyn ControlSecretSource>,
     pub database_credentials: Option<Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>,
     pub container_db_host: String,
+    /// The shared-lib store whose blobs a container reads its declared libs from (design 17
+    /// §4.4). Without it, a module that declares a lib does not deploy.
+    pub shared_libs: Option<Arc<shared_lib::SharedLibStore>>,
 }
 
 impl OciLaunchResolver for VerifiedOciLaunchPolicy {
@@ -778,6 +781,7 @@ impl OciLaunchResolver for VerifiedOciLaunchPolicy {
         if secret.is_empty() {
             return Err("OCI control secret is empty".into());
         }
+        let shared_lib_directory = shared_lib_directory(self.shared_libs.as_deref(), record)?;
         let artifact_directory = self.materializer.materialize(&digest, &signed)?;
         let database_credential_file = match &self.database_credentials {
             Some(credentials) => Some(
@@ -802,6 +806,7 @@ impl OciLaunchResolver for VerifiedOciLaunchPolicy {
                 control_secret_file: Some(self.control_secret_file.clone()),
                 database_scope: record.scope.clone(),
                 database_credential_file,
+                shared_lib_directory,
                 profile: self.security_profile.clone(),
                 worker_expectation: WorkerExpectation {
                     protocol_version: PROTOCOL_VERSION,
@@ -952,6 +957,7 @@ impl DockerOciBootstrap {
                 .as_ref()
                 .map(|database| database.container_db_host.clone())
                 .unwrap_or_else(default_container_db_host),
+            shared_libs: None,
         };
         Ok(Self {
             module_store: FsModuleStore::new(config.state_root),
@@ -971,6 +977,7 @@ impl DockerOciBootstrap {
         let worker_proxy = Arc::new(WorkerHttpProxy::default());
         let engine = self.engine.clone();
         let database_credentials = self.resolver.database_credentials.clone();
+        let shared_libs = self.resolver.shared_libs.clone();
         let factory = Arc::new(
             OciRuntimeFactory::new(self.engine, self.resolver)
                 .with_data_plane(worker_proxy.clone(), max_response_body),
@@ -979,14 +986,22 @@ impl DockerOciBootstrap {
             Arc::new(SignatureGate::new(self.trusted_signers)),
             Arc::new(CapabilityPolicyGate::new(self.allowed_capabilities)),
         ]);
-        let service = Arc::new(DeploymentService::new_with_dependencies_and_artifacts(
+        let service = DeploymentService::new_with_dependencies_and_artifacts(
             self.module_store,
             factory.clone(),
             router.clone(),
             gates,
             Arc::new(DependencyRegistry::default()),
             self.artifacts,
-        ));
+        );
+        let service = Arc::new(match &shared_libs {
+            Some(catalog) => service.with_shared_lib_catalog(catalog.clone()),
+            None => service,
+        });
+        if let Some(store) = &shared_libs {
+            invalidate_on_shared_lib_change(&service, store);
+            collect_shared_lib_garbage(&service, store);
+        }
         DockerOciDeployment {
             service,
             factory,
@@ -1180,6 +1195,26 @@ pub struct VerifiedWorkerLaunchPolicy {
     pub trusted_signers: BTreeMap<String, VerifyingKey>,
     pub database_credentials: Option<Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>,
     pub stream_bridges: AsyncStreamBridgeRegistry,
+    /// The shared-lib store a worker links its declared libs from (design 17 §4.4).
+    pub shared_libs: Option<Arc<shared_lib::SharedLibStore>>,
+}
+
+/// The blob directory a worker or container reads `record`'s shared libs from, after checking
+/// that each is still stored; `None` when the record binds no shared lib.
+fn shared_lib_directory(
+    store: Option<&shared_lib::SharedLibStore>,
+    record: &ModuleRecord,
+) -> Result<Option<PathBuf>, String> {
+    if !record
+        .dependency_generations
+        .iter()
+        .any(|generation| generation.as_shared_lib().is_some())
+    {
+        return Ok(None);
+    }
+    let store = store.ok_or_else(|| "this deployment links no shared libs".to_owned())?;
+    store.linked_libs(&record.dependency_generations)?;
+    Ok(Some(store.blob_directory()))
 }
 
 impl WorkerProcessResolver for VerifiedWorkerLaunchPolicy {
@@ -1237,8 +1272,16 @@ impl WorkerProcessResolver for VerifiedWorkerLaunchPolicy {
             .get("component.wasm")
             .ok_or_else(|| "signed worker artifact is missing component.wasm".to_owned())?;
         let component_abi_version = signed.bundle.manifest.component_abi_version;
+        let shared_libs = match &self.shared_libs {
+            Some(store) => store.linked_libs(&record.dependency_generations)?,
+            None => Vec::new(),
+        };
+        let shared_lib_directory = shared_lib_directory(self.shared_libs.as_deref(), record)?;
         match component_abi_version {
-            1 => protrus_runtime_wasm::async_component_host::preflight_async_component(component)?,
+            1 => protrus_runtime_wasm::async_component_host::preflight_async_component_linked(
+                component,
+                &shared_libs,
+            )?,
             2 => {
                 if !granted_capabilities.contains("stream") {
                     return Err(
@@ -1250,8 +1293,9 @@ impl WorkerProcessResolver for VerifiedWorkerLaunchPolicy {
                         "worker ABI 2 cannot combine stream and database capabilities yet".into(),
                     );
                 }
-                protrus_runtime_wasm::async_component_host::preflight_http_stream_component(
+                protrus_runtime_wasm::async_component_host::preflight_http_stream_component_linked(
                     component,
+                    &shared_libs,
                 )?;
             }
             version => {
@@ -1295,6 +1339,7 @@ impl WorkerProcessResolver for VerifiedWorkerLaunchPolicy {
                 None if record.scope.is_some() => None,
                 None => None,
             },
+            shared_lib_directory,
         };
         Ok(WorkerProcessConfig {
             launch,
@@ -1325,6 +1370,7 @@ pub struct WorkerProcessDeployment {
     pub worker_proxy: Arc<WorkerHttpProxy>,
     pub database_credentials: Option<Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>,
     pub stream_bridges: AsyncStreamBridgeRegistry,
+    shared_libs: Option<Arc<shared_lib::SharedLibStore>>,
 }
 
 impl WorkerProcessDeployment {
@@ -1333,6 +1379,15 @@ impl WorkerProcessDeployment {
         registry.bind("gate.approval.required", approval_cell(self.service.clone()))
     }
     pub fn from_config(config: WorkerProcessBootstrapConfig) -> Result<Self, String> {
+        Self::from_config_with_shared_libs(config, None)
+    }
+
+    /// `from_config` whose workers link the shared libs their modules declare from
+    /// `shared_libs`, rebound when a lib changes (design 17 §4.4).
+    pub fn from_config_with_shared_libs(
+        config: WorkerProcessBootstrapConfig,
+        shared_libs: Option<Arc<shared_lib::SharedLibStore>>,
+    ) -> Result<Self, String> {
         config.validate()?;
         let trusted_signers = config.trusted_signers()?;
         let artifacts: Arc<dyn ArtifactRepository> =
@@ -1351,6 +1406,7 @@ impl WorkerProcessDeployment {
             trusted_signers: trusted_signers.clone(),
             database_credentials: database_credentials.clone(),
             stream_bridges: stream_bridges.clone(),
+            shared_libs: shared_libs.clone(),
         };
         let router = Arc::new(RouteRegistry::default());
         let worker_proxy = Arc::new(WorkerHttpProxy::default());
@@ -1362,14 +1418,21 @@ impl WorkerProcessDeployment {
             Arc::new(SignatureGate::new(trusted_signers)),
             Arc::new(CapabilityPolicyGate::new(config.allowed_capabilities)),
         ]);
-        let service = Arc::new(DeploymentService::new_with_dependencies_and_artifacts(
+        let service = DeploymentService::new_with_dependencies_and_artifacts(
             FsModuleStore::new(config.state_root),
             factory.clone(),
             router.clone(),
             gates,
             Arc::new(DependencyRegistry::default()),
             artifacts,
-        ));
+        );
+        let service = Arc::new(match &shared_libs {
+            Some(catalog) => service.with_shared_lib_catalog(catalog.clone()),
+            None => service,
+        });
+        if let Some(store) = &shared_libs {
+            invalidate_on_shared_lib_change(&service, store);
+        }
         Ok(Self {
             service,
             factory,
@@ -1377,6 +1440,7 @@ impl WorkerProcessDeployment {
             worker_proxy,
             database_credentials,
             stream_bridges,
+            shared_libs,
         })
     }
 
@@ -1384,7 +1448,11 @@ impl WorkerProcessDeployment {
     /// Protean's `ModulePlatform.reconcile` does, a module that fails is logged and skipped (left
     /// DEGRADED with its reason); only a store failure stops startup.
     pub fn reconcile_stored(&self) -> Result<usize, String> {
-        startup_reconcile(&self.service)
+        let recovered = startup_reconcile(&self.service)?;
+        if let Some(store) = &self.shared_libs {
+            collect_shared_lib_garbage(&self.service, store);
+        }
+        Ok(recovered)
     }
 
     /// Protean's scope admin service over this deployment, when DB provisioning is configured.
@@ -2909,6 +2977,7 @@ mod tests {
             control_secret: Arc::new(|| Ok(b"host-secret".to_vec())),
             database_credentials: None,
             container_db_host: "host.docker.internal".into(),
+            shared_libs: None,
         }
     }
 
@@ -2962,6 +3031,39 @@ mod tests {
             BTreeSet::from(["observe".into()])
         );
         assert_eq!(resolved.launch.worker_expectation.revision, Revision(3));
+        assert_eq!(resolved.launch.shared_lib_directory, None);
+
+        // A record bound to a shared lib needs the store; the container reads its blobs.
+        use protrus_web::SharedLibSource;
+        let mut linked = record.clone();
+        let mut policy = policy;
+        let directory = std::env::temp_dir().join(format!(
+            "protrus-oci-libs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = Arc::new(shared_lib::SharedLibStore::open(&directory, BTreeMap::new()).unwrap());
+        store
+            .deploy(vec![protrus_web::IncomingLib {
+                name: "math".into(),
+                version: "1".into(),
+                bytes: b"lib".to_vec(),
+                signer_key_id: None,
+                signature: None,
+            }])
+            .unwrap();
+        linked.dependency_generations = vec![protrus_gate::SharedLibCatalog::current(&*store, "math").unwrap()];
+        assert_eq!(
+            policy.resolve(&linked).err().as_deref(),
+            Some("this deployment links no shared libs")
+        );
+        policy.shared_libs = Some(store.clone());
+        let resolved = policy.resolve(&linked).unwrap();
+        assert_eq!(resolved.launch.shared_lib_directory, Some(store.blob_directory()));
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]

@@ -15,8 +15,10 @@ use protrus_core::{GenerationId, ModuleId, ObservedBinding, ObservedState, Revis
 use protrus_runtime_wasm::{
     async_component_host::{
         AsyncDatabaseCapability, AsyncStreamBridgeRegistry, AsyncStreamBridgeService,
-        StreamProducerFuture, invoke_component_http_async, invoke_component_http_stream_async,
+        StreamProducerFuture, invoke_component_http_async_linked,
+        invoke_component_http_stream_async_linked,
     },
+    shared_lib::LinkedSharedLib,
     component_host::{BridgeFailure, HttpLimits, HttpRequest},
     request_db::DbPolicy,
     stream::{DEFAULT_STREAM_TOTAL_BYTES, StreamFailure, StreamProducer},
@@ -238,6 +240,7 @@ struct WorkerDatabaseCredentials {
 #[derive(Clone)]
 struct WorkerHttpState {
     component: Arc<[u8]>,
+    shared_libs: Arc<[LinkedSharedLib]>,
     component_abi_version: u32,
     active: Arc<AtomicBool>,
     database: Option<AsyncDatabaseCapability>,
@@ -423,11 +426,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("materialized component digest does not match the signed artifact".into());
     }
     let component: Arc<[u8]> = component_bytes.into();
+    let shared_libs: Arc<[LinkedSharedLib]> = shared_libs(
+        env::var_os("PROTRUS_WORKER_SHARED_LIB_DIRECTORY").map(PathBuf::from),
+        &dependency_generations,
+    )?
+    .into();
     match component_abi_version {
-        1 => protrus_runtime_wasm::async_component_host::preflight_async_component(&component),
-        2 => {
-            protrus_runtime_wasm::async_component_host::preflight_http_stream_component(&component)
-        }
+        1 => protrus_runtime_wasm::async_component_host::preflight_async_component_linked(
+            &component,
+            &shared_libs,
+        ),
+        2 => protrus_runtime_wasm::async_component_host::preflight_http_stream_component_linked(
+            &component,
+            &shared_libs,
+        ),
         other => Err(format!("unsupported component ABI version {other}")),
     }
     .map_err(|error| format!("worker component preflight failed: {error}"))?;
@@ -581,6 +593,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .fallback(any(handle_http))
         .with_state(WorkerHttpState {
             component,
+            shared_libs,
             component_abi_version,
             active: worker_active.clone(),
             database,
@@ -636,8 +649,9 @@ async fn handle_http(State(state): State<WorkerHttpState>, request: Request<Body
             Ok(host) => host,
             Err(_) => return response(StatusCode::INTERNAL_SERVER_ERROR, Vec::new(), Vec::new()),
         };
-        invoke_component_http_stream_async(
+        invoke_component_http_stream_async_linked(
             &state.component,
+            &state.shared_libs,
             http_request,
             HttpLimits {
                 max_request_body: MAX_HTTP_BODY,
@@ -648,8 +662,9 @@ async fn handle_http(State(state): State<WorkerHttpState>, request: Request<Body
         )
         .await
     } else {
-        invoke_component_http_async(
+        invoke_component_http_async_linked(
             &state.component,
+            &state.shared_libs,
             http_request,
             HttpLimits {
                 max_request_body: MAX_HTTP_BODY,
@@ -766,6 +781,37 @@ fn env_path(name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
         return Err(format!("worker path {name} must be absolute").into());
     }
     Ok(path)
+}
+
+/// The bytes of each `shared-lib:` generation the worker was launched with, read from the host's
+/// blob directory and checked against the generation's digest (design 17 §4.4).
+fn shared_libs(
+    directory: Option<PathBuf>,
+    generations: &[GenerationId],
+) -> Result<Vec<LinkedSharedLib>, String> {
+    let wanted: Vec<_> = generations.iter().filter_map(GenerationId::as_shared_lib).collect();
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let directory = directory
+        .ok_or_else(|| "worker shared libs need PROTRUS_WORKER_SHARED_LIB_DIRECTORY".to_owned())?;
+    wanted
+        .into_iter()
+        .map(|(name, sha256)| {
+            if !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(format!("shared lib {name} has an invalid digest"));
+            }
+            let bytes = std::fs::read(directory.join(sha256))
+                .map_err(|error| format!("shared lib {name}@{sha256} is not readable: {error}"))?;
+            if hex(&Sha256::digest(&bytes)) != sha256 {
+                return Err(format!("shared lib {name}@{sha256} does not match its digest"));
+            }
+            Ok(LinkedSharedLib {
+                name: name.to_owned(),
+                bytes: bytes.into(),
+            })
+        })
+        .collect()
 }
 
 fn hex(bytes: &[u8]) -> String {

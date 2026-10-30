@@ -728,6 +728,79 @@ async fn a_changed_shared_lib_rebinds_its_modules_and_a_failing_one_stays_sticky
     assert_eq!(current().revision, Revision(2));
 }
 
+#[tokio::test]
+async fn a_worker_links_its_declared_shared_lib_and_a_change_relaunches_it() {
+    use protrus_web::{IncomingLib, SharedLibSource};
+    let directory = TestDirectory::new();
+    let sockets = SocketDirectory(std::env::temp_dir().join(format!(
+        "pl-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    )));
+    let key = SigningKey::from_bytes(&[43; 32]);
+    let store = std::sync::Arc::new(
+        protrus_host::shared_lib::SharedLibStore::open(directory.0.join("libs"), BTreeMap::new()).unwrap(),
+    );
+    let worker_config = WorkerProcessBootstrapConfig {
+        state_root: directory.0.join("state"),
+        artifact_root: directory.0.join("artifacts"),
+        control_socket_root: sockets.0.clone(),
+        worker_program: PathBuf::from(env!("CARGO_BIN_EXE_protrus-worker")),
+        worker_args: Vec::new(),
+        allowed_capabilities: BTreeSet::new(),
+        trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(&key))]),
+        database_provisioning: None,
+        config: Default::default(),
+        identity: None,
+    };
+    let deployment =
+        WorkerProcessDeployment::from_config_with_shared_libs(worker_config, Some(store.clone())).unwrap();
+    let lib = |version: &str, bytes: Vec<u8>| IncomingLib {
+        name: "math".into(),
+        version: version.into(),
+        bytes,
+        signer_key_id: None,
+        signature: None,
+    };
+    store.deploy(vec![lib("1", wat::parse_str(MATH_LIB).unwrap())]).unwrap();
+    let mut bundle = artifact(&key, "1", &[]).bundle;
+    bundle.manifest.dependencies = vec![protrus_artifact::ManifestDependency { name: "math".into() }];
+    let declaring = SignedArtifact::sign(bundle, "host-test", &key).unwrap();
+    let mut request = deploy_request(declaring, 1, None, "worker-lib");
+    request.routes = vec![RouteKey::parse("GET", "/hello").unwrap()];
+    let outcome = deployment.service.deploy(request).unwrap();
+    let sha1 = store.get("math").unwrap().unwrap().sha256;
+    assert_eq!(outcome.record.dependency_generations, vec![GenerationId::shared_lib("math", &sha1)]);
+    let hello = || async {
+        deployment
+            .application()
+            .oneshot(Request::get("/hello").body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    };
+    assert_eq!(hello().await, StatusCode::OK);
+
+    // A replacement relaunches the worker under the next revision, linked to the new bytes.
+    let v2 = wat::parse_str(MATH_LIB.replace("i32.add))", "i32.add i32.const 0 i32.add))")).unwrap();
+    store.deploy(vec![lib("2", v2)]).unwrap();
+    let id = ModuleId::parse("hello").unwrap();
+    let record = deployment.service.module_record(&id).unwrap().unwrap();
+    let sha2 = store.get("math").unwrap().unwrap().sha256;
+    assert_eq!(record.revision, Revision(2));
+    assert_eq!(record.dependency_generations, vec![GenerationId::shared_lib("math", &sha2)]);
+    assert_eq!(record.sticky_reason, None);
+    assert_eq!(hello().await, StatusCode::OK);
+
+    // A replacement the worker cannot link keeps the running worker, sticky.
+    store.deploy(vec![lib("3", b"not a component".to_vec())]).unwrap();
+    let record = deployment.service.module_record(&id).unwrap().unwrap();
+    assert_eq!(record.revision, Revision(2));
+    assert!(record.sticky_reason.is_some());
+    assert_eq!(hello().await, StatusCode::OK);
+    deployment.service.uninstall(&id).unwrap();
+}
+
 async fn wasm_provider_update_rebinds_dependent_route(provisioning_on: bool) {
     let key = SigningKey::from_bytes(&[24; 32]);
     let directory = TestDirectory::new();

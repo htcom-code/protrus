@@ -161,6 +161,36 @@ impl FsModuleStore {
     }
 }
 
+impl FsModuleStore {
+    /// Current records whose desired state `keep` accepts, in module id order.
+    fn list_where(
+        &self,
+        keep: impl Fn(DesiredState) -> bool,
+    ) -> Result<Vec<ModuleRecord>, FsStoreError> {
+        let dir = self.modules_dir();
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(error) => return Err(error.into()),
+        };
+        let mut records = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                let path = entry.path().join("current.json");
+                if path.exists() {
+                    let record: ModuleRecord = serde_json::from_slice(&fs::read(path)?)?;
+                    if keep(record.desired_state) {
+                        records.push(record);
+                    }
+                }
+            }
+        }
+        records.sort_by(|a, b| a.module_id.cmp(&b.module_id));
+        Ok(records)
+    }
+}
+
 impl ModuleStore for FsModuleStore {
     type Error = FsStoreError;
 
@@ -187,27 +217,12 @@ impl ModuleStore for FsModuleStore {
     }
 
     fn list_active(&self) -> Result<Vec<ModuleRecord>, Self::Error> {
-        let dir = self.modules_dir();
-        let entries = match fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
-            Err(error) => return Err(error.into()),
-        };
-        let mut records = Vec::new();
-        for entry in entries {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                let path = entry.path().join("current.json");
-                if path.exists() {
-                    let record: ModuleRecord = serde_json::from_slice(&fs::read(path)?)?;
-                    if record.desired_state == DesiredState::Active {
-                        records.push(record);
-                    }
-                }
-            }
-        }
-        records.sort_by(|a, b| a.module_id.cmp(&b.module_id));
-        Ok(records)
+        self.list_where(|state| state == DesiredState::Active)
+    }
+    fn list_current(&self) -> Result<Vec<ModuleRecord>, Self::Error> {
+        self.list_where(|state| {
+            matches!(state, DesiredState::Active | DesiredState::PendingApproval)
+        })
     }
     fn history(&self, module_id: &ModuleId) -> Result<Vec<ModuleRecord>, Self::Error> {
         let directory = self.module_dir(module_id).join("history");
@@ -278,6 +293,26 @@ mod tests {
                 .exists()
         );
         assert_eq!(store.list_active().unwrap().len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn current_records_include_those_awaiting_approval() {
+        let root = root();
+        let _ = fs::remove_dir_all(&root);
+        let store = FsModuleStore::new(&root);
+        let with = |id: &str, desired_state| ModuleRecord {
+            module_id: ModuleId::parse(id).unwrap(),
+            desired_state,
+            ..record(1)
+        };
+        store.save(&with("active", DesiredState::Active)).unwrap();
+        store.save(&with("pending", DesiredState::PendingApproval)).unwrap();
+        store.save(&with("gone", DesiredState::Inactive)).unwrap();
+        let ids = |records: Vec<ModuleRecord>| -> Vec<String> {
+            records.into_iter().map(|record| record.module_id.to_string()).collect()
+        };
+        assert_eq!(ids(store.list_active().unwrap()), ["active"]);
+        assert_eq!(ids(store.list_current().unwrap()), ["active", "pending"]);
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

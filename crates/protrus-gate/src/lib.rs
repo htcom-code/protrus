@@ -525,24 +525,84 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
         previous: &protrus_core::GenerationId,
         current: &protrus_core::GenerationId,
     ) {
+        self.redeploy_dependents(previous, Some(current), "propagate", |module_id, expected| {
+            format!(
+                "propagate:{}:{}:{}:{}",
+                provider.module_id, provider.revision.0, module_id, expected.0
+            )
+        });
+    }
+    /// Protean's `SharedLibInvalidator` for one changed or removed lib: every active module bound
+    /// to any bytes of the lib `name` (Java's usage index spans every sha) is redeployed under a
+    /// new revision, which binds it to the lib as stored now (Java's rebind recompiles against
+    /// the current generation). A module that fails keeps serving its bound revision with a
+    /// sticky reason, as Java's Plan B leaves it on the old generation. Returns each affected
+    /// module with its outcome.
+    #[allow(clippy::type_complexity)] // One outcome per module, under the store's own failure.
+    pub fn rebind_shared_lib(
+        &self,
+        name: &str,
+    ) -> Result<Vec<(ModuleId, Result<(), DeploymentError>)>, DeploymentError> {
+        let bound: std::collections::BTreeSet<_> = self
+            .store
+            .list_active()
+            .map_err(Self::store_error)?
+            .into_iter()
+            .flat_map(|record| record.dependency_generations)
+            .filter(|generation| generation.as_shared_lib().is_some_and(|(lib, _)| lib == name))
+            .collect();
+        Ok(bound
+            .iter()
+            .flat_map(|previous| {
+                self.redeploy_dependents(previous, None, "rebind", |module_id, expected| {
+                    format!("rebind:{}:{}:{}", previous.0, module_id, expected.0)
+                })
+            })
+            .collect())
+    }
+    /// The generations of every installed module's current record (active or awaiting
+    /// approval), which must stay resolvable.
+    pub fn bound_generations(
+        &self,
+    ) -> Result<std::collections::BTreeSet<protrus_core::GenerationId>, DeploymentError> {
+        Ok(self
+            .store
+            .list_current()
+            .map_err(Self::store_error)?
+            .into_iter()
+            .flat_map(|record| record.dependency_generations)
+            .collect())
+    }
+    /// Redeploys each active dependent of `previous` under the next revision, with `previous`
+    /// replaced by `current` when there is one; a failure leaves the module sticky.
+    fn redeploy_dependents(
+        &self,
+        previous: &protrus_core::GenerationId,
+        current: Option<&protrus_core::GenerationId>,
+        action: &'static str,
+        idempotency_key: impl Fn(&ModuleId, &Revision) -> String,
+    ) -> Vec<(ModuleId, Result<(), DeploymentError>)> {
+        let mut outcomes = Vec::new();
         for module_id in self.dependencies.dependents(previous) {
-            let result = (|| -> Result<(), DeploymentError> {
+            let result = (|| -> Result<bool, DeploymentError> {
                 let Some(mut consumer) = self.store.load(&module_id).map_err(Self::store_error)?
                 else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 if consumer.observed_state != ObservedState::Active
                     || !consumer.dependency_generations.contains(previous)
                 {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let expected = consumer.revision.clone();
                 consumer.revision = Revision(expected.0.checked_add(1).ok_or_else(|| {
                     DeploymentError::InvalidState("consumer revision overflow".into())
                 })?);
-                for generation in &mut consumer.dependency_generations {
-                    if generation == previous {
-                        *generation = current.clone();
+                if let Some(current) = current {
+                    for generation in &mut consumer.dependency_generations {
+                        if generation == previous {
+                            *generation = current.clone();
+                        }
                     }
                 }
                 let routes = consumer
@@ -555,30 +615,33 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
                     .load(&ArtifactDigest(consumer.artifact_digest.clone()))
                     .map_err(|error| DeploymentError::ArtifactRepository(error.to_string()))?;
                 self.deploy(DeployRequest {
-                    idempotency_key: format!(
-                        "propagate:{}:{}:{}:{}",
-                        provider.module_id, provider.revision.0, module_id, expected.0
-                    ),
+                    idempotency_key: idempotency_key(&module_id, &expected),
                     expected_revision: Some(expected),
                     record: consumer,
                     routes,
                     signed_artifact,
                 })?;
-                Ok(())
+                Ok(true)
             })();
-            if let Err(error) = result {
-                // A failed candidate may already have restored the active record. A preflight
-                // failure has not, so record the same sticky state here as well.
-                if let Ok(Some(mut active)) = self.store.load(&module_id)
-                    && active.observed_state == ObservedState::Active
-                    && active.dependency_generations.contains(previous)
-                {
-                    active.sticky_reason = Some(error.to_string());
-                    let _ = self.store.save(&active);
-                    self.audit_event("propagate", &active, format!("sticky: {error}"));
+            match result {
+                Ok(false) => {}
+                Ok(true) => outcomes.push((module_id, Ok(()))),
+                Err(error) => {
+                    // A failed candidate may already have restored the active record. A preflight
+                    // failure has not, so record the same sticky state here as well.
+                    if let Ok(Some(mut active)) = self.store.load(&module_id)
+                        && active.observed_state == ObservedState::Active
+                        && active.dependency_generations.contains(previous)
+                    {
+                        active.sticky_reason = Some(error.to_string());
+                        let _ = self.store.save(&active);
+                        self.audit_event(action, &active, format!("sticky: {error}"));
+                    }
+                    outcomes.push((module_id, Err(error)));
                 }
             }
         }
+        outcomes
     }
     fn partition_reconcile_records(
         records: Vec<ModuleRecord>,

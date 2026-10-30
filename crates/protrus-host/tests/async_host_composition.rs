@@ -659,6 +659,75 @@ async fn a_declared_shared_lib_is_bound_at_deploy_and_linked_into_each_request()
     assert_eq!(get(deployment.router(), "/hello").await.0, StatusCode::OK);
 }
 
+#[tokio::test]
+async fn a_changed_shared_lib_rebinds_its_modules_and_a_failing_one_stays_sticky() {
+    use protrus_web::{IncomingLib, SharedLibSource};
+    let directory = TestDirectory::new();
+    let key = SigningKey::from_bytes(&[37; 32]);
+    let libs = directory.0.join("libs");
+    let store = std::sync::Arc::new(
+        protrus_host::shared_lib::SharedLibStore::open(&libs, BTreeMap::new()).unwrap(),
+    );
+    let deployment =
+        AsyncWasmDeployment::from_config_with_shared_libs(config(&directory, &key), Some(store.clone())).unwrap();
+    let lib = |version: &str, bytes: Vec<u8>| IncomingLib {
+        name: "math".into(),
+        version: version.into(),
+        bytes,
+        signer_key_id: None,
+        signature: None,
+    };
+    let blob = |sha: &str| libs.join("blobs").join(sha);
+    let id = ModuleId::parse("hello").unwrap();
+    let current = || deployment.control_plane_source().module(&id).unwrap().unwrap();
+
+    let v1 = wat::parse_str(MATH_LIB).unwrap();
+    store.deploy(vec![lib("1", v1)]).unwrap();
+    let sha1 = store.get("math").unwrap().unwrap().sha256;
+    let mut bundle = artifact(&key, "1", &[]).bundle;
+    bundle.manifest.dependencies = vec![protrus_artifact::ManifestDependency { name: "math".into() }];
+    let declaring = SignedArtifact::sign(bundle, "host-test", &key).unwrap();
+    deployment.deploy(deploy_request(declaring, 1, None, "v1")).unwrap();
+
+    // A compatible replacement redeploys the module under the next revision; the old bytes go.
+    let v2 = wat::parse_str(MATH_LIB.replace("i32.add))", "i32.add i32.const 0 i32.add))")).unwrap();
+    store.deploy(vec![lib("2", v2)]).unwrap();
+    let sha2 = store.get("math").unwrap().unwrap().sha256;
+    let record = current();
+    assert_eq!(record.revision, Revision(2));
+    assert_eq!(record.dependency_generations, vec![GenerationId::shared_lib("math", &sha2)]);
+    assert_eq!(record.sticky_reason, None);
+    assert!(!blob(&sha1).exists() && blob(&sha2).exists());
+    assert_eq!(get(deployment.router(), "/hello").await.0, StatusCode::OK);
+
+    // A replacement that does not link leaves the module on its bound revision, sticky.
+    store.deploy(vec![lib("3", b"not a component".to_vec())]).unwrap();
+    let record = current();
+    assert_eq!(record.revision, Revision(2));
+    assert!(
+        record.sticky_reason.as_deref().unwrap().contains("shared lib math: component validation failed"),
+        "{record:?}"
+    );
+    assert!(blob(&sha2).exists(), "the bound bytes stay while the module uses them");
+    assert_eq!(get(deployment.router(), "/hello").await.0, StatusCode::OK);
+
+    // Removing the lib is allowed, as in Protean; the module stays sticky on its bytes.
+    store.remove("math").unwrap();
+    let record = current();
+    assert_eq!(record.revision, Revision(2));
+    assert_eq!(
+        record.sticky_reason.as_deref(),
+        Some("dependency resolution failure: shared lib not found: math")
+    );
+    assert!(blob(&sha2).exists());
+    assert_eq!(get(deployment.router(), "/hello").await.0, StatusCode::OK);
+
+    // With eager invalidation off, a change leaves bound modules alone until they redeploy.
+    store.set_eager_invalidation(false);
+    store.deploy(vec![lib("4", wat::parse_str(MATH_LIB).unwrap())]).unwrap();
+    assert_eq!(current().revision, Revision(2));
+}
+
 async fn wasm_provider_update_rebinds_dependent_route(provisioning_on: bool) {
     let key = SigningKey::from_bytes(&[24; 32]);
     let directory = TestDirectory::new();

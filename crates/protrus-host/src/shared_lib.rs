@@ -13,11 +13,11 @@ use protrus_gate::SharedLibCatalog;
 use protrus_runtime_wasm::shared_lib::LinkedSharedLib;
 use protrus_web::{IncomingLib, SharedLibError, SharedLibSource, SharedLibsView, StoredLib};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// `SharedLibStore.SAFE`: the name and version charset, also the guard against path traversal
@@ -47,11 +47,19 @@ struct StoreState {
     generation: u64,
 }
 
+/// Told the generations a store change left behind: each replaced or removed lib's previous
+/// `shared-lib:<name>@<sha256>`. An added lib changes no module and is not reported, as in
+/// Protean's `SharedLibInvalidator`.
+pub type SharedLibChangeListener = Arc<dyn Fn(&[GenerationId]) + Send + Sync>;
+
 pub struct SharedLibStore {
     directory: PathBuf,
     trusted_keys: BTreeMap<String, VerifyingKey>,
     signature_required: AtomicBool,
+    /// Protean `module.shared-lib.eager-invalidation` (LIVE, default true).
+    eager_invalidation: AtomicBool,
     state: Mutex<StoreState>,
+    listeners: Mutex<Vec<SharedLibChangeListener>>,
 }
 
 impl SharedLibStore {
@@ -105,7 +113,9 @@ impl SharedLibStore {
             directory,
             trusted_keys,
             signature_required: AtomicBool::new(false),
+            eager_invalidation: AtomicBool::new(true),
             state: Mutex::new(StoreState { live, generation }),
+            listeners: Mutex::new(Vec::new()),
         })
     }
 
@@ -124,23 +134,88 @@ impl SharedLibStore {
         Self::open(directory, trusted_keys).map(std::sync::Arc::new)
     }
 
-    /// Binds `gate.signature.shared-lib-required` (LIVE), the signature gate's switch.
+    /// Binds `gate.signature.shared-lib-required` (LIVE), the signature gate's switch, and
+    /// `module.shared-lib.eager-invalidation` (LIVE), whether a change rebinds the modules bound
+    /// to the previous bytes.
     pub fn bind_config(
         self: &std::sync::Arc<Self>,
         registry: &mut protrus_config::ConfigRegistry,
     ) -> Result<(), String> {
-        let (reader, writer) = (self.clone(), self.clone());
-        registry.bind(
-            "gate.signature.shared-lib-required",
-            std::sync::Arc::new(protrus_config::FnCell {
-                get: move || serde_json::json!(reader.signature_required.load(Ordering::SeqCst)),
-                set: move |value: &serde_json::Value| {
-                    writer
-                        .signature_required
-                        .store(value.as_bool().unwrap_or(false), Ordering::SeqCst)
-                },
-            }),
-        )
+        for (key, flag) in [
+            ("gate.signature.shared-lib-required", Self::signature_flag as fn(&Self) -> &AtomicBool),
+            ("module.shared-lib.eager-invalidation", Self::eager_flag),
+        ] {
+            let (reader, writer) = (self.clone(), self.clone());
+            registry.bind(
+                key,
+                std::sync::Arc::new(protrus_config::FnCell {
+                    get: move || serde_json::json!(flag(&reader).load(Ordering::SeqCst)),
+                    set: move |value: &serde_json::Value| {
+                        flag(&writer).store(value.as_bool().unwrap_or(false), Ordering::SeqCst)
+                    },
+                }),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn signature_flag(&self) -> &AtomicBool {
+        &self.signature_required
+    }
+
+    fn eager_flag(&self) -> &AtomicBool {
+        &self.eager_invalidation
+    }
+
+    pub fn eager_invalidation(&self) -> bool {
+        self.eager_invalidation.load(Ordering::SeqCst)
+    }
+
+    pub fn set_eager_invalidation(&self, eager: bool) {
+        self.eager_invalidation.store(eager, Ordering::SeqCst);
+    }
+
+    /// Adds a listener told, after each store change and outside the store's lock, the
+    /// generations it left behind.
+    pub fn add_change_listener(&self, listener: SharedLibChangeListener) {
+        self.listeners
+            .lock()
+            .expect("shared-lib listener lock is not poisoned")
+            .push(listener);
+    }
+
+    fn notify(&self, previous: &[GenerationId]) {
+        if previous.is_empty() {
+            return;
+        }
+        let listeners = self
+            .listeners
+            .lock()
+            .expect("shared-lib listener lock is not poisoned")
+            .clone();
+        for listener in listeners {
+            listener(previous);
+        }
+    }
+
+    /// Protean's `closeUnreferencedGenerations`: removes every kept blob that no live lib and
+    /// no generation in `bound` uses. Returns how many were removed.
+    pub fn collect_garbage(&self, bound: &BTreeSet<GenerationId>) -> usize {
+        let state = self.lock();
+        let mut used: BTreeSet<&str> = state.live.iter().map(|lib| lib.sha256.as_str()).collect();
+        used.extend(bound.iter().filter_map(GenerationId::as_shared_lib).map(|(_, sha)| sha));
+        let Ok(entries) = fs::read_dir(self.directory.join("blobs")) else {
+            return 0;
+        };
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(sha) = name.to_str() else { continue };
+            if !used.contains(sha) && fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     pub fn set_signature_required(&self, required: bool) {
@@ -333,6 +408,7 @@ impl SharedLibSource for SharedLibStore {
         let mut state = self.lock();
         let mut staged = state.live.clone();
         let mut writes = Vec::new();
+        let mut previous = Vec::new();
         for lib in bundle {
             Self::validate(&lib)?;
             let sha256 = sha256_hex(&lib.bytes);
@@ -354,7 +430,12 @@ impl SharedLibSource for SharedLibStore {
                 signature: lib.signature,
             };
             match existing {
-                Some(index) => staged[index] = stored.clone(),
+                Some(index) => {
+                    if staged[index].sha256 != stored.sha256 {
+                        previous.push(GenerationId::shared_lib(&staged[index].name, &staged[index].sha256));
+                    }
+                    staged[index] = stored.clone();
+                }
                 None => staged.push(stored.clone()),
             }
             writes.push((stored, lib.bytes));
@@ -367,7 +448,10 @@ impl SharedLibSource for SharedLibStore {
         }
         state.live = staged;
         state.generation += 1;
-        Ok(state.generation)
+        let generation = state.generation;
+        drop(state);
+        self.notify(&previous);
+        Ok(generation)
     }
 
     /// The lib leaves the store; its blob stays for modules still bound to it.
@@ -392,9 +476,12 @@ impl SharedLibSource for SharedLibStore {
                 _ => {}
             }
         }
-        state.live.remove(index);
+        let removed = state.live.remove(index);
         state.generation += 1;
-        Ok(state.generation)
+        let generation = state.generation;
+        drop(state);
+        self.notify(&[GenerationId::shared_lib(&removed.name, &removed.sha256)]);
+        Ok(generation)
     }
 }
 
@@ -647,5 +734,32 @@ mod tests {
         assert_eq!(&*reopened.linked_libs(&[current]).unwrap()[0].bytes, b"A");
         let _ = fs::remove_dir_all(dir);
         let _ = fs::remove_dir_all(legacy);
+    }
+
+    #[test]
+    fn a_change_reports_replaced_and_removed_libs_but_not_additions() {
+        let dir = directory("notify");
+        let store = SharedLibStore::open(&dir, BTreeMap::new()).unwrap();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let sink = heard.clone();
+        store.add_change_listener(Arc::new(move |previous: &[GenerationId]| {
+            sink.lock().unwrap().push(previous.to_vec())
+        }));
+        let taken = || std::mem::take(&mut *heard.lock().unwrap());
+        store.deploy(vec![lib("acme", "1", b"A"), lib("beta", "1", b"B")]).unwrap();
+        assert!(taken().is_empty(), "an addition changes no module");
+        store.deploy(vec![lib("acme", "2", b"A")]).unwrap();
+        assert!(taken().is_empty(), "a new version with the same bytes changes no module");
+        store.deploy(vec![lib("acme", "3", b"C"), lib("gamma", "1", b"G")]).unwrap();
+        assert_eq!(taken(), vec![vec![GenerationId::shared_lib("acme", &sha256_hex(b"A"))]]);
+        store.remove("beta").unwrap();
+        assert_eq!(taken(), vec![vec![GenerationId::shared_lib("beta", &sha256_hex(b"B"))]]);
+
+        // Blobs that no live lib and no bound generation use are collected.
+        let bound = BTreeSet::from([GenerationId::shared_lib("acme", &sha256_hex(b"A"))]);
+        assert_eq!(store.collect_garbage(&bound), 1, "only beta's bytes go");
+        assert!(blob_file(&dir, &sha256_hex(b"A")).is_file());
+        assert!(!blob_file(&dir, &sha256_hex(b"B")).exists());
+        let _ = fs::remove_dir_all(dir);
     }
 }

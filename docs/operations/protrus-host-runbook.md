@@ -154,8 +154,17 @@ interface it exports satisfies the module's import of the same name. At deploy
 the host binds the name to the lib's current bytes and records them in the
 module's `dependencyGenerations` as `shared-lib:<name>@<sha256>`. A lib that is
 not stored, does not compile, or does not match what the module imports fails
-the deploy while the previous revision keeps serving. A replaced or removed lib
-does not affect modules already bound to it until they are redeployed. Only the
+the deploy while the previous revision keeps serving.
+
+When a lib is replaced with different bytes or removed, and
+`module.shared-lib.eager-invalidation` (a live key, default `true`) is on, every
+active module that uses the lib is redeployed under a new revision against the
+store as it is now. A module that fails keeps serving its previous revision,
+with the reason in `/platform/modules` as `stickyReason`. Each outcome is
+written to stderr as a `protrus_shared_lib_rebind` event. With the key off,
+modules keep their bound bytes until they are redeployed. Bytes that no live
+lib and no installed module uses are deleted after each change and at startup.
+Only the
 `async-wasm` execution mode links libs so far; in `worker` and `oci` a module
 that declares one does not deploy.
 

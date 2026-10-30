@@ -250,7 +250,7 @@ component**로 두고 module의 같은 이름 import에 연결한다(사용자 �
 - **고정**: 배포(설치·갱신·rollback·reconcile, 승인은 pending 때 고정한 값) 때 서버가 선언된 이름마다 store의 현재
   bytes를 `shared-lib:<name>@<sha256>` generation으로 `dependency_generations`에 넣는다. 호출자가 record에 넣은 shared-lib
   generation은 버린다(서버 소유). store에 없으면 `dependency resolution failure: shared lib not found: <name>`, lib을 링크하지
-  않는 배포(store 없는 embedder·worker·OCI — 3b-3 전)는 `shared lib <name> cannot be linked: this deployment links no shared
+  않는 배포(store를 붙이지 않은 embedder)는 `shared lib <name> cannot be linked: this deployment links no shared
   libs`로 거부한다. Java는 없는 class가 컴파일 실패로 gate에서 떨어진다.
 - **보관**: store는 bytes를 `blobs/<sha256>`에도 둔다. 교체·삭제해도 blob은 남아 옛 generation에 묶인 module이 계속
   링크한다. 링크할 때 bytes가 digest와 다르면 거부한다. 아래 「무효화」의 GC가 아무도 쓰지 않는 blob을 지운다.
@@ -260,14 +260,17 @@ component**로 두고 module의 같은 이름 import에 연결한다(사용자 �
   동적이라 wasmtime이 instantiate 때 검사하지 않는다). 실패하면 그 revision이 거부되고 옛 revision이 계속 서비스한다.
 - **실행(요청마다)**: module과 같은 store에서 lib을 먼저 instantiate하고, export 함수를 linker에 같은 interface 이름으로
   전달(`call` + `post_return`)한 뒤 module을 instantiate한다. lib은 module의 store·fuel·deadline·host capability를 함께 쓴다
-  (jar가 module ClassLoader 안에서 도는 것과 같다). async(`async-wasm` 토폴로지)와 sync(`ComponentInvocation::with_shared_libs`)
+  (jar가 module ClassLoader 안에서 도는 것과 같다). host의 세 `execution_mode` 모두 링크한다: `async-wasm`은 host
+  프로세스 안에서, `worker`·`oci`는 worker가 기동할 때 host의 `blobs` 디렉터리(`PROTRUS_WORKER_SHARED_LIB_DIRECTORY`,
+  OCI는 같은 경로로 read-only mount)에서 자기 generation의 bytes만 읽어 digest를 검사한 뒤 링크한다. host도 launch 전에
+  같은 검사를 한다. sync(`ComponentInvocation::with_shared_libs`)
   모두 지원한다. core-module `WasmBackend`는 링크하지 않는다(non-parity, core module은 이름 있는 interface가 없다).
 
 | Java | Rust | 사용자 영향 | 검증 |
 | --- | --- | --- | --- |
 | 모든 jar가 모든 module에 보인다 | 선언한 lib만 링크한다 | manifest에 이름을 적는다 | `preflight_rejects_a_missing_lib_a_type_mismatch_and_a_host_namespace_export` |
 | class 공유(객체 전달 포함) | 값 타입만 주고받는다. resource를 쓰는 lib은 거부한다 | lib API를 값 타입으로 설계한다 | 같은 테스트 |
-| worker·container도 store를 받는다(`WorkerSharedLibPropagator`) | 3b-3 전에는 `async-wasm`만 링크한다 | worker·OCI 모드에서 lib을 선언한 module은 배포되지 않는다 | — |
+| worker·container에 store bundle 전체를 HTTP로 밀어 넣고(`WorkerSharedLibPropagator`), 새 worker는 기동 시 seed한다 | worker는 module당 프로세스라 lib이 바뀌면 새 revision의 worker를 띄운다(사용자 결정 ④). bytes는 host `blobs` 디렉터리를 읽기 전용으로 읽는다(OCI는 mount). push 프로토콜은 없다 | 컨테이너에서 다른 lib의 bytes도 읽을 수 있다(lib은 비밀이 아니고 누구나 선언할 수 있는 공유 자원이다) | `a_worker_links_its_declared_shared_lib_and_a_change_relaunches_it`, `shared_libs_are_mounted_read_only_and_named_to_the_worker` |
 
 #### 무효화
 
@@ -275,7 +278,7 @@ Java `SharedLibInvalidator`·`SharedLibUsageIndex`를 따른다.
 
 - store가 바뀌면(deploy·remove) 교체된 lib(sha가 달라진 것)과 지워진 lib의 이전 generation을 listener에 알린다. 추가된
   lib과 bytes가 같은 새 version은 아무 module도 바꾸지 않으므로 알리지 않는다(Java `diff`).
-- `module.shared-lib.eager-invalidation`(LIVE, 기본 true, `async-wasm`에서 bound)이 켜져 있으면 그 lib **이름**을 쓰는
+- `module.shared-lib.eager-invalidation`(LIVE, 기본 true, 세 토폴로지에서 bound)이 켜져 있으면 그 lib **이름**을 쓰는
   active module마다(Java usage index처럼 sha 무관) 새 revision으로 재배포한다. 재배포가 store의 현재 bytes로 다시
   고정하고 검사를 거친다. 실패하면 옛 revision이 계속 서비스하고 `sticky_reason`이 남는다(Java Plan B). lib을 지워도
   허용되고(Java `remove`), 그 lib을 쓰던 module은 `shared lib not found`로 sticky가 된다. 결과마다 stderr

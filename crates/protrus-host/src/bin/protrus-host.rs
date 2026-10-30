@@ -76,7 +76,8 @@ async fn serve_worker(
     let shared_libs =
         SharedLibStore::from_registry(&registry, &config.state_root, config.trusted_signers()?)?;
     shared_libs.bind_config(&mut registry)?;
-    let deployment = WorkerProcessDeployment::from_config(config)?;
+    let deployment =
+        WorkerProcessDeployment::from_config_with_shared_libs(config, Some(shared_libs.clone()))?;
     deployment.bind_config(&mut registry)?;
     let scopes = deployment.scope_admin()?;
     if let Some(scopes) = &scopes {
@@ -139,11 +140,12 @@ async fn serve_oci(
     ));
     let allowed_capabilities = config.allowed_capabilities.clone();
     let watch_interval = Duration::from_millis(config.pair_watch_interval_ms);
-    let bootstrap = DockerOciBootstrap::from_config(
+    let mut bootstrap = DockerOciBootstrap::from_config(
         config,
         Arc::new(move || std::fs::read(&secret_path).map_err(|error| error.to_string())),
         allowed_capabilities,
     )?;
+    bootstrap.resolver.shared_libs = Some(shared_libs.clone());
     let deployment = bootstrap.into_deployment(protrus_runtime_worker::MAX_PROXY_BODY_BYTES);
     deployment.bind_config(&mut registry)?;
     let service = deployment.service.clone();

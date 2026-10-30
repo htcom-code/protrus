@@ -164,9 +164,10 @@ with the reason in `/platform/modules` as `stickyReason`. Each outcome is
 written to stderr as a `protrus_shared_lib_rebind` event. With the key off,
 modules keep their bound bytes until they are redeployed. Bytes that no live
 lib and no installed module uses are deleted after each change and at startup.
-Only the
-`async-wasm` execution mode links libs so far; in `worker` and `oci` a module
-that declares one does not deploy.
+Every execution mode links libs. A `worker` or `oci` worker reads its libs at
+startup from `<store>/blobs`, which an OCI container gets as a read-only mount
+at the same path, and a lib change relaunches the module's worker under the
+new revision.
 
 The scope tools and `/platform/scopes` manage DB scopes when the bootstrap
 has `database_provisioning` (Protrus's auto-provision; design 29). The REST

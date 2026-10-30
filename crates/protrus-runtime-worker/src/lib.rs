@@ -1037,6 +1037,9 @@ pub struct WorkerLaunch {
     pub database_scope: Option<String>,
     /// Host-owned credential document path; secret values never enter argv or environment.
     pub database_credential_file: Option<PathBuf>,
+    /// The host's shared-lib blob directory, from which the worker reads the bytes of each
+    /// `shared-lib:` generation in `dependency_generations` (design 17 §4.4).
+    pub shared_lib_directory: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1406,6 +1409,9 @@ impl WorkerSupervisor {
         }
         if let Some(scope) = &launch.database_scope {
             command.env("PROTRUS_WORKER_DATABASE_SCOPE", scope);
+        }
+        if let Some(directory) = &launch.shared_lib_directory {
+            command.env("PROTRUS_WORKER_SHARED_LIB_DIRECTORY", directory);
         }
         let child = command.spawn()?;
         let status = WorkerStatus {
@@ -2476,6 +2482,7 @@ mod tests {
             dependency_generations: Vec::new(),
             database_scope: None,
             database_credential_file: None,
+            shared_lib_directory: None,
         }
     }
 
@@ -2988,6 +2995,7 @@ mod tests {
                     dependency_generations: Vec::new(),
                     database_scope: None,
                     database_credential_file: None,
+                    shared_lib_directory: None,
                 },
                 "runtime-exited",
             )

@@ -336,6 +336,12 @@ fn ensure_blob(directory: &Path, lib: &StoredLib) -> Result<(), String> {
 }
 
 impl SharedLibStore {
+    /// Where each lib's bytes are kept as `<sha256>`; a worker or container reads its declared
+    /// libs from here, read-only.
+    pub fn blob_directory(&self) -> PathBuf {
+        self.directory.join("blobs")
+    }
+
     /// The bytes of each shared-lib generation in `generations`, in order, for linking; other
     /// generations are skipped. The bytes must still hash to the generation's digest.
     pub fn linked_libs(&self, generations: &[GenerationId]) -> Result<Vec<LinkedSharedLib>, String> {

@@ -176,6 +176,9 @@ pub struct OciWorkerLaunch {
     pub control_secret_file: Option<PathBuf>,
     pub database_scope: Option<String>,
     pub database_credential_file: Option<PathBuf>,
+    /// The host's shared-lib blob directory, mounted read-only at the same path; the worker
+    /// reads the bytes of each `shared-lib:` generation it is launched with (design 17 §4.4).
+    pub shared_lib_directory: Option<PathBuf>,
     pub profile: OciSecurityProfile,
     pub worker_expectation: WorkerExpectation,
 }
@@ -448,6 +451,12 @@ impl DockerCliEngine {
                 "{}:/etc/protrus/control-secret:ro",
                 secret_file.display()
             ));
+        }
+        if let Some(directory) = &launch.shared_lib_directory {
+            args.push("-v".into());
+            args.push(format!("{}:{}:ro", directory.display(), directory.display()));
+            args.push("-e".into());
+            args.push(format!("PROTRUS_WORKER_SHARED_LIB_DIRECTORY={}", directory.display()));
         }
         if let Some(database_file) = &launch.database_credential_file {
             args.push("-v".into());
@@ -1094,6 +1103,13 @@ impl OciWorkerLaunch {
         }) {
             return Err(OciLaunchError::InvalidHostPaths);
         }
+        if self
+            .shared_lib_directory
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            return Err(OciLaunchError::InvalidHostPaths);
+        }
         Ok(())
     }
 }
@@ -1161,6 +1177,7 @@ mod tests {
             control_secret_file: None,
             database_scope: None,
             database_credential_file: None,
+            shared_lib_directory: None,
             profile: OciSecurityProfile {
                 run_as_non_root: true,
                 read_only_rootfs: true,
@@ -2408,5 +2425,25 @@ mod tests {
             shared_path.validate(),
             Err(OciLaunchError::InvalidHostPaths)
         );
+        let mut relative_libs = launch();
+        relative_libs.shared_lib_directory = Some("libs".into());
+        assert_eq!(
+            relative_libs.validate(),
+            Err(OciLaunchError::InvalidHostPaths)
+        );
+    }
+
+    #[test]
+    fn shared_libs_are_mounted_read_only_and_named_to_the_worker() {
+        let engine = DockerCliEngine::default();
+        let args = engine.run_args(&launch(), "protrus-oci-worker-5", true, None);
+        assert!(!args.iter().any(|arg| arg.contains("PROTRUS_WORKER_SHARED_LIB_DIRECTORY")));
+        let mut with_libs = launch();
+        with_libs.shared_lib_directory = Some("/private/shared-libs/blobs".into());
+        let args = engine.run_args(&with_libs, "protrus-oci-worker-5", true, None);
+        assert!(args.windows(2).any(|args| args
+            == ["-v", "/private/shared-libs/blobs:/private/shared-libs/blobs:ro"]));
+        assert!(args.windows(2).any(|args| args
+            == ["-e", "PROTRUS_WORKER_SHARED_LIB_DIRECTORY=/private/shared-libs/blobs"]));
     }
 }

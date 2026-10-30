@@ -58,6 +58,22 @@ pub struct Revision(pub u64);
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct GenerationId(pub String);
 
+/// Prefix of a shared lib's generation id, `shared-lib:<name>@<sha256>` (design 17 §4.4).
+const SHARED_LIB_GENERATION_PREFIX: &str = "shared-lib:";
+
+impl GenerationId {
+    /// The generation of the shared lib `name` whose bytes hash to `sha256`.
+    pub fn shared_lib(name: &str, sha256: &str) -> Self {
+        Self(format!("{SHARED_LIB_GENERATION_PREFIX}{name}@{sha256}"))
+    }
+    /// The lib name and sha256 of a shared-lib generation; `None` for any other generation.
+    pub fn as_shared_lib(&self) -> Option<(&str, &str)> {
+        self.0
+            .strip_prefix(SHARED_LIB_GENERATION_PREFIX)?
+            .rsplit_once('@')
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservedBinding {
     pub artifact_digest: String,

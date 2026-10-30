@@ -32,6 +32,17 @@ pub struct ManifestV1 {
     pub routes: Vec<Route>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Shared libs this module links, by store name, in link order (design 17 §4.4). The server
+    /// binds each name to the store's current generation at deploy time; the signature covers
+    /// the names, not a digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<ManifestDependency>,
+}
+
+/// One shared lib a module declares in its signed manifest.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManifestDependency {
+    pub name: String,
 }
 
 fn default_component_abi_version() -> u32 {
@@ -331,6 +342,7 @@ mod tests {
                     path: "/hello".into(),
                 }],
                 capabilities: vec![],
+                dependencies: Vec::new(),
             },
             files: BTreeMap::from([("component.wasm".into(), b"wasm".to_vec())]),
         }

@@ -137,6 +137,7 @@ fn artifact(key: &SigningKey, version: &str, capabilities: &[&str]) -> SignedArt
                     },
                 ],
                 capabilities: capabilities.iter().map(|value| (*value).into()).collect(),
+                dependencies: Vec::new(),
             },
             files: BTreeMap::from([("component.wasm".into(), fixture().clone())]),
         },
@@ -161,6 +162,7 @@ fn scoped_worker_artifact(key: &SigningKey, module_id: &ModuleId) -> SignedArtif
                     path: "/db".into(),
                 }],
                 capabilities: vec!["db".into()],
+                dependencies: Vec::new(),
             },
             files: BTreeMap::from([("component.wasm".into(), fixture().clone())]),
         },
@@ -185,6 +187,7 @@ fn dependency_worker_artifact(key: &SigningKey, version: &str) -> SignedArtifact
                     path: "/library".into(),
                 }],
                 capabilities: vec!["db".into()],
+                dependencies: Vec::new(),
             },
             files: BTreeMap::from([("component.wasm".into(), fixture().clone())]),
         },
@@ -589,6 +592,73 @@ async fn signed_scope_is_inert_on_the_wasm_topology() {
     assert_ne!(get(deployment.router(), "/db").await.0, StatusCode::OK);
 }
 
+/// A shared lib exporting `acme:math/ops` (design 17 §4.4).
+const MATH_LIB: &str = r#"
+    (component
+      (core module $m
+        (func (export "add") (param i32 i32) (result i32)
+          local.get 0 local.get 1 i32.add))
+      (core instance $i (instantiate $m))
+      (func $add (param "a" u32) (param "b" u32) (result u32) (canon lift (core func $i "add")))
+      (instance $ops (export "add" (func $add)))
+      (export "acme:math/ops" (instance $ops)))
+"#;
+
+#[tokio::test]
+async fn a_declared_shared_lib_is_bound_at_deploy_and_linked_into_each_request() {
+    use protrus_web::{IncomingLib, SharedLibSource};
+    let directory = TestDirectory::new();
+    let key = SigningKey::from_bytes(&[31; 32]);
+    let store = std::sync::Arc::new(
+        protrus_host::shared_lib::SharedLibStore::open(directory.0.join("libs"), BTreeMap::new()).unwrap(),
+    );
+    let deployment =
+        AsyncWasmDeployment::from_config_with_shared_libs(config(&directory, &key), Some(store.clone())).unwrap();
+    let declaring = |version: &str, names: &[&str]| {
+        let mut bundle = artifact(&key, version, &[]).bundle;
+        bundle.manifest.dependencies = names
+            .iter()
+            .map(|name| protrus_artifact::ManifestDependency { name: (*name).into() })
+            .collect();
+        SignedArtifact::sign(bundle, "host-test", &key).unwrap()
+    };
+    let lib = |name: &str, bytes: Vec<u8>| IncomingLib {
+        name: name.into(),
+        version: "1".into(),
+        bytes,
+        signer_key_id: None,
+        signature: None,
+    };
+
+    // Not stored yet: the deploy is refused, and nothing serves.
+    let error = deployment
+        .deploy(deploy_request(declaring("1", &["math"]), 1, None, "missing"))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "dependency resolution failure: shared lib not found: math");
+    assert_ne!(get(deployment.router(), "/hello").await.0, StatusCode::OK);
+
+    // Stored: the server binds the current bytes, whatever the caller put in the record.
+    let math = wat::parse_str(MATH_LIB).unwrap();
+    store.deploy(vec![lib("math", math.clone())]).unwrap();
+    let mut request = deploy_request(declaring("1", &["math"]), 1, None, "linked");
+    request.record.dependency_generations = vec![GenerationId::shared_lib("math", "forged")];
+    let outcome = deployment.deploy(request).unwrap();
+    let sha = store.get("math").unwrap().unwrap().sha256;
+    assert_eq!(outcome.record.dependency_generations, vec![GenerationId::shared_lib("math", &sha)]);
+    assert_eq!(get(deployment.router(), "/hello").await.0, StatusCode::OK);
+
+    // A lib that does not link fails the revision; the bound one keeps serving.
+    store.deploy(vec![lib("broken", b"not a component".to_vec())]).unwrap();
+    let error = deployment
+        .deploy(deploy_request(declaring("2", &["math", "broken"]), 2, Some(1), "broken"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("shared lib broken: component validation failed"), "{error}");
+    let id = ModuleId::parse("hello").unwrap();
+    assert!(deployment.invocations.resolve(&id, &Revision(1)).is_some());
+    assert_eq!(get(deployment.router(), "/hello").await.0, StatusCode::OK);
+}
+
 async fn wasm_provider_update_rebinds_dependent_route(provisioning_on: bool) {
     let key = SigningKey::from_bytes(&[24; 32]);
     let directory = TestDirectory::new();
@@ -624,6 +694,7 @@ async fn wasm_provider_update_rebinds_dependent_route(provisioning_on: bool) {
                     } else {
                         vec![]
                     },
+                    dependencies: Vec::new(),
                 },
                 files: BTreeMap::from([("component.wasm".into(), fixture().clone())]),
             },
@@ -926,6 +997,7 @@ async fn signed_worker_dependency_update_keeps_old_route_on_failed_consumer() {
                         path: path.into(),
                     }],
                     capabilities: vec![],
+                    dependencies: Vec::new(),
                 },
                 files: BTreeMap::from([(
                     "component.wasm".into(),
@@ -1260,6 +1332,7 @@ async fn signed_worker_stream_component_reads_registered_host_service() {
                     path: "/stream".into(),
                 }],
                 capabilities: vec!["stream".into()],
+                dependencies: Vec::new(),
             },
             files: BTreeMap::from([("component.wasm".into(), stream_fixture().clone())]),
         },
@@ -1871,6 +1944,7 @@ fn oci_fixture(with_postgres: bool) -> OciFixture {
                 scope: None,
                 routes: vec![],
                 capabilities: vec![],
+                dependencies: Vec::new(),
             },
             files: BTreeMap::from([(
                 "gateway-image.digest".into(),

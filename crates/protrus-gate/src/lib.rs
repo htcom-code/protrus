@@ -261,6 +261,13 @@ impl DeployProgress for NoDeployProgress {
     fn report(&self, _stage: &str) {}
 }
 
+/// Where a deploy finds the shared libs its manifest declares (design 17 §4.4).
+pub trait SharedLibCatalog: Send + Sync {
+    /// The generation of the lib `name` as stored now, which a deploy binds to, as Protean
+    /// compiles every module against the store's current generation. `None` if not stored.
+    fn current(&self, name: &str) -> Option<protrus_core::GenerationId>;
+}
+
 pub struct DeploymentService<S: ModuleStore, B: RuntimeBackend> {
     store: S,
     backend: B,
@@ -269,6 +276,7 @@ pub struct DeploymentService<S: ModuleStore, B: RuntimeBackend> {
     dependencies: Arc<DependencyRegistry>,
     artifacts: Arc<dyn ArtifactRepository>,
     data_plane: Option<Arc<dyn DataPlaneActivation>>,
+    shared_libs: Option<Arc<dyn SharedLibCatalog>>,
     active_leases: Mutex<BTreeMap<ModuleId, Vec<GenerationLease>>>,
     draining_leases: Mutex<BTreeMap<(ModuleId, protrus_core::Revision), Vec<GenerationLease>>>,
     draining_targets: Mutex<BTreeMap<(ModuleId, protrus_core::Revision), ModuleRecord>>,
@@ -345,6 +353,7 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
             dependencies,
             artifacts,
             data_plane: None,
+            shared_libs: None,
             active_leases: Mutex::new(BTreeMap::new()),
             draining_leases: Mutex::new(BTreeMap::new()),
             draining_targets: Mutex::new(BTreeMap::new()),
@@ -376,6 +385,35 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
     pub fn with_data_plane_activation(mut self, data_plane: Arc<dyn DataPlaneActivation>) -> Self {
         self.data_plane = Some(data_plane);
         self
+    }
+    /// Binds the shared libs a signed manifest declares to `catalog`'s current generations.
+    pub fn with_shared_lib_catalog(mut self, catalog: Arc<dyn SharedLibCatalog>) -> Self {
+        self.shared_libs = Some(catalog);
+        self
+    }
+    /// Shared-lib generations are the server's to choose: whatever the caller put in the record
+    /// is replaced by the current generation of each lib the signed manifest declares, in its
+    /// order. A record without a signed artifact keeps its generations.
+    fn bind_shared_libs(&self, request: &mut DeployRequest) -> Result<(), DeploymentError> {
+        let Some(signed) = &request.signed_artifact else {
+            return Ok(());
+        };
+        let generations = &mut request.record.dependency_generations;
+        generations.retain(|generation| generation.as_shared_lib().is_none());
+        for dependency in &signed.bundle.manifest.dependencies {
+            let catalog = self.shared_libs.as_ref().ok_or_else(|| {
+                DeploymentError::Dependency(format!(
+                    "shared lib {} cannot be linked: this deployment links no shared libs",
+                    dependency.name
+                ))
+            })?;
+            let generation = catalog.current(&dependency.name).ok_or_else(|| {
+                DeploymentError::Dependency(format!("shared lib not found: {}", dependency.name))
+            })?;
+            self.dependencies.publish(generation.clone());
+            generations.push(generation);
+        }
+        Ok(())
     }
     fn activate_data_plane(
         &self,
@@ -756,6 +794,9 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
     ) -> Result<DeploymentOutcome, DeploymentError> {
         request.record.routes = Self::route_specs(&request.routes);
         request.record.sticky_reason = None;
+        if !approved {
+            self.bind_shared_libs(&mut request)?;
+        }
         let mut keys = self
             .idempotency
             .lock()
@@ -1630,6 +1671,7 @@ mod tests {
                     path: path.into(),
                 }],
                 capabilities: capabilities.into_iter().map(str::to_owned).collect(),
+                dependencies: Vec::new(),
             },
             files: BTreeMap::from([("component.wasm".into(), b"wasm".to_vec())]),
         };

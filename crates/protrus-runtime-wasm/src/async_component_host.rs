@@ -9,6 +9,7 @@ use crate::component_host::{
     filter_response_headers, valid_header,
 };
 use crate::record_invocation_trace;
+use crate::shared_lib::{LinkedSharedLib, link_shared_libs_async, preflight_shared_libs};
 use crate::request_db::{
     AsyncDbExecutor, AsyncRequestDbSession, DbFailure, DbPolicy, TransactionId,
 };
@@ -179,10 +180,16 @@ pub fn async_component_engine() -> Result<Engine, String> {
 /// Compiles a component and checks its full import names and types against the production async
 /// linker without creating an instance. Runtime start failures may still surface on first invoke.
 pub fn preflight_async_component(bytes: &[u8]) -> Result<(), String> {
+    preflight_async_component_linked(bytes, &[])
+}
+
+/// [`preflight_async_component`] with `shared_libs` linked, in order, into the module's imports.
+pub fn preflight_async_component_linked(bytes: &[u8], shared_libs: &[LinkedSharedLib]) -> Result<(), String> {
     let engine = async_component_engine()?;
     let component = Component::new(&engine, bytes)
         .map_err(|error| format!("component validation failed: {error}"))?;
-    let linker = async_component_linker(&engine)?;
+    let mut linker = async_component_linker(&engine)?;
+    preflight_shared_libs(&engine, &mut linker, &component, shared_libs)?;
     linker
         .instantiate_pre(&component)
         .map_err(|error| format!("component linker validation failed: {error}"))?;
@@ -197,10 +204,19 @@ pub fn preflight_async_component(bytes: &[u8]) -> Result<(), String> {
 }
 
 pub fn preflight_http_stream_component(bytes: &[u8]) -> Result<(), String> {
+    preflight_http_stream_component_linked(bytes, &[])
+}
+
+/// [`preflight_http_stream_component`] with `shared_libs` linked into the module's imports.
+pub fn preflight_http_stream_component_linked(
+    bytes: &[u8],
+    shared_libs: &[LinkedSharedLib],
+) -> Result<(), String> {
     let engine = async_component_engine()?;
     let component = Component::new(&engine, bytes)
         .map_err(|error| format!("ABI 2 component validation failed: {error}"))?;
-    let linker = async_http_stream_component_linker(&engine)?;
+    let mut linker = async_http_stream_component_linker(&engine)?;
+    preflight_shared_libs(&engine, &mut linker, &component, shared_libs)?;
     linker
         .instantiate_pre(&component)
         .map_err(|error| format!("ABI 2 linker validation failed: {error}"))?;
@@ -315,6 +331,7 @@ pub struct AsyncComponentInvocation {
     database: Option<AsyncDatabaseCapability>,
     component_abi_version: u32,
     stream_bridges: AsyncStreamBridgeRegistry,
+    shared_libs: Vec<LinkedSharedLib>,
     traces: Arc<TraceStore>,
 }
 
@@ -336,8 +353,15 @@ impl AsyncComponentInvocation {
             database: None,
             component_abi_version: 1,
             stream_bridges: AsyncStreamBridgeRegistry::default(),
+            shared_libs: Vec::new(),
             traces,
         }
+    }
+
+    /// Links `shared_libs`, in order, into every invocation of this revision.
+    pub fn with_shared_libs(mut self, shared_libs: Vec<LinkedSharedLib>) -> Self {
+        self.shared_libs = shared_libs;
+        self
     }
 
     pub fn with_database(mut self, database: AsyncDatabaseCapability) -> Self {
@@ -382,8 +406,9 @@ impl AsyncComponentInvocation {
         let started = std::time::Instant::now();
         let result = match self.component_abi_version {
             1 => {
-                invoke_component_http_async(
+                invoke_component_http_async_linked(
                     &self.bytes,
+                    &self.shared_libs,
                     request,
                     self.limits,
                     self.fuel,
@@ -400,8 +425,9 @@ impl AsyncComponentInvocation {
                     std::time::Instant::now() + self.deadline,
                     crate::stream::DEFAULT_STREAM_TOTAL_BYTES,
                 )?;
-                invoke_component_http_stream_async(
+                invoke_component_http_stream_async_linked(
                     &self.bytes,
+                    &self.shared_libs,
                     request,
                     self.limits,
                     self.fuel,
@@ -480,6 +506,7 @@ impl AsyncComponentInvocationRegistry {
             traces,
             database,
             AsyncStreamBridgeRegistry::default(),
+            Vec::new(),
         )
     }
 
@@ -493,6 +520,7 @@ impl AsyncComponentInvocationRegistry {
         traces: Arc<TraceStore>,
         database: Option<AsyncDatabaseCapability>,
         stream_bridges: AsyncStreamBridgeRegistry,
+        shared_libs: Vec<LinkedSharedLib>,
     ) -> Result<Arc<AsyncComponentInvocation>, String> {
         let digest = signed.bundle.digest().map_err(|error| error.to_string())?;
         if digest.0 != record.artifact_digest {
@@ -509,7 +537,7 @@ impl AsyncComponentInvocationRegistry {
             .ok_or_else(|| "signed artifact is missing component.wasm".to_owned())?;
         let abi = signed.bundle.manifest.component_abi_version;
         match abi {
-            1 => crate::async_component_host::preflight_async_component(&bytes)?,
+            1 => preflight_async_component_linked(&bytes, &shared_libs)?,
             2 => {
                 if !signed
                     .bundle
@@ -520,13 +548,14 @@ impl AsyncComponentInvocationRegistry {
                 {
                     return Err("component ABI 2 requires the stream capability".into());
                 }
-                preflight_http_stream_component(&bytes)?;
+                preflight_http_stream_component_linked(&bytes, &shared_libs)?;
             }
             _ => return Err(format!("unsupported component ABI version {abi}")),
         }
         let mut invocation =
             AsyncComponentInvocation::new(record, bytes, limits, fuel, deadline, traces)
-                .with_component_abi(abi, stream_bridges);
+                .with_component_abi(abi, stream_bridges)
+                .with_shared_libs(shared_libs);
         if let Some(database) = database {
             invocation = invocation.with_database(database);
         }
@@ -587,6 +616,34 @@ pub async fn invoke_component_http_async(
     database: Option<&AsyncDatabaseCapability>,
     bridge: Option<&AsyncBridgeCapability>,
 ) -> Result<HttpResponse, String> {
+    invoke_component_http_async_linked(
+        bytes,
+        &[],
+        request,
+        limits,
+        fuel,
+        deadline,
+        cancellation,
+        database,
+        bridge,
+    )
+    .await
+}
+
+/// [`invoke_component_http_async`] with `shared_libs` instantiated in the request's store first,
+/// in order, and linked into the module's imports.
+#[allow(clippy::too_many_arguments)] // Keeps the explicit capability/deadline boundary visible.
+pub async fn invoke_component_http_async_linked(
+    bytes: &[u8],
+    shared_libs: &[LinkedSharedLib],
+    request: HttpRequest,
+    limits: HttpLimits,
+    fuel: u64,
+    deadline: Option<Duration>,
+    cancellation: CancellationToken,
+    database: Option<&AsyncDatabaseCapability>,
+    bridge: Option<&AsyncBridgeCapability>,
+) -> Result<HttpResponse, String> {
     if cancellation.is_cancelled() {
         return Err("invocation cancelled".into());
     }
@@ -602,7 +659,7 @@ pub async fn invoke_component_http_async(
     }
     let engine = async_component_engine()?;
     let component = Component::new(&engine, bytes).map_err(|error| error.to_string())?;
-    let linker = async_component_linker(&engine)?;
+    let mut linker = async_component_linker(&engine)?;
     let deadline_cancellation = cancellation.clone();
     let mut host = match database {
         Some(database) => AsyncComponentHost::with_database(
@@ -641,8 +698,13 @@ pub async fn invoke_component_http_async(
         });
     }
 
-    let instance = match bindings::Module::instantiate_async(&mut store, &component, &linker).await
-    {
+    let instantiated = match link_shared_libs_async(&engine, &mut linker, &mut store, shared_libs).await {
+        Ok(()) => bindings::Module::instantiate_async(&mut store, &component, &linker)
+            .await
+            .map_err(|error| error.to_string()),
+        Err(error) => Err(error),
+    };
+    let instance = match instantiated {
         Ok(instance) => instance,
         Err(error) => {
             let cleanup = store.data_mut().finish().await;
@@ -708,6 +770,18 @@ pub async fn invoke_component_http_stream_async(
     fuel: u64,
     host: AsyncStreamingHost,
 ) -> Result<HttpResponse, String> {
+    invoke_component_http_stream_async_linked(bytes, &[], request, limits, fuel, host).await
+}
+
+/// [`invoke_component_http_stream_async`] with `shared_libs` linked into the module's imports.
+pub async fn invoke_component_http_stream_async_linked(
+    bytes: &[u8],
+    shared_libs: &[LinkedSharedLib],
+    request: HttpRequest,
+    limits: HttpLimits,
+    fuel: u64,
+    host: AsyncStreamingHost,
+) -> Result<HttpResponse, String> {
     if request.body.len() > limits.max_request_body {
         return Err("request body exceeds host limit".into());
     }
@@ -720,10 +794,11 @@ pub async fn invoke_component_http_stream_async(
     }
     let engine = async_component_engine()?;
     let component = Component::new(&engine, bytes).map_err(|error| error.to_string())?;
-    let linker = async_http_stream_component_linker(&engine)?;
+    let mut linker = async_http_stream_component_linker(&engine)?;
     let mut store = Store::new(&engine, host);
     store.set_fuel(fuel).map_err(|error| error.to_string())?;
     store.set_epoch_deadline(u64::MAX);
+    link_shared_libs_async(&engine, &mut linker, &mut store, shared_libs).await?;
     let instance =
         http_stream_bindings::HttpStreamModule::instantiate_async(&mut store, &component, &linker)
             .await

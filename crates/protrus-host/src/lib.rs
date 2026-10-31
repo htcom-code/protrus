@@ -1659,6 +1659,18 @@ impl DockerOciControlPlane {
     > {
         &self.service
     }
+
+    /// Startup recovery, as Protean's `ModuleReconciler` runs `ModulePlatform.reconcile` in every
+    /// isolation mode: redeploys the stored ACTIVE modules (a failing one is logged, skipped and
+    /// left DEGRADED), then watches each recovered pair for crashes as a deploy would. The engine
+    /// removes a stale same-name container from the previous host before each launch (design 05).
+    pub fn reconcile_stored(&self) -> Result<usize, String> {
+        let recovered = startup_reconcile(&self.service)?;
+        for record in self.service.active_modules()? {
+            self.finish(None, &record)?;
+        }
+        Ok(recovered)
+    }
 }
 
 macro_rules! delegate_control_read {
@@ -2948,6 +2960,9 @@ mod tests {
             deployment.engine.command,
             vec!["node", "/fixture/worker.js"]
         );
+        // Startup recovery runs over the control plane; an empty store launches nothing.
+        let control = deployment.control_plane(Arc::new(OciPairWatchRegistry::default()));
+        assert_eq!(control.reconcile_stored().unwrap(), 0);
 
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -8,23 +8,34 @@ use protrus_core::ModuleId;
 use serde_json::json;
 use std::{
     collections::BTreeMap,
-    io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpStream},
+    path::Path,
     process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 struct TestDirectory(std::path::PathBuf);
 
 impl TestDirectory {
     fn new() -> Self {
+        // The clock alone is not unique: tests run in parallel threads and macOS reports
+        // microseconds, so two directories created together would share bootstrap and state.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock after epoch")
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("protrus-host-e2e-{}-{nonce}", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "protrus-host-e2e-{}-{nonce}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         std::fs::create_dir_all(&path).expect("create test directory");
         Self(path)
     }
@@ -42,6 +53,42 @@ impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+
+/// Starts the host binary on port 0 and returns the address it reports binding. Reserving a
+/// free port and handing it over races other processes for it: the host then fails with
+/// `AddrInUse` while the test talks to whoever holds the port.
+fn spawn_host(config_path: &Path) -> (ChildGuard, SocketAddr) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_protrus-host"))
+        .arg(config_path)
+        .arg("127.0.0.1:0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start production host binary");
+    let stderr = child.stderr.take().expect("host stderr");
+    let child = ChildGuard(child);
+    let (sender, receiver) = mpsc::channel();
+    // Keep draining stderr after the address so the host never blocks on a full pipe.
+    thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let event = serde_json::from_str::<serde_json::Value>(&line).ok();
+            let address = event
+                .as_ref()
+                .filter(|event| event["event"] == "protrus_host_listening")
+                .and_then(|event| event["address"].as_str()?.parse::<SocketAddr>().ok());
+            let _ = sender.send(address.ok_or(line));
+        }
+    });
+    let mut output = Vec::new();
+    loop {
+        match receiver.recv_timeout(Duration::from_secs(10)) {
+            Ok(Ok(address)) => return (child, address),
+            Ok(Err(line)) => output.push(line),
+            Err(error) => panic!("host did not report its listener ({error}): {output:?}"),
+        }
     }
 }
 
@@ -96,76 +143,34 @@ fn host_binary_defaults_to_oci_and_binds_its_listener_without_launching_a_worker
     });
     std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
 
-    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address: SocketAddr = reservation.local_addr().unwrap();
-    drop(reservation);
-    let binary = env!("CARGO_BIN_EXE_protrus-host");
-    let child = Command::new(binary)
-        .arg(&config_path)
-        .arg(address.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("start production host binary");
-    let mut child = ChildGuard(child);
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(status) = child.0.try_wait().expect("poll host process") {
-            panic!("host process exited during startup: {status}");
-        }
-        if let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(100)) {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            stream
-                .write_all(b"GET /platform/modules HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                .unwrap();
-            let mut response = String::new();
-            stream.read_to_string(&mut response).unwrap();
-            assert!(
-                response.starts_with("HTTP/1.1 200"),
-                "unexpected host response: {response}"
-            );
-            assert!(
-                response
-                    .to_ascii_lowercase()
-                    .contains("content-type: application/json")
-            );
-            return;
-        }
-        assert!(Instant::now() < deadline, "host listener did not start");
-        thread::sleep(Duration::from_millis(50));
-    }
+    let (_host, address) = spawn_host(&config_path);
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    stream
+        .write_all(
+            b"GET /platform/modules HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "unexpected host response: {response}"
+    );
+    assert!(
+        response
+            .to_ascii_lowercase()
+            .contains("content-type: application/json")
+    );
 }
 
-/// Starts the host binary on a free port and waits until it answers `GET /platform/modules`.
+/// Writes `config` and starts the host binary on it.
 fn start_host(directory: &TestDirectory, config: serde_json::Value) -> (ChildGuard, SocketAddr) {
     let config_path = directory.0.join("bootstrap.json");
     std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
-    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address: SocketAddr = reservation.local_addr().unwrap();
-    drop(reservation);
-    let child = Command::new(env!("CARGO_BIN_EXE_protrus-host"))
-        .arg(&config_path)
-        .arg(address.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("start production host binary");
-    let mut child = ChildGuard(child);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(status) = child.0.try_wait().expect("poll host process") {
-            panic!("host process exited during startup: {status}");
-        }
-        if TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
-            return (child, address);
-        }
-        assert!(Instant::now() < deadline, "host listener did not start");
-        thread::sleep(Duration::from_millis(50));
-    }
+    spawn_host(&config_path)
 }
 
 fn post_mcp(address: SocketAddr, body: &str) -> String {
@@ -237,7 +242,10 @@ fn mcp_is_off_by_default_and_mounted_with_protean_tool_names_when_enabled() {
         "protean.get_shared_lib",
         "protean.remove_shared_lib",
     ] {
-        assert!(response.contains(tool), "tools/list lacks {tool}: {response}");
+        assert!(
+            response.contains(tool),
+            "tools/list lacks {tool}: {response}"
+        );
     }
     assert!(!response.contains("protrus."), "{response}");
 
@@ -263,11 +271,20 @@ fn shared_lib_store_is_mounted_and_its_signature_switch_is_live() {
     let (_host, address) = start_host(&directory, async_wasm_config(&directory, false));
     let response = get_path(address, "/platform/shared-libs");
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    assert!(response.ends_with(r#"{"generation":0,"libs":[]}"#), "{response}");
+    assert!(
+        response.ends_with(r#"{"generation":0,"libs":[]}"#),
+        "{response}"
+    );
     let response = get_path(address, "/platform/shared-libs/acme");
     assert!(response.starts_with("HTTP/1.1 404"), "{response}");
-    assert!(response.contains(r#""code":"SHARED_LIB_NOT_FOUND""#), "{response}");
-    let response = get_path(address, "/platform/config/gate.signature.shared-lib-required");
+    assert!(
+        response.contains(r#""code":"SHARED_LIB_NOT_FOUND""#),
+        "{response}"
+    );
+    let response = get_path(
+        address,
+        "/platform/config/gate.signature.shared-lib-required",
+    );
     assert!(
         response.contains(r#""value":false"#) && response.contains(r#""liveApplicable":true"#),
         "{response}"
@@ -297,7 +314,10 @@ fn protected_resource_metadata_is_served_only_when_the_resource_is_set() {
         ),
         "{response}"
     );
-    let response = get_path(address, "/platform/config/mcp.authorization.scopes-supported");
+    let response = get_path(
+        address,
+        "/platform/config/mcp.authorization.scopes-supported",
+    );
     assert!(response.contains(r#""liveApplicable":true"#), "{response}");
 }
 
@@ -331,7 +351,10 @@ fn trace_surface_records_host_requests_under_the_registry() {
 fn removed_setting_fields_and_bad_config_values_stop_startup() {
     for (config, expected) in [
         (json!({"mcp_enabled": true}), "config key mcp.enabled"),
-        (json!({"config": {"mcp.enabled": "yes"}}), "mcp.enabled: expected a boolean"),
+        (
+            json!({"config": {"mcp.enabled": "yes"}}),
+            "mcp.enabled: expected a boolean",
+        ),
     ] {
         let directory = TestDirectory::new();
         let mut bootstrap = async_wasm_config(&directory, false);

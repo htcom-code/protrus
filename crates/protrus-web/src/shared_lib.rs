@@ -3,7 +3,8 @@
 //! §4.4). A lib is a named, versioned blob; each store change publishes a new generation id.
 use super::{
     AuthenticatedPrincipal, ControlAction, ControlAuthorizer, forbidden_problem, mcp_authorize,
-    mcp_error_code, mcp_required, mcp_tool_error, mcp_tool_ok, mcp_tool_problem, problem_response,
+    mcp_error_code, mcp_read_only_annotations, mcp_required, mcp_tool_error, mcp_tool_ok,
+    mcp_tool_problem, problem_response,
 };
 use axum::{
     Json, Router,
@@ -383,7 +384,7 @@ pub(super) fn mcp_shared_lib_tools() -> Vec<Value> {
         },
         "required": ["generation", "libs"]
     });
-    let read_only = json!({"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false});
+    let read_only = mcp_read_only_annotations();
     let tool = |name: &str,
                 title: &str,
                 description: &str,

@@ -6,7 +6,10 @@
 //! authorizer. Protrus does the same with `debug.frames` (the latest trap's backtrace),
 //! `debug.await_stop` (the next trap), and the Wasm-only `debug.traps`. JDI's attach, launch,
 //! breakpoints, stepping, evaluate, and redefine have no wasmtime equivalent and are not listed.
-use super::{AuthenticatedPrincipal, ControlAuthorizer, jackson_text, mcp_authorize, mcp_tool_ok};
+use super::{
+    AuthenticatedPrincipal, ControlAuthorizer, jackson_text, mcp_authorize,
+    mcp_read_only_annotations, mcp_tool_ok,
+};
 use axum::Router;
 use protrus_observe::{GuestTrap, TrapStore};
 use serde_json::{Value, json};
@@ -52,7 +55,7 @@ pub(super) const DEBUG_DISABLED_DETAIL: &str =
     "debug surface disabled (protean.mcp.debug.enabled=false)";
 
 pub(super) fn mcp_debug_tools() -> Vec<Value> {
-    let observe = json!({"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false});
+    let observe = mcp_read_only_annotations();
     let frame = json!({
         "type": "object",
         "properties": {

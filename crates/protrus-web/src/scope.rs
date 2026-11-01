@@ -2,7 +2,8 @@
 //! `protean.scope_*` MCP tools (`ScopeTools`), both over one host-provided service (design 29).
 use super::{
     AuthenticatedPrincipal, ControlAuthorizer, ControlAction, forbidden_problem, jackson_text,
-    mcp_authorize, mcp_error_code, mcp_tool_error, mcp_tool_ok, mcp_tool_problem,
+    mcp_authorize, mcp_error_code, mcp_read_only_annotations, mcp_tool_error, mcp_tool_ok,
+    mcp_tool_problem,
     problem_response,
 };
 use axum::{
@@ -289,7 +290,7 @@ pub(super) fn mcp_scope_tools() -> Vec<Value> {
         "required": ["name"],
         "additionalProperties": false
     });
-    let read_only = json!({"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false});
+    let read_only = mcp_read_only_annotations();
     let reversible = json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false});
     let tool = |name: &str, title: &str, description: &str, input: &Value, output: &Value, annotations: &Value| {
         json!({

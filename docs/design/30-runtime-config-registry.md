@@ -74,7 +74,7 @@
 | mcp.authorization.scopes-supported | LIVE | [] | P | OAuth protected-resource metadata(설계 17 §4.6). resource가 설정되면 bound |
 | mcp.authorization.authorization-servers | LIVE | [] | P | 위와 같음 |
 | mcp.authorization.bearer-methods-supported | LIVE | ["header"] | P | 위와 같음. 기본값은 Java 필드 기본값 |
-| worker.db.scopes | LIVE | [] | P | 지금은 부트스트랩 `allowed_scopes`가 seed다(설계 29 non-parity). key로 옮기는 것은 D3 후속 |
+| worker.db.scopes | LIVE | [] | P | `database_provisioning`이 있으면 scope registry의 seed로 bound(빈 목록은 `default`, 설계 29). 옛 부트스트랩 `allowed_scopes`는 기동 오류로 이전을 안내한다(2026-11-01) |
 | isolation.mode | FUTURE | in-process | P\* | 모듈별 isolation 혼재 |
 | module.executor.pool-size | FUTURE | 2 | P | async component 동시 실행 상한 |
 | worker.modules-per-worker | FUTURE | 128 | P\* | packing |

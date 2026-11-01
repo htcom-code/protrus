@@ -912,8 +912,11 @@ impl DockerOciBootstrap {
     ) -> Result<Self, String> {
         config.validate()?;
         let trusted_signers = config.trusted_signers()?;
-        let database_credentials =
-            build_db_scope_credentials(config.database_provisioning.as_ref(), &config.state_root)?;
+        let database_credentials = build_db_scope_credentials(
+            config.database_provisioning.as_ref(),
+            &config.state_root,
+            &config.config,
+        )?;
         let artifacts: Arc<dyn ArtifactRepository> = Arc::new(
             protrus_artifact::FsArtifactRepository::new(&config.state_root),
         );
@@ -1030,9 +1033,14 @@ pub struct DockerOciDeployment {
 }
 
 impl DockerOciDeployment {
-    /// Binds the config keys this deployment consumes (design 30).
+    /// Binds the config keys this deployment consumes (design 30), before the stored modules
+    /// are reconciled so recovery checks scopes against the configured seed.
     pub fn bind_config(&self, registry: &mut protrus_config::ConfigRegistry) -> Result<(), String> {
-        registry.bind("gate.approval.required", approval_cell(self.service.clone()))
+        registry.bind(
+            "gate.approval.required",
+            approval_cell(self.service.clone()),
+        )?;
+        bind_scope_seed(self.database_credentials.as_ref(), registry)
     }
     /// Registers an already-activated pair for crash recovery. Intentional
     /// drain must call `mark_pair_retiring` before the deployment service
@@ -1088,14 +1096,13 @@ pub struct WorkerProcessBootstrapConfig {
     pub identity: Option<HostIdentityBootstrapConfig>,
 }
 
+/// Seed scopes are the `worker.db.scopes` key, not a field here (design 29).
 #[derive(Clone, Debug, Deserialize)]
 pub struct DatabaseProvisioningBootstrapConfig {
     pub database_url: String,
     pub admin_user: String,
     pub admin_password_file: PathBuf,
     pub secret_directory: PathBuf,
-    #[serde(default)]
-    pub allowed_scopes: BTreeSet<String>,
     #[serde(default = "default_container_db_host")]
     pub container_db_host: String,
 }
@@ -1116,18 +1123,39 @@ fn validate_database_provisioning(
     if database.database_url.is_empty() || database.admin_user.is_empty() {
         return Err("database provisioning URL and admin user are required".into());
     }
-    if database.allowed_scopes.is_empty() {
-        return Err("database provisioning requires at least one allowed scope".into());
-    }
-    for scope in &database.allowed_scopes {
-        db_scope::validate_scope(scope)?;
-    }
     Ok(())
+}
+
+/// `worker.db.scopes` seeds the scope registry when the host auto-provisions; without
+/// provisioning there is no registry and the key stays `pending`.
+fn bind_scope_seed(
+    credentials: Option<&Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>,
+    registry: &mut protrus_config::ConfigRegistry,
+) -> Result<(), String> {
+    match credentials {
+        Some(credentials) => credentials.registry().bind_seed(registry),
+        None => Ok(()),
+    }
+}
+
+/// The bootstrap `config` map's `worker.db.scopes`, typed as the registry types it.
+fn seed_scopes(
+    initial: &serde_json::Map<String, serde_json::Value>,
+) -> Result<BTreeSet<String>, String> {
+    let registry = config_registry(initial)?;
+    Ok(registry
+        .get("worker.db.scopes")
+        .and_then(|entry| entry.value().as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|name| name.as_str().map(str::to_owned))
+        .collect())
 }
 
 fn build_db_scope_credentials(
     database: Option<&DatabaseProvisioningBootstrapConfig>,
     state_root: &std::path::Path,
+    initial: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<Option<Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>, String> {
     database
         .map(|database| {
@@ -1139,11 +1167,9 @@ fn build_db_scope_credentials(
                 database.admin_user.clone(),
                 password.trim_end_matches(['\r', '\n']).to_owned(),
             )?);
-            // The bootstrap's allowed scopes are the seed (Protean's `worker.db.scopes`).
-            let registry = Arc::new(ScopeRegistry::new(
-                state_root,
-                database.allowed_scopes.clone(),
-            ));
+            // The seed starts from the bootstrap's `worker.db.scopes` and follows the key once
+            // the deployment binds its config.
+            let registry = Arc::new(ScopeRegistry::new(state_root, seed_scopes(initial)?));
             DbScopeCredentialLifecycle::new(provisioner, &database.secret_directory, registry)
                 .map(Arc::new)
         })
@@ -1374,9 +1400,14 @@ pub struct WorkerProcessDeployment {
 }
 
 impl WorkerProcessDeployment {
-    /// Binds the config keys this deployment consumes (design 30).
+    /// Binds the config keys this deployment consumes (design 30), before the stored modules
+    /// are reconciled so recovery checks scopes against the configured seed.
     pub fn bind_config(&self, registry: &mut protrus_config::ConfigRegistry) -> Result<(), String> {
-        registry.bind("gate.approval.required", approval_cell(self.service.clone()))
+        registry.bind(
+            "gate.approval.required",
+            approval_cell(self.service.clone()),
+        )?;
+        bind_scope_seed(self.database_credentials.as_ref(), registry)
     }
     pub fn from_config(config: WorkerProcessBootstrapConfig) -> Result<Self, String> {
         Self::from_config_with_shared_libs(config, None)
@@ -1392,8 +1423,11 @@ impl WorkerProcessDeployment {
         let trusted_signers = config.trusted_signers()?;
         let artifacts: Arc<dyn ArtifactRepository> =
             Arc::new(FsArtifactRepository::new(&config.state_root));
-        let database_credentials =
-            build_db_scope_credentials(config.database_provisioning.as_ref(), &config.state_root)?;
+        let database_credentials = build_db_scope_credentials(
+            config.database_provisioning.as_ref(),
+            &config.state_root,
+            &config.config,
+        )?;
         let stream_bridges = AsyncStreamBridgeRegistry::default();
         let resolver = VerifiedWorkerLaunchPolicy {
             worker_program: config.worker_program,

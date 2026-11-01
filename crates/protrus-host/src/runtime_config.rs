@@ -41,6 +41,16 @@ pub fn reject_legacy_setting_fields(bootstrap: &Value) -> Result<(), String> {
             ));
         }
     }
+    if bootstrap
+        .get("database_provisioning")
+        .is_some_and(|database| database.get("allowed_scopes").is_some())
+    {
+        return Err(
+            "bootstrap field database_provisioning.allowed_scopes was replaced by the config key \
+             worker.db.scopes: move it to \"config\": {\"worker.db.scopes\": [...]}"
+                .into(),
+        );
+    }
     Ok(())
 }
 
@@ -236,6 +246,11 @@ mod tests {
         assert!(reject_legacy_setting_fields(&json!({"config": {"mcp.enabled": true}})).is_ok());
         let error = reject_legacy_setting_fields(&json!({"mcp_enabled": true})).unwrap_err();
         assert!(error.contains("mcp.enabled"), "{error}");
+        let error = reject_legacy_setting_fields(
+            &json!({"database_provisioning": {"allowed_scopes": ["orders"]}}),
+        )
+        .unwrap_err();
+        assert!(error.contains("worker.db.scopes"), "{error}");
     }
 
     fn module_source() -> Arc<dyn ControlPlaneSource> {

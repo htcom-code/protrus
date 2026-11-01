@@ -101,6 +101,11 @@ Rust `DockerCliEngine`도 `protrus-{module}-{revision}` 이름에 대해 같은 
 container metadata가 남는 범위를 줄인다. Docker fixture는 실제 orphan process가 그 이름을 점유한 상태에서
 새 worker command로 교체되어 authenticated lifecycle까지 완료하는 것을 검증한다. 이는 stale-container
 reconcile safety net일 뿐이다.
+
+OCI host도 Java `ModuleReconciler`처럼 기동 시 stored ACTIVE module을 reconcile한다
+(`DockerOciControlPlane::reconcile_stored`). 실패한 module은 `protrus_reconcile_skipped`로 남기고 DEGRADED로
+건너뛰며(설계 29), 복구된 pair마다 배포와 같은 crash watch를 등록한다. 이전 host가 남긴 같은 이름의 container는 위의
+선행 `docker rm -f`가 치운다. 2026-10-31 이전 build는 이 호출이 없어, 재기동한 OCI host가 stored module을 서비스하지 않았다.
 Java의 opt-in crash watcher처럼 route를 새 container로 repoint하는 auto-restart는 Rust deployment/reconcile
 owner가 record와 revision fence를 보존한 상태로 구현해야 하므로 아직 제공하지 않는다.
 

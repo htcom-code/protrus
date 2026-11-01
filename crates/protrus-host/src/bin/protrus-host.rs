@@ -157,6 +157,7 @@ async fn serve_oci(
     let worker_proxy = deployment.worker_proxy.clone();
     let watches = Arc::new(OciPairWatchRegistry::default());
     let control = Arc::new(deployment.control_plane(watches.clone()));
+    control.reconcile_stored()?;
     // Scope take-down uninstalls through the control plane so each pair is fenced as retiring.
     let scopes = database_credentials
         .map(|credentials| DbScopeAdmin::new(credentials, control.clone()).map(Arc::new))

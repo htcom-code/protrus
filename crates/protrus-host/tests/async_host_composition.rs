@@ -1596,10 +1596,12 @@ fn signed_worker_postgres_scope_routes_and_reuses_data_after_host_restart() {
             admin_user: "postgres".into(),
             admin_password_file: password_file,
             secret_directory: directory.0.join("scope-secrets"),
-            allowed_scopes: BTreeSet::from(["test".into()]),
             container_db_host: "host.docker.internal".into(),
         }),
-        config: Default::default(),
+        config: serde_json::Map::from_iter([(
+            "worker.db.scopes".into(),
+            serde_json::json!(["test"]),
+        )]),
         identity: None,
     };
 
@@ -2129,15 +2131,19 @@ fn oci_fixture(with_postgres: bool) -> OciFixture {
         allowed_capabilities: BTreeSet::from(["db".into()]),
         pair_watch_interval_ms: 1_000,
         trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(&key))]),
-        database_provisioning: database_url.map(|database_url| DatabaseProvisioningBootstrapConfig {
-            database_url,
-            admin_user: "postgres".into(),
-            admin_password_file: password_file,
-            secret_directory: directory.0.join("scope-secrets"),
-            allowed_scopes: BTreeSet::from(["test".into()]),
-            container_db_host: "pg".into(),
+        database_provisioning: database_url.map(|database_url| {
+            DatabaseProvisioningBootstrapConfig {
+                database_url,
+                admin_user: "postgres".into(),
+                admin_password_file: password_file,
+                secret_directory: directory.0.join("scope-secrets"),
+                container_db_host: "pg".into(),
+            }
         }),
-        config: Default::default(),
+        config: serde_json::Map::from_iter([(
+            "worker.db.scopes".into(),
+            serde_json::json!(["test"]),
+        )]),
         identity: None,
     };
     OciFixture {

@@ -6,7 +6,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -332,24 +332,75 @@ pub struct ScopeRecord {
     pub dialect_id: Option<String>,
 }
 
+/// Protean's implicit scope when `worker.db.scopes` is empty (`ScopeManager.DEFAULT_SCOPE`).
+pub const DEFAULT_SCOPE: &str = "default";
+
 /// Protean's `ScopeManager` over `FileSystemScopeStore`: records at `<state_root>/scopes/<name>.json`
-/// unioned with the seed scopes from the bootstrap file. A seed scope without a record is ACTIVE,
+/// unioned with the seed scopes of `worker.db.scopes`. A seed scope without a record is ACTIVE,
 /// so a lost record never removes a configured scope.
 pub struct ScopeRegistry {
     directory: PathBuf,
-    seed: BTreeSet<String>,
+    seed: RwLock<Vec<String>>,
 }
 
 impl ScopeRegistry {
+    /// `seed` is the configured `worker.db.scopes`; `bind_seed` makes it follow the key.
     pub fn new(state_root: impl AsRef<Path>, seed: BTreeSet<String>) -> Self {
         Self {
             directory: state_root.as_ref().join("scopes"),
-            seed,
+            seed: RwLock::new(seed.into_iter().collect()),
         }
     }
 
-    pub fn seed_names(&self) -> &BTreeSet<String> {
-        &self.seed
+    /// Java's `seedNames`: the configured scopes, or [`DEFAULT_SCOPE`] alone when none are.
+    /// Read on every check, so a change to the LIVE key applies to the next deploy.
+    pub fn seed_names(&self) -> BTreeSet<String> {
+        let configured = self
+            .seed
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if configured.is_empty() {
+            BTreeSet::from([DEFAULT_SCOPE.to_owned()])
+        } else {
+            configured.iter().cloned().collect()
+        }
+    }
+
+    /// Binds `worker.db.scopes` (LIVE), the seed, to this registry.
+    pub fn bind_seed(
+        self: &Arc<Self>,
+        registry: &mut protrus_config::ConfigRegistry,
+    ) -> Result<(), String> {
+        let reader = self.clone();
+        let writer = self.clone();
+        registry.bind(
+            "worker.db.scopes",
+            Arc::new(protrus_config::FnCell {
+                get: move || {
+                    serde_json::json!(
+                        *reader
+                            .seed
+                            .read()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    )
+                },
+                set: move |value: &serde_json::Value| {
+                    let names = value
+                        .as_array()
+                        .map(|names| {
+                            names
+                                .iter()
+                                .filter_map(|name| name.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    *writer
+                        .seed
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = names;
+                },
+            }),
+        )
     }
 
     /// A name outside the scope rule cannot have a record, which also keeps it out of the path.
@@ -391,9 +442,10 @@ impl ScopeRegistry {
 
     /// Seed names, then names known only from records.
     pub fn known_names(&self) -> Result<Vec<String>, String> {
-        let mut names: Vec<String> = self.seed.iter().cloned().collect();
+        let seed = self.seed_names();
+        let mut names: Vec<String> = seed.iter().cloned().collect();
         for record in self.records()? {
-            if !self.seed.contains(&record.name) {
+            if !seed.contains(&record.name) {
                 names.push(record.name);
             }
         }
@@ -401,14 +453,17 @@ impl ScopeRegistry {
     }
 
     pub fn is_known(&self, name: &str) -> Result<bool, String> {
-        Ok(self.seed.contains(name) || self.load(name)?.is_some())
+        Ok(self.seed_names().contains(name) || self.load(name)?.is_some())
     }
 
     /// The record's state, else ACTIVE for a seed scope, else `None`.
     pub fn state_of(&self, name: &str) -> Result<Option<ScopeState>, String> {
         Ok(match self.load(name)? {
             Some(record) => Some(record.state),
-            None => self.seed.contains(name).then_some(ScopeState::Active),
+            None => self
+                .seed_names()
+                .contains(name)
+                .then_some(ScopeState::Active),
         })
     }
 
@@ -981,6 +1036,44 @@ mod tests {
                 dialect_id: Some("postgresql".into()),
             }]
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_seed_defaults_to_default_and_follows_the_live_key() {
+        let root = temp_root("scope-seed-key");
+        let registry = Arc::new(ScopeRegistry::new(&root, BTreeSet::new()));
+        // Java's `seedNames`: an empty `worker.db.scopes` is the single `default` scope.
+        assert_eq!(
+            registry.seed_names(),
+            BTreeSet::from(["default".to_owned()])
+        );
+
+        let mut config = protrus_config::ConfigRegistry::protean();
+        config
+            .initialize(
+                "worker.db.scopes",
+                &serde_json::json!(["orders", "billing"]),
+            )
+            .unwrap();
+        registry.bind_seed(&mut config).unwrap();
+        assert!(registry.check_deployable("orders", "hello").is_ok());
+        assert!(registry.check_deployable("default", "hello").is_err());
+
+        // LIVE: a `config.set` applies to the next deploy, and an empty list is `default` again.
+        let service = protrus_config::ConfigService::new(config);
+        let set = |value: serde_json::Value| {
+            let patch = serde_json::Map::from_iter([("worker.db.scopes".to_owned(), value)]);
+            service.apply(&patch, "test")
+        };
+        set(serde_json::json!(["billing"]));
+        assert!(registry.check_deployable("orders", "hello").is_err());
+        assert_eq!(
+            service.get("worker.db.scopes").unwrap().value,
+            serde_json::json!(["billing"])
+        );
+        set(serde_json::json!([]));
+        assert!(registry.check_deployable("default", "hello").is_ok());
         let _ = fs::remove_dir_all(root);
     }
 

@@ -186,8 +186,11 @@ new revision.
 The scope tools and `/platform/scopes` manage DB scopes when the bootstrap
 has `database_provisioning` (Protrus's auto-provision; design 29). The REST
 routes are mounted only then; the tools are always listed and answer
-`STATE_CONFLICT` without it. Known scopes are the bootstrap `allowed_scopes`
-plus any created through the API, recorded under `<state_root>/scopes/`. A
+`STATE_CONFLICT` without it. Known scopes are the seed `worker.db.scopes`
+(a live key, set in the bootstrap `config` map; empty means `default`) plus
+any created through the API, recorded under `<state_root>/scopes/`. A
+bootstrap that still has `database_provisioning.allowed_scopes` fails to
+start; move the list to `"config": {"worker.db.scopes": [...]}`. A
 module deploys only to a known ACTIVE scope: `close` stops new deploys,
 `open` or `create` reactivates, `detach` undeploys the scope's modules and
 disables its login (data kept). `destroy` drops the schema and role

@@ -1417,7 +1417,7 @@ fn mcp_config_tools() -> [Value; 3] {
                 "properties": {"configs": {"type": "array", "items": entry}},
                 "required": ["configs"]
             },
-            "annotations": {"readOnlyHint": true}
+            "annotations": mcp_read_only_annotations()
         }),
         json!({
             "name": "config.get",
@@ -1429,7 +1429,7 @@ fn mcp_config_tools() -> [Value; 3] {
                 "required": ["key"]
             },
             "outputSchema": entry,
-            "annotations": {"readOnlyHint": true}
+            "annotations": mcp_read_only_annotations()
         }),
         json!({
             "name": "config.set",
@@ -1544,6 +1544,11 @@ fn mcp_config_call(
             mcp_tool_ok(summary, json!(result))
         }
     }
+}
+
+/// Java's `McpToolAnnotations.readOnly()`, shared by every read-only tool.
+fn mcp_read_only_annotations() -> Value {
+    json!({"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false})
 }
 
 fn mcp_tool_ok(text: String, structured: Value) -> Value {
@@ -1760,7 +1765,7 @@ fn mcp_module_tools() -> Vec<Value> {
                 },
                 "required": ["modules"]
             },
-            "annotations": {"readOnlyHint": true}
+            "annotations": mcp_read_only_annotations()
         }),
         json!({
             "name": "protean.get_module",
@@ -1768,7 +1773,7 @@ fn mcp_module_tools() -> Vec<Value> {
             "description": "Retrieves the status of a single module by id.",
             "inputSchema": id_only,
             "outputSchema": status,
-            "annotations": {"readOnlyHint": true}
+            "annotations": mcp_read_only_annotations()
         }),
         json!({
             "name": "protean.list_runtimes",
@@ -1804,7 +1809,7 @@ fn mcp_module_tools() -> Vec<Value> {
                 },
                 "required": ["runtimes"]
             },
-            "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false}
+            "annotations": mcp_read_only_annotations()
         }),
         json!({
             "name": "protean.module_versions",
@@ -1812,7 +1817,7 @@ fn mcp_module_tools() -> Vec<Value> {
             "description": "Retrieves a module's version history, newest first (for identifying rollback targets). Each entry's version is the revision rollback_module takes.",
             "inputSchema": id_only,
             "outputSchema": {"type": "object", "properties": {"versions": {"type": "array", "items": status}}, "required": ["versions"]},
-            "annotations": {"readOnlyHint": true}
+            "annotations": mcp_read_only_annotations()
         }),
         json!({
             "name": "protean.deploy_module",
@@ -2008,7 +2013,7 @@ fn mcp_trace_tools() -> [Value; 2] {
                 },
                 "required": ["enabled", "traces"]
             },
-            "annotations": {"readOnlyHint": true}
+            "annotations": mcp_read_only_annotations()
         }),
         json!({
             "name": "protean.module_metrics",
@@ -2028,7 +2033,7 @@ fn mcp_trace_tools() -> [Value; 2] {
                 },
                 "required": ["enabled", "metrics"]
             },
-            "annotations": {"readOnlyHint": true}
+            "annotations": mcp_read_only_annotations()
         }),
     ]
 }
@@ -6933,6 +6938,53 @@ mod tests {
             stopped["result"]["content"][0]["text"],
             "wasm trap: wasm `unreachable` instruction executed at inner"
         );
+    }
+
+    #[tokio::test]
+    async fn read_only_tools_carry_protean_read_only_annotations() {
+        let hub = Arc::new(ConsoleStreamHub::start(
+            Arc::new(TraceStore::new(8)),
+            Arc::new(TraceMetrics::new(4, 8)),
+            Arc::new(Source),
+            || 10_000,
+            ConsoleStreamSettings::default(),
+        ));
+        let (config, _) = config_service_with_bound_approval();
+        let router = router_with_mcp(Arc::new(Source), true);
+        let router = with_trace_surface(router, hub);
+        let router = with_config(router, config, Arc::new(PermissiveControlAuthorizer));
+        let router = with_shared_libs(router, Arc::new(Libs::new()), Arc::new(PermissiveControlAuthorizer));
+        let app = with_scopes(router, Arc::new(Scopes), Arc::new(PermissiveControlAuthorizer));
+        let (_, listed) = send(app, rpc("tools/list", json!({}))).await;
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        let annotations = |name: &str| {
+            tools.iter().find(|tool| tool["name"] == name).unwrap_or_else(|| panic!("{name} not listed"))
+                ["annotations"]
+                .clone()
+        };
+        // Every Java tool whose `annotations()` is `McpToolAnnotations.readOnly()`.
+        for name in [
+            "protean.list_modules",
+            "protean.get_module",
+            "protean.list_runtimes",
+            "protean.module_versions",
+            "protean.query_traces",
+            "protean.module_metrics",
+            "config.list",
+            "config.get",
+            "protean.list_shared_libs",
+            "protean.get_shared_lib",
+            "protean.scope_list",
+            "protean.scope_get",
+        ] {
+            assert_eq!(
+                annotations(name),
+                json!({"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false}),
+                "{name}"
+            );
+        }
+        // `ConfigSetTool` keeps `McpTool`'s null default, so Java omits the field.
+        assert!(annotations("config.set").is_null());
     }
 
     #[tokio::test]

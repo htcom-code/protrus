@@ -64,6 +64,12 @@ server→client request는 `srv:<monotonic-id>` correlation id, pending future, 
 | progress/cancel/meta | operation stage progress, cooperative cancellation registry, request/result metadata propagation |
 | logging | negotiated level과 server notification; secret redaction |
 
+tool annotation은 Java 각 도구의 `annotations()` 값을 그대로 싣는다. Java가 `McpToolAnnotations.readOnly()`를 쓰는
+읽기 도구(module·runtime·version·trace·config·shared-lib·scope 조회)는 모두 같은 함수 `mcp_read_only_annotations`로
+`readOnlyHint`·`idempotentHint: true`·`openWorldHint: false` 셋을 낸다. `config.set`은 Java `ConfigSetTool`이
+`McpTool` 기본값 `null`을 두므로 `annotations` 필드가 없다. 2026-11-01 이전에는 module·trace·config 읽기 도구 7개가
+`readOnlyHint`만 냈다.
+
 `resources/read`는 Java `McpResources.resolve`를 따른다: `protean://modules/{id}/{kind}`를 첫 `/`에서 나누고 `kind`는
 정확히 `versions`·`routes`만 받는다. 없는 module의 versions는 빈 배열, routes는 `module not found: <id>`
 `INVALID_ARGUMENT`이고, 그 밖의 uri는 `unknown resource uri: <uri>`다.

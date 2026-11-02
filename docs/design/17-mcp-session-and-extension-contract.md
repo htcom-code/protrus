@@ -426,7 +426,7 @@ Protean의 `debug.*` tools는 JDI로 JVM에 붙어 breakpoint·evaluate·redefin
 
 | Java | Rust | 사용자 영향 | 검증 |
 | --- | --- | --- | --- |
-| JDI 12개 도구(attach·launch·set_breakpoint·continue·step·get_variables·evaluate·redefine·terminate·list_sessions 포함) | 위 3개만 등록. breakpoint·step·evaluate는 wasmtime 38에 guest-debug API가 없어 미등록(재검토 조건: wasmtime이 guest debug API를 제공할 때, 사용자 결정 ④). redefine은 새 revision 재배포로 대체 | 대화형 디버깅이 없다. trap 사후 분석만 된다 | `debug_tools_are_gated_first_then_read_the_guest_traps` |
+| JDI 12개 도구(attach·launch·set_breakpoint·continue·step·get_variables·evaluate·redefine·terminate·list_sessions 포함) | 위 3개만 등록. breakpoint·step·evaluate는 wasmtime 38에 guest-debug API가 없어 미등록(재검토 조건: wasmtime이 guest debug API를 제공할 때, 사용자 결정 ④). 2026-11-02 재검토: wasmtime 50은 `Config::guest_debug`·breakpoint·single-step·frame local 읽기·`DebugHandler`를 제공해 조건이 풀렸고, 50으로 올린 뒤 대화형 도구를 따로 설계한다(evaluate의 임의 식 실행은 Wasm 대응이 없다). redefine은 새 revision 재배포로 대체 | 대화형 디버깅이 없다. trap 사후 분석만 된다 | `debug_tools_are_gated_first_then_read_the_guest_traps` |
 | `debug.frames`·`await_stop`은 `sessionId`로 세션을 고른다. `targetModuleId`는 null | module `id`로 고르고 authorizer에 그 id를 넘긴다. 세션이 없어 `mcp.debug.session-idle-timeout`은 미지원 | 세션 없이 module을 지정한다 | 같은 테스트 |
 | frame은 `{index, className, method, line}` | `{index, module, function, offset, file, line}` | Wasm에는 class가 없다 | `a_guest_trap_keeps_its_code_and_named_frames` |
 | `tools/list` 순서는 HashMap 순서(2026-10-30 jar 실측: 정해진 순서 없음) | 등록 순서(module → trace → config → shared-lib → scope → debug) | 순서에 기대지 않는다 | `mcp_module_tools_follow_the_protean_contract` |

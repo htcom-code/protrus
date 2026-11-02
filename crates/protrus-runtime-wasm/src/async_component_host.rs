@@ -8,6 +8,7 @@ use crate::component_host::{
     BridgeFailure, BridgeLimits, CancellationToken, HttpLimits, HttpRequest, HttpResponse,
     filter_response_headers, valid_header,
 };
+use crate::debug_session::{DebugSession, DebugSessions, PauseClock, SessionHandler};
 use crate::record_invocation_trace;
 use crate::shared_lib::{LinkedSharedLib, link_shared_libs_async, preflight_shared_libs};
 use crate::request_db::{
@@ -23,7 +24,7 @@ use std::sync::{
 };
 use std::time::Duration;
 use wasmtime::component::{Component, HasSelf, Linker, Resource};
-use wasmtime::{Config, Engine, Store};
+use wasmtime::{AsContextMut, Config, Engine, Store};
 
 pub(crate) mod bindings {
     wasmtime::component::bindgen!({
@@ -169,7 +170,14 @@ pub struct AsyncBridgeCapability {
 /// async instantiate/export APIs; a synchronous invocation against this engine is intentionally
 /// not provided by this migration slice.
 pub fn async_component_engine() -> Result<Engine, String> {
+    async_component_engine_with(false)
+}
+
+/// [`async_component_engine`], with wasmtime guest debugging on for a module under a debug
+/// session (design 17 §5.3).
+fn async_component_engine_with(guest_debug: bool) -> Result<Engine, String> {
     let mut config = Config::new();
+    config.guest_debug(guest_debug);
     config.wasm_component_model(true);
     // A guest trap's frames carry file:line when the module has DWARF (design 17 §5).
     config.wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Enable);
@@ -338,6 +346,7 @@ pub struct AsyncComponentInvocation {
     stream_bridges: AsyncStreamBridgeRegistry,
     shared_libs: Vec<LinkedSharedLib>,
     traces: Arc<TraceStore>,
+    debug: Option<Arc<DebugSessions>>,
 }
 
 impl AsyncComponentInvocation {
@@ -360,7 +369,14 @@ impl AsyncComponentInvocation {
             stream_bridges: AsyncStreamBridgeRegistry::default(),
             shared_libs: Vec::new(),
             traces,
+            debug: None,
         }
+    }
+
+    /// A debug session opened on this module applies to its requests from then on.
+    pub fn with_debug_sessions(mut self, sessions: Arc<DebugSessions>) -> Self {
+        self.debug = Some(sessions);
+        self
     }
 
     /// Links `shared_libs`, in order, into every invocation of this revision.
@@ -412,6 +428,15 @@ impl AsyncComponentInvocation {
         let on_trap = |error: &wasmtime::Error| {
             crate::trap::record_trap(&self.traces, &self.record, epoch_millis, error)
         };
+        let debug = self.debug.as_ref().and_then(|sessions| {
+            sessions
+                .for_module(self.record.module_id.as_str())
+                .map(|session| DebugAttach {
+                    session,
+                    record: self.record.clone(),
+                    idle_timeout: sessions.idle_timeout(),
+                })
+        });
         let result = match self.component_abi_version {
             1 => {
                 invoke_component_http_async_observed(
@@ -425,6 +450,7 @@ impl AsyncComponentInvocation {
                     self.database.as_ref(),
                     None,
                     Some(&on_trap),
+                    debug,
                 )
                 .await
             }
@@ -478,9 +504,15 @@ impl AsyncComponentInvocation {
 #[derive(Default)]
 pub struct AsyncComponentInvocationRegistry {
     entries: ArcSwap<BTreeMap<(ModuleId, Revision), Arc<AsyncComponentInvocation>>>,
+    debug: Arc<DebugSessions>,
 }
 
 impl AsyncComponentInvocationRegistry {
+    /// The debug sessions every invocation installed here consults (design 17 §5.3).
+    pub fn debug_sessions(&self) -> &Arc<DebugSessions> {
+        &self.debug
+    }
+
     /// Installs only the exact signed artifact selected by the deployment record. This mirrors
     /// the sync registry's digest/module/revision fence before the route can be published.
     pub fn install_verified_artifact(
@@ -565,7 +597,8 @@ impl AsyncComponentInvocationRegistry {
         let mut invocation =
             AsyncComponentInvocation::new(record, bytes, limits, fuel, deadline, traces)
                 .with_component_abi(abi, stream_bridges)
-                .with_shared_libs(shared_libs);
+                .with_shared_libs(shared_libs)
+                .with_debug_sessions(self.debug.clone());
         if let Some(database) = database {
             invocation = invocation.with_database(database);
         }
@@ -665,8 +698,16 @@ pub async fn invoke_component_http_async_linked(
         database,
         bridge,
         None,
+        None,
     )
     .await
+}
+
+/// A request of a module under a debug session.
+pub(crate) struct DebugAttach {
+    session: Arc<DebugSession>,
+    record: ModuleRecord,
+    idle_timeout: Duration,
 }
 
 /// Told the error of a failed instantiation or call before it is flattened to text, so a guest
@@ -713,6 +754,7 @@ pub async fn invoke_component_http_async_reporting(
         database,
         bridge,
         Some(&observe),
+        None,
     )
     .await
 }
@@ -729,6 +771,7 @@ async fn invoke_component_http_async_observed(
     database: Option<&AsyncDatabaseCapability>,
     bridge: Option<&AsyncBridgeCapability>,
     on_trap: TrapObserver<'_>,
+    debug: Option<DebugAttach>,
 ) -> Result<HttpResponse, String> {
     if cancellation.is_cancelled() {
         return Err("invocation cancelled".into());
@@ -743,10 +786,12 @@ async fn invoke_component_http_async_observed(
     {
         return Err("invalid request header".into());
     }
-    let engine = async_component_engine()?;
+    let engine = async_component_engine_with(debug.is_some())?;
     let component = Component::new(&engine, bytes).map_err(|error| error.to_string())?;
     let mut linker = async_component_linker(&engine)?;
     let deadline_cancellation = cancellation.clone();
+    // Time stopped at a breakpoint does not count against the deadline.
+    let clock = PauseClock::default();
     let mut host = match database {
         Some(database) => AsyncComponentHost::with_database(
             database.executor.clone(),
@@ -775,8 +820,10 @@ async fn invoke_component_http_async_observed(
         let cancellation = deadline_cancellation;
         let completed = completed.clone();
         let deadline_fired = deadline_fired.clone();
+        let clock = clock.clone();
+        let started = std::time::Instant::now();
         std::thread::spawn(move || {
-            std::thread::sleep(deadline);
+            clock.sleep_past(started, deadline, &completed);
             if !completed.load(Ordering::Acquire) {
                 deadline_fired.store(true, Ordering::Release);
                 cancellation.cancel();
@@ -814,6 +861,17 @@ async fn invoke_component_http_async_observed(
             };
         }
     };
+    if let Some(debug) = debug {
+        let handler = SessionHandler::new(
+            debug.session,
+            &debug.record,
+            debug.idle_timeout,
+            clock.clone(),
+        );
+        // A breakpoint that fails to patch only does not stop; the request still runs.
+        let _ = handler.apply_breakpoints(store.as_context_mut());
+        store.set_debug_handler(handler);
+    }
     let response = instance
         .call_handle(
             &mut store,

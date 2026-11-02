@@ -426,10 +426,61 @@ Protean의 `debug.*` tools는 JDI로 JVM에 붙어 breakpoint·evaluate·redefin
 
 | Java | Rust | 사용자 영향 | 검증 |
 | --- | --- | --- | --- |
-| JDI 12개 도구(attach·launch·set_breakpoint·continue·step·get_variables·evaluate·redefine·terminate·list_sessions 포함) | 위 3개만 등록. breakpoint·step·evaluate는 wasmtime 38에 guest-debug API가 없어 미등록(재검토 조건: wasmtime이 guest debug API를 제공할 때, 사용자 결정 ④). 2026-11-02 재검토: wasmtime 50은 `Config::guest_debug`·breakpoint·single-step·frame local 읽기·`DebugHandler`를 제공해 조건이 풀렸고, 50으로 올린 뒤 대화형 도구를 따로 설계한다(evaluate의 임의 식 실행은 Wasm 대응이 없다). redefine은 새 revision 재배포로 대체 | 대화형 디버깅이 없다. trap 사후 분석만 된다 | `debug_tools_are_gated_first_then_read_the_guest_traps` |
-| `debug.frames`·`await_stop`은 `sessionId`로 세션을 고른다. `targetModuleId`는 null | module `id`로 고르고 authorizer에 그 id를 넘긴다. 세션이 없어 `mcp.debug.session-idle-timeout`은 미지원 | 세션 없이 module을 지정한다 | 같은 테스트 |
+| JDI 12개 도구(attach·launch·set_breakpoint·continue·step·get_variables·evaluate·redefine·terminate·list_sessions 포함) | §5.1은 trap 3개. 대화형 도구는 wasmtime 50의 guest debug로 §5.3에서 더한다(evaluate·redefine·attach 제외) | §5.3 참고 | `debug_tools_are_gated_first_then_read_the_guest_traps` |
+| `debug.frames`·`await_stop`은 `sessionId`로 세션을 고른다. `targetModuleId`는 null | `sessionId`면 §5.3 session, `id`면 그 module의 trap(authorizer target은 그 id) | trap은 session 없이 module로 본다 | 같은 테스트 |
 | frame은 `{index, className, method, line}` | `{index, module, function, offset, file, line}` | Wasm에는 class가 없다 | `a_guest_trap_keeps_its_code_and_named_frames` |
 | `tools/list` 순서는 HashMap 순서(2026-10-30 jar 실측: 정해진 순서 없음) | 등록 순서(module → trace → config → shared-lib → scope → debug) | 순서에 기대지 않는다 | `mcp_module_tools_follow_the_protean_contract` |
+
+### 5.3 2단계: 대화형 debug session (사용자 결정 2026-11-02)
+
+wasmtime 50의 guest debug(`Config::guest_debug`, store별 breakpoint·single-step, 멈춘 frame의 local 읽기,
+`DebugHandler`)를 쓴다. 1차 범위는 in-process async component(ABI 1)다. worker·OCI는 후속(worker 안에서 멈추므로
+protocol이 필요), ABI 2 stream component는 stream host의 deadline이 멈춘 시간을 빼지 못해 후속이다.
+
+- **session**: `debug.launch{id}`가 배포된 module 하나에 session을 연다(module당 하나).
+  Java launch는 deploy 입력으로 JDWP worker에 재배포하지만, Rust는 요청마다 engine·store를 새로 만들므로 재배포가
+  필요 없다: session이 있는 module의 **새** 요청은 `guest_debug` engine으로 컴파일되고(비용은 debug 중인 module만
+  치른다) store에 session handler와 breakpoint가 걸린다. 진행 중이던 요청에는 걸리지 않는다. `debug.terminate`는
+  멈춘 요청을 모두 continue로 풀고 session을 지운다. `debug.attach`(host:port)는 대응이 없어 등록하지 않는다.
+- **breakpoint 위치**: `{function}`(name section 이름 또는 `func[N]`, 그 함수의 첫 명령) 또는 `{offset}`(core module
+  기준 byte offset, `debug.frames`·`debug.traps`의 `offset`과 같은 단위). 명령 경계가 아니면 wasmtime이 다음 명령으로
+  옮긴다. `{file, line}`(DWARF)은 다음 PR이다(Protrus가 DWARF를 직접 읽어 offset으로 바꾼다).
+- **멈춤**: breakpoint에 걸리면 handler가 그 자리의 frame(안쪽부터 `{index, module, function, offset}`)과 frame마다
+  local 값을 snapshot으로 남기고, continue·step 명령을 기다린다. 기다리는 동안 요청 deadline은 흐르지 않고
+  (멈춘 시간을 뺀다), fuel은 wasm이 돌지 않아 줄지 않는다. 멈춘 채 `mcp.debug.session-idle-timeout`(기본 `PT30M`,
+  기동 때 읽음)을 넘으면 handler가 스스로 continue한다. 한 session에 여러 요청이 멈추면 먼저 멈춘 것이 현재 stop이고,
+  continue·step은 현재 stop에 작용한다.
+- **step**: DWARF가 없으므로 1차는 명령 단위다. `into`=다음 명령, `over`=깊이가 같거나 얕아진 다음 명령,
+  `out`=깊이가 얕아진 다음 명령. 줄 단위 step은 DWARF PR에서 더한다.
+
+| tool | 인자 | 결과 | Java 대응 |
+| --- | --- | --- | --- |
+| `debug.list_sessions` | 없음 | `{sessions:[{sessionId, vmName, idleMs, paused, lastStop}]}`, `vmName`은 module id, `lastStop`은 `function+0x<offset>` | 같다(`owner` 없음) |
+| `debug.launch` | `id` | `{sessionId, vmName, moduleId}`, text `debug-launch: <id> → session <sessionId>` | 같은 이름(입력은 deploy 입력 대신 배포된 module id, `workerPort`·`jdwpPort`·`paths` 없음) |
+| `debug.set_breakpoint` | `sessionId`, `function` 또는 `offset`(+`module`) | text `Breakpoint set` | `{sessionId, className, line}` |
+| `debug.continue` | `sessionId` | `Resumed` | 같다 |
+| `debug.step` | `sessionId`, `depth`(`over`·`into`·`out`, 기본 `over`) | `{depth}` | 같다(명령 단위) |
+| `debug.await_stop` | `sessionId` 또는 `id`, `timeoutMs` | `sessionId`: 다음 stop `{stopped, moduleId, function, offset, revision}` / `id`: §5.1 trap | `{stopped, className, method, line, threadId}` |
+| `debug.frames` | `sessionId` 또는 `id` | `sessionId`: 현재 stop의 frame / `id`: §5.1 | 같은 이름 |
+| `debug.get_variables` | `sessionId`, `frame`(기본 0) | `{local0: "21", …}` (Wasm local은 이름이 없다) | 같다(이름은 `-g` 대신 index) |
+| `debug.terminate` | `sessionId` | `Session terminated` | 같다 |
+
+모든 도구는 §5.1의 gate(`mcp.debug.enabled`)와 `ControlAction::Debug` 권한을 따른다. authorizer target은 Java
+`targetModuleId`처럼 `launch`와 trap 도구는 `id`, session 도구는 없음(null)이다. 필수 인자 누락과 잘못된 `depth`는
+protocol `INVALID_ARGUMENT`이고, 없는 session(`no debug session: <id>`)과 멈춰 있지 않은 session에 대한
+continue·step·frames·get_variables(`thread is not in a stopped state`)는 Java `IllegalStateException`처럼 code 없는
+도구 오류(`isError`)다. 이미 session이 있는 module의 launch는 `module <id> already has debug session <sessionId>`,
+session이 없는 topology(worker·OCI)는 `interactive debug sessions are not available in this execution mode`다.
+
+**non-parity**
+
+| Java | Rust | 사용자 영향 | 검증 |
+| --- | --- | --- | --- |
+| `debug.evaluate`(임의 Java 식), `debug.redefine`(class 교체), `debug.attach`(JDWP host:port) | 미등록 | 식 평가 대신 `get_variables`로 local을 본다. 고친 코드는 새 revision으로 배포한다 | `debug_session_tools_follow_protean_debug_tools` |
+| breakpoint는 `className:line` | `function`·`offset`(1차), `file:line`(DWARF, 다음 PR) | 위치를 함수나 offset으로 준다 | `a_debug_session_stops_a_request_at_a_function_breakpoint_and_resumes_it` |
+| step은 줄 단위 | 1차는 명령 단위 | step 한 번이 Wasm 명령 하나다 | 같은 테스트 |
+| variable은 이름→값 | `local<N>`→값 | 값만 보고 이름은 소스로 맞춘다 | 같은 테스트 |
+| 한 session에 여러 VM thread가 멈출 수 있고 `threadId`로 구분 | 멈춘 요청은 순서대로 쌓이고 가장 먼저 멈춘 것이 현재 stop | 동시에 멈춘 요청은 하나씩 다룬다 | `a_session_reports_each_stop_once_and_resumes_the_oldest_first` |
 
 ## 6. acceptance tests
 

@@ -89,7 +89,7 @@ async fn serve_worker(
     deployment
         .worker_proxy
         .record_traps_into(trace_store.traps().clone());
-    let debug = debug_surface(&registry, &trace_store);
+    let debug = Arc::new(debug_surface(&registry, &trace_store));
     deployment.reconcile_stored()?;
     let traces =
         protrus_host::trace_surface(&mut registry, trace_store, deployment.service.clone())?;
@@ -164,7 +164,7 @@ async fn serve_oci(
     let worker_proxy = deployment.worker_proxy.clone();
     let trace_store = Arc::new(TraceStore::new(1));
     worker_proxy.record_traps_into(trace_store.traps().clone());
-    let debug = debug_surface(&registry, &trace_store);
+    let debug = Arc::new(debug_surface(&registry, &trace_store));
     let watches = Arc::new(OciPairWatchRegistry::default());
     let control = Arc::new(deployment.control_plane(watches.clone()));
     control.reconcile_stored()?;
@@ -240,7 +240,18 @@ async fn serve_async_wasm(
         deployment.control_plane_source(),
     )?;
     // Guest traps are captured in this process (design 17 §5).
-    let debug = debug_surface(&registry, &deployment.traces);
+    // Interactive sessions stop requests in this process too (design 17 §5.3).
+    let sessions = deployment.invocations.debug_sessions().clone();
+    if let Some(timeout) = registry
+        .get("mcp.debug.session-idle-timeout")
+        .and_then(|entry| entry.value().as_str().map(str::to_owned))
+    {
+        sessions.set_idle_timeout(
+            protrus_runtime_wasm::debug_session::parse_iso_duration(&timeout)
+                .map_err(|error| format!("mcp.debug.session-idle-timeout: {error}"))?,
+        );
+    }
+    let debug = Arc::new(debug_surface(&registry, &deployment.traces).with_sessions(sessions));
     let application = apply_identity(
         with_metadata(protrus_web::with_trace_surface(
             protrus_web::with_config(
@@ -272,15 +283,12 @@ async fn serve_async_wasm(
 fn debug_surface(
     registry: &protrus_config::ConfigRegistry,
     traces: &TraceStore,
-) -> Arc<protrus_web::DebugSurface> {
+) -> protrus_web::DebugSurface {
     let enabled = registry
         .get("mcp.debug.enabled")
         .and_then(|entry| entry.value().as_bool())
         .unwrap_or(false);
-    Arc::new(protrus_web::DebugSurface::new(
-        traces.traps().clone(),
-        enabled,
-    ))
+    protrus_web::DebugSurface::new(traces.traps().clone(), enabled)
 }
 
 /// Protean mounts `/.well-known/oauth-protected-resource` only when

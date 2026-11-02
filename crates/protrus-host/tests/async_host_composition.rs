@@ -2715,6 +2715,80 @@ async fn a_guest_trap_is_kept_with_its_frames_for_the_debug_surface() {
 }
 
 #[tokio::test]
+async fn a_debug_session_stops_a_request_at_a_function_breakpoint_and_resumes_it() {
+    use protrus_runtime_wasm::debug_session::{BreakpointSpec, Resume, StepDepth};
+    let directory = TestDirectory::new();
+    let key = SigningKey::from_bytes(&[49; 32]);
+    let deployment = AsyncWasmDeployment::from_config(config(&directory, &key)).unwrap();
+    let mut bundle = artifact(&key, "1", &[]).bundle;
+    bundle.manifest.routes.push(Route {
+        method: "GET".into(),
+        path: "/trap".into(),
+    });
+    let signed = SignedArtifact::sign(bundle, "host-test", &key).unwrap();
+    let mut request = deploy_request(signed, 1, None, "debug-session");
+    request
+        .routes
+        .push(RouteKey::parse("GET", "/trap").unwrap());
+    deployment.deploy(request).unwrap();
+
+    // The trap names the guest function that also serves `/hello`.
+    assert_eq!(
+        get(deployment.router(), "/trap").await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let handler = deployment.traces.traps().recent(Some("hello"), 0, 1)[0].frames[0]
+        .function
+        .clone();
+
+    let sessions = deployment.invocations.debug_sessions().clone();
+    let session = sessions.launch("hello").unwrap();
+    session.set_breakpoint(BreakpointSpec::Function(handler.clone()));
+    let request = tokio::spawn(get(deployment.router(), "/hello"));
+    let stop = session
+        .await_stop(Duration::from_secs(10))
+        .await
+        .expect("the request stops");
+    assert_eq!((stop.module_id.as_str(), stop.revision), ("hello", 1));
+    assert_eq!(stop.frames[0].function, handler);
+    assert!(
+        !stop.frames[0].locals.is_empty(),
+        "the handler's locals are read"
+    );
+    assert!(
+        !request.is_finished(),
+        "the request waits at the breakpoint"
+    );
+
+    // A step stops again one instruction on, in the same request.
+    assert!(session.resume(Resume::Step(StepDepth::Into)));
+    let stepped = session
+        .await_stop(Duration::from_secs(10))
+        .await
+        .expect("the step stops");
+    assert!(stepped.seq > stop.seq);
+    assert_ne!(
+        (stepped.frames.len(), stepped.frames[0].offset),
+        (stop.frames.len(), stop.frames[0].offset)
+    );
+    assert!(session.resume(Resume::Continue));
+    assert_eq!(
+        request.await.unwrap(),
+        (StatusCode::OK, b"GET /hello".to_vec())
+    );
+
+    // Terminating releases a stopped request; later requests run without the session.
+    let request = tokio::spawn(get(deployment.router(), "/hello"));
+    session
+        .await_stop(Duration::from_secs(10))
+        .await
+        .expect("the request stops");
+    assert!(sessions.terminate(&session.id));
+    assert_eq!(request.await.unwrap().0, StatusCode::OK);
+    assert_eq!(get(deployment.router(), "/hello").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn a_worker_reports_its_guest_trap_to_the_host_proxy() {
     let directory = TestDirectory::new();
     let sockets = SocketDirectory(std::env::temp_dir().join(format!(

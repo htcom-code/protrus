@@ -2146,7 +2146,7 @@ fn mcp_tool_action(name: &str) -> Option<ControlAction> {
         "protean.approve_module" => ControlAction::Approve,
         "protean.reject_module" => ControlAction::Reject,
         "config.set" => ControlAction::Configure,
-        "debug.frames" | "debug.await_stop" | "debug.traps" => ControlAction::Debug,
+        name if debug::MCP_DEBUG_TOOLS.contains(&name) => ControlAction::Debug,
         "protean.scope_create" | "protean.scope_open" | "protean.scope_close" => {
             ControlAction::ManageScope
         }
@@ -6838,6 +6838,178 @@ mod tests {
         assert_eq!(events[2]["result"]["content"][0]["text"], r#"done, meta {"progressToken":9}"#);
     }
     #[tokio::test]
+    async fn debug_session_tools_follow_protean_debug_tools() {
+        use protrus_observe::TrapStore;
+        use protrus_runtime_wasm::debug_session::DebugSessions;
+        let store = Arc::new(McpSessionStore::default());
+        let sessions = Arc::new(DebugSessions::default());
+        let surface = |sessions: Option<Arc<DebugSessions>>| {
+            let surface = DebugSurface::new(Arc::new(TrapStore::new(8)), true);
+            Arc::new(match sessions {
+                Some(sessions) => surface.with_sessions(sessions),
+                None => surface,
+            })
+        };
+        let deny = Arc::new(DenyAndRecordAuthorizer(std::sync::Mutex::new(Vec::new())));
+        let app = |authorizer: Arc<dyn ControlAuthorizer>, surface: Arc<DebugSurface>| {
+            with_debug_surface(
+                router_with_mcp_session_store(Arc::new(Source), store.clone(), authorizer),
+                surface,
+            )
+        };
+        let open = || {
+            app(
+                Arc::new(PermissiveControlAuthorizer),
+                surface(Some(sessions.clone())),
+            )
+        };
+        let call = |name: &'static str, arguments: Value| {
+            let app = open();
+            async move { send(app, mcp_call(name, arguments)).await.1 }
+        };
+        let text = |result: &Value| {
+            result["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+
+        // Listed as Java's tools, without evaluate, redefine, or attach.
+        let (_, listed) = send(open(), rpc("tools/list", json!({}))).await;
+        let names: Vec<_> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect();
+        for name in [
+            "debug.list_sessions",
+            "debug.launch",
+            "debug.set_breakpoint",
+            "debug.continue",
+            "debug.step",
+            "debug.get_variables",
+            "debug.terminate",
+        ] {
+            assert!(names.iter().any(|listed| listed == name), "{name}");
+        }
+        for name in ["debug.evaluate", "debug.redefine", "debug.attach"] {
+            assert!(!names.iter().any(|listed| listed == name), "{name}");
+        }
+
+        // Java asks the authorizer for DEBUG on launch's id and on nothing for a session tool.
+        send(
+            app(deny.clone(), surface(Some(sessions.clone()))),
+            mcp_call("debug.launch", json!({"id": "hello"})),
+        )
+        .await;
+        send(
+            app(deny.clone(), surface(Some(sessions.clone()))),
+            mcp_call("debug.continue", json!({"sessionId": "wasm-9"})),
+        )
+        .await;
+        assert_eq!(
+            *deny.0.lock().unwrap(),
+            vec![
+                (None, ControlAction::Debug, Some("hello".into())),
+                (None, ControlAction::Debug, None)
+            ]
+        );
+
+        let launched = call("debug.launch", json!({"id": "hello"})).await;
+        let id = launched["result"]["structuredContent"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(launched["result"]["structuredContent"]["vmName"], "hello");
+        assert_eq!(
+            text(&launched),
+            format!("debug-launch: hello → session {id}")
+        );
+        let again = call("debug.launch", json!({"id": "hello"})).await;
+        assert_eq!(again["result"]["isError"], true);
+        assert_eq!(
+            text(&again),
+            format!("module hello already has debug session {id}")
+        );
+
+        let listed = call("debug.list_sessions", json!({})).await;
+        assert_eq!(text(&listed), "1 debug session(s)");
+        assert_eq!(
+            listed["result"]["structuredContent"]["sessions"][0]["sessionId"],
+            id.as_str()
+        );
+        assert_eq!(
+            listed["result"]["structuredContent"]["sessions"][0]["paused"],
+            false
+        );
+
+        let set = call(
+            "debug.set_breakpoint",
+            json!({"sessionId": id, "function": "handle"}),
+        )
+        .await;
+        assert_eq!(text(&set), "Breakpoint set");
+        assert!(set["result"].get("structuredContent").is_none());
+        let missing = call("debug.set_breakpoint", json!({"sessionId": id})).await;
+        assert_eq!(
+            missing["error"]["message"],
+            "[INVALID_ARGUMENT] missing required argument: function"
+        );
+        let bad_depth = call("debug.step", json!({"sessionId": id, "depth": "sideways"})).await;
+        assert_eq!(
+            bad_depth["error"]["message"],
+            "[INVALID_ARGUMENT] depth must be over|into|out: sideways"
+        );
+
+        // Nothing is stopped: Java's IllegalStateException is a plain tool error.
+        for (name, arguments) in [
+            ("debug.continue", json!({"sessionId": id})),
+            ("debug.step", json!({"sessionId": id})),
+            ("debug.frames", json!({"sessionId": id})),
+            ("debug.get_variables", json!({"sessionId": id})),
+        ] {
+            let result = call(name, arguments).await;
+            assert_eq!(
+                (result["result"]["isError"].clone(), text(&result)),
+                (json!(true), "thread is not in a stopped state".into()),
+                "{name}"
+            );
+        }
+        let waited = call(
+            "debug.await_stop",
+            json!({"sessionId": id, "timeoutMs": 10}),
+        )
+        .await;
+        assert_eq!(
+            waited["result"]["structuredContent"],
+            json!({"stopped": false})
+        );
+        let unknown = call("debug.continue", json!({"sessionId": "wasm-404"})).await;
+        assert_eq!(text(&unknown), "no debug session: wasm-404");
+        let no_id = call("debug.continue", json!({})).await;
+        assert_eq!(
+            no_id["error"]["message"],
+            "[INVALID_ARGUMENT] missing required argument: sessionId"
+        );
+
+        let ended = call("debug.terminate", json!({"sessionId": id})).await;
+        assert_eq!(text(&ended), "Session terminated");
+        assert!(sessions.get(&id).is_none());
+
+        // A topology without sessions (worker, OCI) says so.
+        let (_, absent) = send(
+            app(Arc::new(PermissiveControlAuthorizer), surface(None)),
+            mcp_call("debug.launch", json!({"id": "hello"})),
+        )
+        .await;
+        assert_eq!(
+            text(&absent),
+            "interactive debug sessions are not available in this execution mode"
+        );
+    }
+
+    #[tokio::test]
     async fn debug_tools_are_gated_first_then_read_the_guest_traps() {
         use protrus_observe::{GuestFrame, GuestTrap, TrapStore};
         let traps = Arc::new(TrapStore::new(8));
@@ -6892,7 +7064,7 @@ mod tests {
 
         // Past the gate, strict mode checks the arguments; without it the tool reads them.
         let open = || app(Arc::new(PermissiveControlAuthorizer), Some(surface.clone()));
-        let (_, strict) = send(open(), mcp_call("debug.frames", json!({}))).await;
+        let (_, strict) = send(open(), mcp_call("debug.frames", json!({"id": 5}))).await;
         assert_eq!(strict["result"]["_meta"][MCP_PROBLEM_META_KEY]["code"], "INVALID_ARGUMENT");
         store.set_strict_schema(false);
         let (_, missing) = send(open(), mcp_call("debug.frames", json!({}))).await;

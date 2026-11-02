@@ -173,7 +173,10 @@ pub fn async_component_engine() -> Result<Engine, String> {
     config.wasm_component_model(true);
     // A guest trap's frames carry file:line when the module has DWARF (design 17 §5).
     config.wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Enable);
-    config.async_support(true);
+    // Wasmtime 50 turns component-model concurrency on by default, which runs `call_async` on the
+    // store's event loop and rejects the nested call a shared-lib forward makes. Protrus uses no
+    // component-model-async feature, so it keeps the fiber-based calls it had on wasmtime 38.
+    config.concurrency_support(false);
     config.consume_fuel(true);
     config.epoch_interruption(true);
     Engine::new(&config).map_err(|error| error.to_string())

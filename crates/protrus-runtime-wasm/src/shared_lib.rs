@@ -34,7 +34,7 @@ fn exported_interfaces(
 ) -> Result<Exports, String> {
     let mut exports = Exports::new();
     for (name, item) in component.component_type().exports(engine) {
-        let ComponentItem::ComponentInstance(instance) = item else {
+        let ComponentItem::ComponentInstance(instance) = item.ty else {
             continue;
         };
         if name.starts_with(HOST_NAMESPACE) {
@@ -45,7 +45,7 @@ fn exported_interfaces(
         }
         let mut functions = Vec::new();
         for (function, item) in instance.exports(engine) {
-            match item {
+            match item.ty {
                 ComponentItem::ComponentFunc(ty) => {
                     if ty.params().any(|(_, ty)| is_resource(&ty))
                         || ty.results().any(|ty| is_resource(&ty))
@@ -118,7 +118,7 @@ pub fn preflight_shared_libs<T: 'static>(
             for (function, _) in &functions {
                 let name = format!("{interface}.{function}");
                 instance
-                    .func_new(function, move |_, _, _| {
+                    .func_new(function, move |_, _, _, _| {
                         Err(wasmtime::Error::msg(format!(
                             "{name} is a preflight stand-in"
                         )))
@@ -132,13 +132,13 @@ pub fn preflight_shared_libs<T: 'static>(
         let Some((lib, functions)) = provided.get(interface) else {
             continue;
         };
-        let ComponentItem::ComponentInstance(imported) = item else {
+        let ComponentItem::ComponentInstance(imported) = item.ty else {
             return Err(format!(
                 "module import {interface} is not an interface of shared lib {lib}"
             ));
         };
         for (function, item) in imported.exports(engine) {
-            let ComponentItem::ComponentFunc(wanted) = item else {
+            let ComponentItem::ComponentFunc(wanted) = item.ty else {
                 return Err(format!(
                     "module import {interface}.{function} is not a function of shared lib {lib}"
                 ));
@@ -200,9 +200,8 @@ pub fn link_shared_libs<T: 'static>(
             for (function, _) in functions {
                 let func = export_func(store, &instance, &interface, &function)?;
                 forwarded
-                    .func_new(&function, move |mut store, params, results| {
-                        func.call(&mut store, params, results)?;
-                        func.post_return(&mut store)
+                    .func_new(&function, move |mut store, _, params, results| {
+                        func.call(&mut store, params, results)
                     })
                     .map_err(|error| error.to_string())?;
             }
@@ -231,11 +230,8 @@ pub async fn link_shared_libs_async<T: Send + 'static>(
             for (function, _) in functions {
                 let func = export_func(store, &instance, &interface, &function)?;
                 forwarded
-                    .func_new_async(&function, move |mut store, params, results| {
-                        Box::new(async move {
-                            func.call_async(&mut store, params, results).await?;
-                            func.post_return_async(&mut store).await
-                        })
+                    .func_new_async(&function, move |mut store, _, params, results| {
+                        Box::new(async move { func.call_async(&mut store, params, results).await })
                     })
                     .map_err(|error| error.to_string())?;
             }
@@ -290,16 +286,17 @@ mod tests {
         }
     }
 
-    fn engine(async_support: bool) -> Engine {
+    fn engine() -> Engine {
         let mut config = Config::new();
         config.wasm_component_model(true);
-        config.async_support(async_support);
+        // As the production engines: a lib export is called from inside the module's call.
+        config.concurrency_support(false);
         Engine::new(&config).unwrap()
     }
 
     #[test]
     fn a_module_calls_a_lib_export_through_the_sync_linker() {
-        let engine = engine(false);
+        let engine = engine();
         let consumer = Component::new(&engine, wat::parse_str(CONSUMER).unwrap()).unwrap();
         let libs = [lib("math", MATH_LIB)];
         preflight_shared_libs(&engine, &mut Linker::<()>::new(&engine), &consumer, &libs).unwrap();
@@ -315,7 +312,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_module_calls_a_lib_export_through_the_async_linker() {
-        let engine = engine(true);
+        let engine = engine();
         let consumer = Component::new(&engine, wat::parse_str(CONSUMER).unwrap()).unwrap();
         let libs = [lib("math", MATH_LIB)];
         let mut linker = Linker::new(&engine);
@@ -335,7 +332,7 @@ mod tests {
 
     #[test]
     fn preflight_rejects_a_missing_lib_a_type_mismatch_and_a_host_namespace_export() {
-        let engine = engine(false);
+        let engine = engine();
         let consumer = Component::new(&engine, wat::parse_str(CONSUMER).unwrap()).unwrap();
         // Without the lib the module's import stays unsatisfied.
         let mut linker = Linker::<()>::new(&engine);

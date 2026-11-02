@@ -271,6 +271,9 @@ push하려 했던 값이 아닌, worker가 실제로 load한 artifact·dependenc
 | `Status` | liveness, binding, inflight, generation | n/a |
 | `Cancel` | invocation/stream cancellation | invocation id |
 
+guest trap은 명령이 아니라 data plane으로 돌아온다: worker는 trap으로 끝난 요청의 500 응답에 private 헤더
+`x-protrus-guest-trap`을 싣고, host proxy가 그 헤더를 떼어 debug surface의 `TrapStore`에 기록한다(설계 17 §5.1).
+
 모든 mutation reply는 `(operation_id, outcome, observed_state, retryable)`를 포함한다. timeout 뒤
 host가 재시도해도 worker가 같은 operation을 두 번 실행하지 않도록 최근 결과를 bounded journal에
 보관한다.

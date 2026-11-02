@@ -83,21 +83,28 @@ async fn serve_worker(
     if let Some(scopes) = &scopes {
         scopes.bind_config(&mut registry)?;
     }
+    // Workers report guest traps through the proxy (design 17 §5.1), as reconcile may already
+    // serve requests.
+    let trace_store = Arc::new(TraceStore::new(1));
+    deployment
+        .worker_proxy
+        .record_traps_into(trace_store.traps().clone());
+    let debug = debug_surface(&registry, &trace_store);
     deployment.reconcile_stored()?;
-    let traces = protrus_host::trace_surface(
-        &mut registry,
-        Arc::new(TraceStore::new(1)),
-        deployment.service.clone(),
-    )?;
+    let traces =
+        protrus_host::trace_surface(&mut registry, trace_store, deployment.service.clone())?;
     let service = deployment.service.clone();
     let mount = mcp.mount(&mut registry, move |listener| service.add_change_listener(listener))?;
     let application = with_scopes(
-        protrus_web::router_with_worker_dispatch_and_mcp(
-            deployment.service.clone(),
-            deployment.router.clone(),
-            deployment.worker_proxy.clone(),
-            mount,
-            authorizer.clone(),
+        protrus_web::with_debug_surface(
+            protrus_web::router_with_worker_dispatch_and_mcp(
+                deployment.service.clone(),
+                deployment.router.clone(),
+                deployment.worker_proxy.clone(),
+                mount,
+                authorizer.clone(),
+            ),
+            debug,
         ),
         scopes,
         authorizer.clone(),
@@ -155,6 +162,9 @@ async fn serve_oci(
     registry.bind("worker.container.auto-restart", auto_restart.clone())?;
     let routes = deployment.router.clone();
     let worker_proxy = deployment.worker_proxy.clone();
+    let trace_store = Arc::new(TraceStore::new(1));
+    worker_proxy.record_traps_into(trace_store.traps().clone());
+    let debug = debug_surface(&registry, &trace_store);
     let watches = Arc::new(OciPairWatchRegistry::default());
     let control = Arc::new(deployment.control_plane(watches.clone()));
     control.reconcile_stored()?;
@@ -165,8 +175,7 @@ async fn serve_oci(
     if let Some(scopes) = &scopes {
         scopes.bind_config(&mut registry)?;
     }
-    let traces =
-        protrus_host::trace_surface(&mut registry, Arc::new(TraceStore::new(1)), control.clone())?;
+    let traces = protrus_host::trace_surface(&mut registry, trace_store, control.clone())?;
     let metrics = Arc::new(PairWatchMetrics::default());
     let _scheduler = OciPairWatchScheduler::start(
         watches,
@@ -175,12 +184,15 @@ async fn serve_oci(
         Arc::new(PairWatchTelemetry::new(metrics)),
     )?;
     let application = with_scopes(
-        protrus_web::router_with_worker_dispatch_and_mcp(
-            control,
-            routes,
-            worker_proxy,
-            mount,
-            authorizer.clone(),
+        protrus_web::with_debug_surface(
+            protrus_web::router_with_worker_dispatch_and_mcp(
+                control,
+                routes,
+                worker_proxy,
+                mount,
+                authorizer.clone(),
+            ),
+            debug,
         ),
         scopes,
         authorizer.clone(),
@@ -227,15 +239,8 @@ async fn serve_async_wasm(
         deployment.traces.clone(),
         deployment.control_plane_source(),
     )?;
-    // Guest traps are captured in this process, so the debug surface is served here (design 17 §5).
-    let debug_enabled = registry
-        .get("mcp.debug.enabled")
-        .and_then(|entry| entry.value().as_bool())
-        .unwrap_or(false);
-    let debug = Arc::new(protrus_web::DebugSurface::new(
-        deployment.traces.traps().clone(),
-        debug_enabled,
-    ));
+    // Guest traps are captured in this process (design 17 §5).
+    let debug = debug_surface(&registry, &deployment.traces);
     let application = apply_identity(
         with_metadata(protrus_web::with_trace_surface(
             protrus_web::with_config(
@@ -260,6 +265,22 @@ async fn serve_async_wasm(
         identity,
     );
     serve(application, listen_address, mcp).await
+}
+
+/// The debug tools over `traces`' guest traps, gated by `mcp.debug.enabled` as the host read
+/// it at startup (design 17 §5.1).
+fn debug_surface(
+    registry: &protrus_config::ConfigRegistry,
+    traces: &TraceStore,
+) -> Arc<protrus_web::DebugSurface> {
+    let enabled = registry
+        .get("mcp.debug.enabled")
+        .and_then(|entry| entry.value().as_bool())
+        .unwrap_or(false);
+    Arc::new(protrus_web::DebugSurface::new(
+        traces.traps().clone(),
+        enabled,
+    ))
 }
 
 /// Protean mounts `/.well-known/oauth-protected-resource` only when

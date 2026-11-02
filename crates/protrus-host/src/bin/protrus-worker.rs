@@ -15,8 +15,8 @@ use protrus_core::{GenerationId, ModuleId, ObservedBinding, ObservedState, Revis
 use protrus_runtime_wasm::{
     async_component_host::{
         AsyncDatabaseCapability, AsyncStreamBridgeRegistry, AsyncStreamBridgeService,
-        StreamProducerFuture, invoke_component_http_async_linked,
-        invoke_component_http_stream_async_linked,
+        StreamProducerFuture, invoke_component_http_async_reporting,
+        invoke_component_http_stream_async_reporting,
     },
     shared_lib::LinkedSharedLib,
     component_host::{BridgeFailure, HttpLimits, HttpRequest},
@@ -24,10 +24,11 @@ use protrus_runtime_wasm::{
     stream::{DEFAULT_STREAM_TOTAL_BYTES, StreamFailure, StreamProducer},
 };
 use protrus_runtime_worker::{
-    Hello, MutationCommand, MutationKind, MutationReply, PROTOCOL_VERSION, WorkerAgent,
-    WorkerIdentity, WorkerStreamChunkFrame, WorkerStreamCloseFrame, WorkerStreamCloseReply,
-    WorkerStreamFrameReceiver, WorkerStreamOpenFrame, WorkerStreamOpenReply, WorkerStreamReadFrame,
-    WorkerStreamReadReply, WorkerStreamSessionAccept, WorkerStreamSessionHello, transport,
+    GUEST_TRAP_HEADER, Hello, MutationCommand, MutationKind, MutationReply, PROTOCOL_VERSION,
+    WorkerAgent, WorkerIdentity, WorkerStreamChunkFrame, WorkerStreamCloseFrame,
+    WorkerStreamCloseReply, WorkerStreamFrameReceiver, WorkerStreamOpenFrame,
+    WorkerStreamOpenReply, WorkerStreamReadFrame, WorkerStreamReadReply, WorkerStreamSessionAccept,
+    WorkerStreamSessionHello, encode_guest_trap, transport,
 };
 use protrus_store_sqlx::PostgresExecutor;
 use serde::Deserialize;
@@ -640,6 +641,14 @@ async fn handle_http(State(state): State<WorkerHttpState>, request: Request<Body
         headers,
         body,
     };
+    // A guest trap goes back to the host proxy in a private header (design 17 §5.1).
+    let trapped = std::sync::Mutex::new(None);
+    let on_trap = |trap: String, frames: Vec<protrus_observe::GuestFrame>| {
+        *trapped
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(encode_guest_trap(&trap, &frames));
+    };
     let result = if state.component_abi_version == 2 {
         let host = match state.stream_bridges.invocation_host(
             protrus_runtime_wasm::component_host::CancellationToken::default(),
@@ -649,7 +658,7 @@ async fn handle_http(State(state): State<WorkerHttpState>, request: Request<Body
             Ok(host) => host,
             Err(_) => return response(StatusCode::INTERNAL_SERVER_ERROR, Vec::new(), Vec::new()),
         };
-        invoke_component_http_stream_async_linked(
+        invoke_component_http_stream_async_reporting(
             &state.component,
             &state.shared_libs,
             http_request,
@@ -659,10 +668,11 @@ async fn handle_http(State(state): State<WorkerHttpState>, request: Request<Body
             },
             10_000_000,
             host,
+            &on_trap,
         )
         .await
     } else {
-        invoke_component_http_async_linked(
+        invoke_component_http_async_reporting(
             &state.component,
             &state.shared_libs,
             http_request,
@@ -675,16 +685,30 @@ async fn handle_http(State(state): State<WorkerHttpState>, request: Request<Body
             protrus_runtime_wasm::component_host::CancellationToken::default(),
             state.database.as_ref(),
             None,
+            &on_trap,
         )
         .await
     };
     match result {
+        // The guest cannot forge a trap report.
         Ok(output) => response(
             StatusCode::from_u16(output.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            output.headers,
+            output
+                .headers
+                .into_iter()
+                .filter(|(name, _)| !name.eq_ignore_ascii_case(GUEST_TRAP_HEADER))
+                .collect(),
             output.body,
         ),
-        Err(_) => response(StatusCode::INTERNAL_SERVER_ERROR, Vec::new(), Vec::new()),
+        Err(_) => {
+            let report = trapped
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let headers = report
+                .map(|report| vec![(GUEST_TRAP_HEADER.to_owned(), report)])
+                .unwrap_or_default();
+            response(StatusCode::INTERNAL_SERVER_ERROR, headers, Vec::new())
+        }
     }
 }
 

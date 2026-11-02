@@ -2715,6 +2715,77 @@ async fn a_guest_trap_is_kept_with_its_frames_for_the_debug_surface() {
 }
 
 #[tokio::test]
+async fn a_worker_reports_its_guest_trap_to_the_host_proxy() {
+    let directory = TestDirectory::new();
+    let sockets = SocketDirectory(std::env::temp_dir().join(format!(
+        "pw-trap-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    )));
+    let key = SigningKey::from_bytes(&[48; 32]);
+    let deployment = WorkerProcessDeployment::from_config(WorkerProcessBootstrapConfig {
+        state_root: directory.0.join("state"),
+        artifact_root: directory.0.join("artifacts"),
+        control_socket_root: sockets.0.clone(),
+        worker_program: PathBuf::from(env!("CARGO_BIN_EXE_protrus-worker")),
+        worker_args: Vec::new(),
+        allowed_capabilities: BTreeSet::new(),
+        trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(&key))]),
+        database_provisioning: None,
+        config: Default::default(),
+        identity: None,
+    })
+    .unwrap();
+    let traps = std::sync::Arc::new(protrus_observe::TrapStore::new(8));
+    deployment.worker_proxy.record_traps_into(traps.clone());
+    // The fixture's `/trap` executes `unreachable`.
+    let mut bundle = artifact(&key, "1", &[]).bundle;
+    bundle.manifest.routes.push(Route {
+        method: "GET".into(),
+        path: "/trap".into(),
+    });
+    let signed = SignedArtifact::sign(bundle, "host-test", &key).unwrap();
+    let mut request = deploy_request(signed, 1, None, "worker-trap");
+    request
+        .routes
+        .push(RouteKey::parse("GET", "/trap").unwrap());
+    deployment.service.deploy(request).unwrap();
+
+    assert_eq!(
+        get(deployment.application(), "/hello").await.0,
+        StatusCode::OK
+    );
+    assert!(
+        traps.recent(None, 0, 10).is_empty(),
+        "a served request reports no trap"
+    );
+    let response = deployment
+        .application()
+        .oneshot(Request::get("/trap").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        response
+            .headers()
+            .get(protrus_runtime_worker::GUEST_TRAP_HEADER)
+            .is_none()
+    );
+    let recorded = traps.recent(Some("hello"), 0, 10);
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(
+        (recorded[0].module_id.as_str(), recorded[0].revision),
+        ("hello", 1)
+    );
+    assert!(
+        recorded[0].trap.contains("unreachable"),
+        "{}",
+        recorded[0].trap
+    );
+    assert!(!recorded[0].frames.is_empty());
+}
+
+#[tokio::test]
 async fn database_grants_reject_unassigned_modules_and_unknown_scopes_and_shutdown_rolls_back() {
     let directory = TestDirectory::new();
     let key = SigningKey::from_bytes(&[31; 32]);

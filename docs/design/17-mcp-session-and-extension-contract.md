@@ -411,8 +411,16 @@ Protean의 `debug.*` tools는 JDI로 JVM에 붙어 breakpoint·evaluate·redefin
   `debug surface disabled (protean.mcp.debug.enabled=false)`로 끝낸다. 켜져 있으면 authorizer에 `ControlAction::Debug`
   (`DEBUG`)를 묻는다. 필수 인자 누락은 Java `str(args, key)`처럼 protocol `INVALID_ARGUMENT`
   `missing required argument: <key>`다. annotation은 Java `OBSERVE`(readOnly·idempotent, openWorld false).
-- **범위**: host 바이너리는 `async-wasm`에서만 surface를 붙인다(사용자 결정 ③). `worker`·`oci`의 trap은 worker 프로세스
-  안에 있어 protocol 메시지가 필요하므로 후속이고, 그 모드에서 debug 도구는 `DEBUG_DISABLED`다.
+- **범위**: host 바이너리는 세 모드 모두 surface를 붙인다. `async-wasm`은 같은 프로세스에서 trap을 잡는다(사용자 결정 ③).
+- **worker·OCI 전달** (사용자 결정 2026-11-01: 응답 헤더): worker 바이너리는 호출이 guest trap으로 끝나면 자기 500
+  응답에 private 헤더 `x-protrus-guest-trap`(URL-safe base64 JSON `{trap, frames}`)을 싣는다. 헤더는 4096 byte 이하로
+  묶고, 넘으면 바깥 frame부터 버린다(gateway 헤더 한도, 예: Node 기본 16 KiB). guest가 정상 응답에 같은 이름의 헤더를
+  넣으면 worker가 지운다. host `WorkerHttpProxy`는 그 헤더를 **항상** 떼어 내고, `record_traps_into`로 받은 `TrapStore`에
+  proxy가 아는 module id·revision과 host 시각으로 기록한다. 깨진 값은 기록하지 않는다. OCI는 같은 worker 바이너리와
+  gateway를 거친다. 새 control 채널은 없다. 2026-11-01 이전에는 `worker`·`oci` 모드에서 debug 도구가 늘 `DEBUG_DISABLED`였다.
+  검증: `a_worker_reports_its_guest_trap_to_the_host_proxy`(실제 worker 프로세스),
+  `proxy_records_a_reported_guest_trap_and_never_forwards_the_header`,
+  `a_guest_trap_report_fits_the_header_bound_keeping_inner_frames`.
 
 **non-parity**
 

@@ -15,7 +15,7 @@ use crate::request_db::{
 };
 use arc_swap::ArcSwap;
 use protrus_core::{ModuleId, ModuleRecord, Revision, RuntimeError};
-use protrus_observe::TraceStore;
+use protrus_observe::{GuestFrame, TraceStore};
 use std::collections::BTreeMap;
 use std::sync::{
     Arc, Mutex,
@@ -670,6 +670,50 @@ pub async fn invoke_component_http_async_linked(
 /// trap keeps its backtrace (design 17 §5).
 pub(crate) type TrapObserver<'a> = Option<&'a (dyn Fn(&wasmtime::Error) + Sync)>;
 
+/// Told a failed call's guest trap and backtrace, as the worker binary reports it to the host
+/// (design 17 §5.1). Host errors and epoch interrupts are not traps and are not reported.
+pub type GuestTrapObserver<'a> = &'a (dyn Fn(String, Vec<GuestFrame>) + Sync);
+
+fn guest_trap_observer<'a>(
+    on_trap: GuestTrapObserver<'a>,
+) -> impl Fn(&wasmtime::Error) + Sync + 'a {
+    move |error: &wasmtime::Error| {
+        if let Some((trap, frames)) = crate::trap::guest_trap(error) {
+            on_trap(trap, frames);
+        }
+    }
+}
+
+/// [`invoke_component_http_async_linked`] that tells `on_trap` a guest trap.
+#[allow(clippy::too_many_arguments)] // Keeps the explicit capability/deadline boundary visible.
+pub async fn invoke_component_http_async_reporting(
+    bytes: &[u8],
+    shared_libs: &[LinkedSharedLib],
+    request: HttpRequest,
+    limits: HttpLimits,
+    fuel: u64,
+    deadline: Option<Duration>,
+    cancellation: CancellationToken,
+    database: Option<&AsyncDatabaseCapability>,
+    bridge: Option<&AsyncBridgeCapability>,
+    on_trap: GuestTrapObserver<'_>,
+) -> Result<HttpResponse, String> {
+    let observe = guest_trap_observer(on_trap);
+    invoke_component_http_async_observed(
+        bytes,
+        shared_libs,
+        request,
+        limits,
+        fuel,
+        deadline,
+        cancellation,
+        database,
+        bridge,
+        Some(&observe),
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)] // Keeps the explicit capability/deadline boundary visible.
 async fn invoke_component_http_async_observed(
     bytes: &[u8],
@@ -845,6 +889,29 @@ pub async fn invoke_component_http_stream_async_linked(
     host: AsyncStreamingHost,
 ) -> Result<HttpResponse, String> {
     invoke_component_http_stream_async_inner(bytes, shared_libs, request, limits, fuel, host, None).await
+}
+
+/// [`invoke_component_http_stream_async_linked`] that tells `on_trap` a guest trap.
+pub async fn invoke_component_http_stream_async_reporting(
+    bytes: &[u8],
+    shared_libs: &[LinkedSharedLib],
+    request: HttpRequest,
+    limits: HttpLimits,
+    fuel: u64,
+    host: AsyncStreamingHost,
+    on_trap: GuestTrapObserver<'_>,
+) -> Result<HttpResponse, String> {
+    let observe = guest_trap_observer(on_trap);
+    invoke_component_http_stream_async_inner(
+        bytes,
+        shared_libs,
+        request,
+        limits,
+        fuel,
+        host,
+        Some(&observe),
+    )
+    .await
 }
 
 async fn invoke_component_http_stream_async_inner(

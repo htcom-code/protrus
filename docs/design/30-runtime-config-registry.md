@@ -101,7 +101,7 @@
 | mcp.enabled | RESTART_CONDITIONAL | false | P | 기동 시 `/platform/mcp` 마운트 (#11) |
 | mcp.stdio | RESTART_CONDITIONAL | false | P | 기동 시 stdio transport (#11) |
 | mcp.session.enabled | RESTART_CONDITIONAL | true | P | MCP session 발급 |
-| mcp.debug.enabled | RESTART_CONDITIONAL | false | P | debug 도구 실행 gate(설계 17 §5.1). `async-wasm` host가 기동 때 읽는다 |
+| mcp.debug.enabled | RESTART_CONDITIONAL | false | P | debug 도구 실행 gate(설계 17 §5.1). 세 모드의 host가 기동 때 읽는다 |
 | mcp.authorization.resource | RESTART_CONDITIONAL | — | P | metadata endpoint 마운트 |
 | bridge.auth-enabled | RESTART_CONDITIONAL | false | X (D5) | private socket bridge가 같은 목적을 이룬다(설계 07) |
 | worker.rpc-bridge | RESTART_CONDITIONAL | false | P\* | bridge service 등록 |

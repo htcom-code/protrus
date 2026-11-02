@@ -5,11 +5,13 @@
 //! process supervisor transports control messages over a local authenticated
 //! channel; the same protocol is reused by a future OCI adapter.
 use arc_swap::ArcSwap;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use protrus_core::{
     GenerationId, ModuleId, ModuleRecord, ObservedBinding, ObservedState, Revision, RuntimeBackend,
     RuntimeInfo, RuntimeState,
     RuntimeError,
 };
+use protrus_observe::{GuestFrame, GuestTrap, TrapStore};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -17,7 +19,7 @@ use std::{
     net::{IpAddr, SocketAddr, TcpStream},
     path::PathBuf,
     process::{Child, Command, ExitStatus},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 pub mod transport {
@@ -246,14 +248,54 @@ fn read_http_response(
 /// in-flight call retains its target while new calls resolve the new revision.
 pub struct WorkerHttpProxy {
     targets: ArcSwap<BTreeMap<(ModuleId, Revision), Arc<dyn WorkerHttpTarget>>>,
+    traps: OnceLock<Arc<TrapStore>>,
 }
 
 impl Default for WorkerHttpProxy {
     fn default() -> Self {
         Self {
             targets: ArcSwap::from_pointee(BTreeMap::new()),
+            traps: OnceLock::new(),
         }
     }
+}
+
+/// Private response header that carries a guest trap from the worker binary to the host proxy
+/// (design 17 §5.1): URL-safe base64 of JSON `{trap, frames}`. The worker drops a guest-set
+/// header of this name and the proxy always removes it, so it never reaches a client.
+pub const GUEST_TRAP_HEADER: &str = "x-protrus-guest-trap";
+
+/// Bound of the encoded header. Outer frames are dropped to fit, so a gateway's header limit
+/// (Node's default is 16 KiB) never turns a trap into a failed response.
+pub const MAX_GUEST_TRAP_HEADER_BYTES: usize = 4096;
+
+#[derive(Serialize, Deserialize)]
+struct GuestTrapReport {
+    trap: String,
+    frames: Vec<GuestFrame>,
+}
+
+/// The [`GUEST_TRAP_HEADER`] value for a trap, innermost frames kept.
+pub fn encode_guest_trap(trap: &str, frames: &[GuestFrame]) -> String {
+    let mut report = GuestTrapReport {
+        trap: trap.chars().take(256).collect(),
+        frames: frames.to_vec(),
+    };
+    loop {
+        let json = serde_json::to_vec(&report).expect("a trap report serializes");
+        let encoded = URL_SAFE_NO_PAD.encode(json);
+        if encoded.len() <= MAX_GUEST_TRAP_HEADER_BYTES || report.frames.is_empty() {
+            return encoded;
+        }
+        report.frames.pop();
+    }
+}
+
+/// The trap and frames of a [`GUEST_TRAP_HEADER`] value; `None` when it is malformed.
+pub fn decode_guest_trap(value: &str) -> Option<(String, Vec<GuestFrame>)> {
+    let json = URL_SAFE_NO_PAD.decode(value).ok()?;
+    let report: GuestTrapReport = serde_json::from_slice(&json).ok()?;
+    Some((report.trap, report.frames))
 }
 
 impl WorkerHttpProxy {
@@ -276,6 +318,12 @@ impl WorkerHttpProxy {
         self.targets.store(Arc::new(next));
     }
 
+    /// Records the guest traps workers report into `traps`, so the host's debug surface reads
+    /// them as it reads in-process traps (design 17 §5.1). Set once, before serving.
+    pub fn record_traps_into(&self, traps: Arc<TrapStore>) {
+        let _ = self.traps.set(traps);
+    }
+
     pub fn forward(
         &self,
         module_id: &ModuleId,
@@ -290,6 +338,25 @@ impl WorkerHttpProxy {
             .cloned()
             .ok_or(WorkerHttpError::Unavailable)?;
         let mut response = target.call(request)?;
+        let report = response.headers.remove(GUEST_TRAP_HEADER);
+        if let (Some(traps), Some((trap, frames))) = (
+            self.traps.get(),
+            report
+                .as_ref()
+                .and_then(|values| values.first())
+                .and_then(|value| decode_guest_trap(value)),
+        ) {
+            traps.record(GuestTrap {
+                seq: 0,
+                module_id: module_id.to_string(),
+                revision: revision.0,
+                epoch_millis: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_millis() as u64),
+                trap,
+                frames,
+            });
+        }
         validate_and_sanitize_response(&mut response, MAX_PROXY_BODY_BYTES)?;
         Ok(response)
     }
@@ -2108,6 +2175,90 @@ mod tests {
             ),
             Err(WorkerHttpError::Unavailable)
         );
+    }
+
+    #[test]
+    fn proxy_records_a_reported_guest_trap_and_never_forwards_the_header() {
+        struct Trapped(String);
+        impl WorkerHttpTarget for Trapped {
+            fn call(&self, _: WorkerHttpRequest) -> Result<WorkerHttpResponse, WorkerHttpError> {
+                Ok(WorkerHttpResponse {
+                    status: 500,
+                    headers: BTreeMap::from([(GUEST_TRAP_HEADER.into(), vec![self.0.clone()])]),
+                    body: vec![],
+                })
+            }
+        }
+        let frame = |index: usize| GuestFrame {
+            index,
+            module: Some("guest".into()),
+            function: format!("f{index}"),
+            offset: Some(index * 4),
+            file: Some("lib.rs".into()),
+            line: Some(index as u32),
+        };
+        let request = || WorkerHttpRequest {
+            method: "GET".into(),
+            path: "/worker/boom".into(),
+            query: None,
+            headers: BTreeMap::new(),
+            body: vec![],
+        };
+        let id = ModuleId::parse("worker-module").unwrap();
+        let report = encode_guest_trap(
+            "wasm trap: wasm `unreachable` instruction executed",
+            &[frame(0), frame(1)],
+        );
+
+        // Without a trap store the header is still removed.
+        let proxy = WorkerHttpProxy::default();
+        proxy.register(id.clone(), Revision(3), Arc::new(Trapped(report.clone())));
+        let response = proxy.forward(&id, &Revision(3), request()).unwrap();
+        assert_eq!(response.status, 500);
+        assert!(!response.headers.contains_key(GUEST_TRAP_HEADER));
+
+        let traps = Arc::new(TrapStore::new(8));
+        proxy.record_traps_into(traps.clone());
+        let response = proxy.forward(&id, &Revision(3), request()).unwrap();
+        assert!(!response.headers.contains_key(GUEST_TRAP_HEADER));
+        let recorded = traps.recent(Some("worker-module"), 0, 10);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].revision, 3);
+        assert_eq!(
+            recorded[0].trap,
+            "wasm trap: wasm `unreachable` instruction executed"
+        );
+        assert_eq!(recorded[0].frames, vec![frame(0), frame(1)]);
+
+        // A malformed report is dropped, not recorded.
+        proxy.register(
+            id.clone(),
+            Revision(4),
+            Arc::new(Trapped("not base64!".into())),
+        );
+        let response = proxy.forward(&id, &Revision(4), request()).unwrap();
+        assert!(!response.headers.contains_key(GUEST_TRAP_HEADER));
+        assert_eq!(traps.recent(None, 0, 10).len(), 1);
+    }
+
+    #[test]
+    fn a_guest_trap_report_fits_the_header_bound_keeping_inner_frames() {
+        let frames: Vec<GuestFrame> = (0..500)
+            .map(|index| GuestFrame {
+                index,
+                module: Some("guest".into()),
+                function: format!("a_long_function_name_{index}"),
+                offset: Some(index),
+                file: Some("lib.rs".into()),
+                line: Some(index as u32),
+            })
+            .collect();
+        let encoded = encode_guest_trap("wasm trap: out of bounds memory access", &frames);
+        assert!(encoded.len() <= MAX_GUEST_TRAP_HEADER_BYTES);
+        let (trap, kept) = decode_guest_trap(&encoded).unwrap();
+        assert_eq!(trap, "wasm trap: out of bounds memory access");
+        assert!(!kept.is_empty() && kept.len() < frames.len());
+        assert_eq!(kept[..], frames[..kept.len()]);
     }
 
     #[test]

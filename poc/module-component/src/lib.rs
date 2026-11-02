@@ -57,6 +57,9 @@ impl Guest for Module {
                 body: b"resource dropped".to_vec(),
             });
         }
+        if request.path == "/trap" {
+            core::arch::wasm32::unreachable()
+        }
         if request.path == "/db-trap" {
             let transaction = protrus::module::db::begin("test")
                 .map_err(|error| ModuleError::Internal(error.code))?;

@@ -2069,7 +2069,9 @@ name = "protrus-runtime-worker"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "base64",
  "protrus-core",
+ "protrus-observe",
  "serde",
  "serde_json",
  "thiserror 2.0.20",

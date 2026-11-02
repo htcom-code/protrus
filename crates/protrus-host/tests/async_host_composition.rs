@@ -76,6 +76,25 @@ fn fixture() -> &'static Vec<u8> {
     })
 }
 
+/// The async fixture built with the dev profile, so it carries DWARF.
+fn debug_fixture() -> &'static Vec<u8> {
+    static FIXTURE: OnceLock<Vec<u8>> = OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let script = root.join("poc/module-component/build-async-fixture.sh");
+        assert!(
+            Command::new("sh")
+                .arg(script)
+                .arg("debug")
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::read(root.join("poc/module-component/target/protrus-async-fixture-debug.wasm"))
+            .expect("read the async fixture with DWARF")
+    })
+}
+
 fn stream_fixture() -> &'static Vec<u8> {
     static FIXTURE: OnceLock<Vec<u8>> = OnceLock::new();
     FIXTURE.get_or_init(|| {
@@ -2786,6 +2805,73 @@ async fn a_debug_session_stops_a_request_at_a_function_breakpoint_and_resumes_it
     assert!(sessions.terminate(&session.id));
     assert_eq!(request.await.unwrap().0, StatusCode::OK);
     assert_eq!(get(deployment.router(), "/hello").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_debug_session_stops_at_a_source_line_and_steps_by_line() {
+    use protrus_runtime_wasm::debug_session::{BreakpointSpec, Resume, StepDepth};
+    let directory = TestDirectory::new();
+    let key = SigningKey::from_bytes(&[50; 32]);
+    let deployment = AsyncWasmDeployment::from_config(config(&directory, &key)).unwrap();
+    let mut bundle = artifact(&key, "1", &[]).bundle;
+    bundle
+        .files
+        .insert("component.wasm".into(), debug_fixture().clone());
+    let signed = SignedArtifact::sign(bundle, "host-test", &key).unwrap();
+    deployment
+        .deploy(deploy_request(signed, 1, None, "debug-lines"))
+        .unwrap();
+
+    // The guest's `/trap` check runs for every request, `/hello` included.
+    let source = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../poc/module-component/src/lib.rs"),
+    )
+    .unwrap();
+    let line = source
+        .lines()
+        .position(|text| text.contains(r#"request.path == "/trap""#))
+        .unwrap() as u32
+        + 1;
+
+    let sessions = deployment.invocations.debug_sessions().clone();
+    let session = sessions.launch("hello").unwrap();
+    session.set_breakpoint(BreakpointSpec::Line {
+        file: "lib.rs".into(),
+        line,
+    });
+    let request = tokio::spawn(get(deployment.router(), "/hello"));
+    let stop = session
+        .await_stop(Duration::from_secs(10))
+        .await
+        .expect("the request stops at the line");
+    let top = &stop.frames[0];
+    assert_eq!(
+        (top.file.as_deref(), top.line),
+        (Some("lib.rs"), Some(line)),
+        "{top:?}"
+    );
+    assert!(
+        stop.location().ends_with(&format!("lib.rs:{line}")),
+        "{}",
+        stop.location()
+    );
+
+    // Over steps to another line of the same function.
+    assert!(session.resume(Resume::Step(StepDepth::Over)));
+    let stepped = session
+        .await_stop(Duration::from_secs(10))
+        .await
+        .expect("the step stops");
+    let next = &stepped.frames[0];
+    assert_eq!(stepped.frames.len(), stop.frames.len(), "{next:?}");
+    assert_eq!(next.file.as_deref(), Some("lib.rs"));
+    assert_ne!(next.line, Some(line), "{next:?}");
+    assert!(session.resume(Resume::Continue));
+    assert_eq!(
+        request.await.unwrap(),
+        (StatusCode::OK, b"GET /hello".to_vec())
+    );
+    sessions.terminate(&session.id);
 }
 
 #[tokio::test]

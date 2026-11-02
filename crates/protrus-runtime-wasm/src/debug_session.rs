@@ -1,4 +1,3 @@
-
 //! Interactive debug sessions on Wasm (design 17 §5.3): Protean's `debug.launch`, breakpoints,
 //! continue/step, and the stopped frames and locals, over wasmtime's guest debugging.
 //!
@@ -15,10 +14,15 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, oneshot};
 use wasmtime::{AsContextMut, DebugEvent, DebugHandler, Module, ModulePC, StoreContextMut, Val};
 
-/// Where a breakpoint goes: a function's first instruction, or a byte offset in a core module
-/// (the unit of a frame's `offset`).
+/// Where a breakpoint goes: a source line (DWARF), a function's first instruction, or a byte
+/// offset in a core module (the unit of a frame's `offset`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BreakpointSpec {
+    /// A source file (its name, or a path suffix) and line; needs DWARF in the module.
+    Line {
+        file: String,
+        line: u32,
+    },
     /// A name-section function name, or `func[N]`.
     Function(String),
     Offset {
@@ -50,6 +54,9 @@ pub struct DebugFrame {
     pub module: Option<String>,
     pub function: String,
     pub offset: u32,
+    /// Source file name and line, with DWARF.
+    pub file: Option<String>,
+    pub line: Option<u32>,
     #[serde(skip)]
     pub locals: Vec<String>,
 }
@@ -64,11 +71,15 @@ pub struct DebugStop {
 }
 
 impl DebugStop {
-    /// `function+0x<offset>` of the innermost frame, as `lastStop` shows it.
+    /// Where the innermost frame stopped, as `lastStop` shows it: `function file:line` with
+    /// DWARF, else `function+0x<offset>`.
     pub fn location(&self) -> String {
         self.frames
             .first()
-            .map(|frame| format!("{}+{:#x}", frame.function, frame.offset))
+            .map(|frame| match (&frame.file, frame.line) {
+                (Some(file), Some(line)) => format!("{} {file}:{line}", frame.function),
+                _ => format!("{}+{:#x}", frame.function, frame.offset),
+            })
             .unwrap_or_default()
     }
 }
@@ -386,7 +397,17 @@ impl PauseClock {
     }
 }
 
-/// Names and function starts of one core module, read from its bytecode.
+/// One row range of a DWARF line table, in module PCs.
+struct LineRange {
+    start: u32,
+    end: u32,
+    /// The source path as DWARF names it; only its file name is shown (design 08).
+    path: String,
+    line: u32,
+    statement: bool,
+}
+
+/// Names, function starts, and the DWARF line table of one core module, read from its bytecode.
 #[derive(Default)]
 struct CoreModuleInfo {
     imported_functions: u32,
@@ -395,13 +416,74 @@ struct CoreModuleInfo {
     starts: Vec<u32>,
     /// Byte range of each defined function body.
     bodies: Vec<std::ops::Range<u32>>,
+    /// Sorted by start; empty without DWARF.
+    lines: Vec<LineRange>,
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// The rows of every line program, as ranges of module PCs. DWARF addresses in Wasm are
+/// relative to the code section's contents, which start at `code_start`.
+fn line_ranges(
+    sections: &HashMap<String, Vec<u8>>,
+    code_start: u32,
+) -> Result<Vec<LineRange>, gimli::Error> {
+    use gimli::{EndianSlice, LittleEndian};
+    let dwarf = gimli::Dwarf::load(|id| -> Result<_, gimli::Error> {
+        Ok(EndianSlice::new(
+            sections.get(id.name()).map(Vec::as_slice).unwrap_or(&[]),
+            LittleEndian,
+        ))
+    })?;
+    let mut ranges = Vec::new();
+    let mut units = dwarf.units();
+    while let Some(header) = units.next()? {
+        let unit = dwarf.unit(header)?;
+        let Some(program) = unit.line_program.clone() else {
+            continue;
+        };
+        let mut rows = program.rows();
+        let mut previous: Option<(u64, String, u32, bool)> = None;
+        while let Some((header, row)) = rows.next_row()? {
+            if let Some((start, path, line, statement)) = previous.take()
+                && row.address() > start
+            {
+                ranges.push(LineRange {
+                    start: code_start + start as u32,
+                    end: code_start + row.address() as u32,
+                    path,
+                    line,
+                    statement,
+                });
+            }
+            if row.end_sequence() {
+                continue;
+            }
+            let path = row
+                .file(header)
+                .and_then(|file| dwarf.attr_string(&unit, file.path_name()).ok())
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let line = row.line().map_or(0, |line| line.get() as u32);
+            previous = Some((row.address(), path, line, row.is_stmt()));
+        }
+    }
+    ranges.sort_by_key(|range| range.start);
+    Ok(ranges)
 }
 
 impl CoreModuleInfo {
     fn read(bytes: &[u8]) -> Self {
         let mut info = Self::default();
+        let mut code_start = 0;
+        let mut debug_sections = HashMap::new();
         for payload in wasmparser::Parser::new(0).parse_all(bytes).flatten() {
             match payload {
+                wasmparser::Payload::CodeSectionStart { range, .. } => {
+                    code_start = range.start as u32;
+                }
                 wasmparser::Payload::ImportSection(imports) => {
                     for import in imports.into_imports().flatten() {
                         if matches!(import.ty, wasmparser::TypeRef::Func(_)) {
@@ -419,6 +501,9 @@ impl CoreModuleInfo {
                     info.bodies.push(range.start as u32..range.end as u32);
                 }
                 wasmparser::Payload::CustomSection(section) => {
+                    if section.name().starts_with(".debug_") {
+                        debug_sections.insert(section.name().to_owned(), section.data().to_vec());
+                    }
                     if let wasmparser::KnownCustom::Name(names) = section.as_known() {
                         for name in names.flatten() {
                             if let wasmparser::Name::Function(map) = name {
@@ -432,7 +517,42 @@ impl CoreModuleInfo {
                 _ => {}
             }
         }
+        if !debug_sections.is_empty() {
+            info.lines = line_ranges(&debug_sections, code_start).unwrap_or_default();
+        }
         info
+    }
+
+    /// The source file name and line of `pc`, with DWARF.
+    fn location(&self, pc: u32) -> Option<(String, u32)> {
+        let index = self.lines.partition_point(|range| range.start <= pc);
+        let range = self.lines[..index]
+            .iter()
+            .rev()
+            .find(|range| range.end > pc)?;
+        (range.line > 0).then(|| (file_name(&range.path).to_owned(), range.line))
+    }
+
+    /// The first PC of each run of `file:line` statements. `file` is a file name or a path
+    /// suffix.
+    fn line_starts(&self, file: &str, line: u32) -> Vec<u32> {
+        let matches = |range: &LineRange| {
+            range.line == line
+                && (range.path.ends_with(file) || file_name(&range.path) == file_name(file))
+        };
+        let mut starts = Vec::new();
+        let mut previous_end = None;
+        for range in self
+            .lines
+            .iter()
+            .filter(|range| matches(range) && range.statement)
+        {
+            if previous_end != Some(range.start) {
+                starts.push(range.start);
+            }
+            previous_end = Some(range.end);
+        }
+        starts
     }
 
     fn function_name(&self, defined: u32) -> String {
@@ -454,14 +574,40 @@ impl CoreModuleInfo {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StepPlan {
-    None,
-    Into,
-    /// Stop at the next instruction at most this deep.
-    Over(usize),
-    /// Stop at the next instruction shallower than this.
-    Out(usize),
+/// Where a request is: stack depth, the innermost (module, pc), and its source line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Position {
+    depth: usize,
+    top: Option<(u64, u32)>,
+    line: Option<(String, u32)>,
+}
+
+/// A step in progress: what it does and where it started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StepPlan {
+    depth: StepDepth,
+    from: Position,
+}
+
+impl StepPlan {
+    /// Java steps by line; without DWARF a step is one Wasm instruction.
+    fn done(&self, at: &Position) -> bool {
+        let moved = match &self.from.line {
+            Some(_) => at.line.is_some() && at.line != self.from.line,
+            None => true,
+        };
+        match self.depth {
+            StepDepth::Out => at.depth < self.from.depth,
+            StepDepth::Over => at.depth < self.from.depth || (at.depth == self.from.depth && moved),
+            StepDepth::Into => {
+                if at.depth == self.from.depth {
+                    moved
+                } else {
+                    self.from.line.is_none() || at.line.is_some()
+                }
+            }
+        }
+    }
 }
 
 /// The debug handler of one request's store.
@@ -471,7 +617,7 @@ pub(crate) struct SessionHandler<T> {
     revision: u64,
     idle_timeout: Duration,
     clock: PauseClock,
-    plan: Arc<Mutex<StepPlan>>,
+    plan: Arc<Mutex<Option<StepPlan>>>,
     /// Resolved breakpoints: (module index in engine, pc).
     breakpoints: Arc<Mutex<Vec<(u64, u32)>>>,
     modules: Arc<Mutex<HashMap<u64, Arc<CoreModuleInfo>>>>,
@@ -507,7 +653,7 @@ impl<T> SessionHandler<T> {
             revision: record.revision.0,
             idle_timeout,
             clock,
-            plan: Arc::new(Mutex::new(StepPlan::None)),
+            plan: Arc::new(Mutex::new(None)),
             breakpoints: Arc::new(Mutex::new(Vec::new())),
             modules: Arc::new(Mutex::new(HashMap::new())),
             data: std::marker::PhantomData,
@@ -542,8 +688,11 @@ impl<T> SessionHandler<T> {
         for spec in &specs {
             for module in &modules {
                 let info = self.info(module);
-                let pc = match spec {
-                    BreakpointSpec::Function(name) => info.function_start(name),
+                let pcs: Vec<u32> = match spec {
+                    BreakpointSpec::Line { file, line } => info.line_starts(file, *line),
+                    BreakpointSpec::Function(name) => {
+                        info.function_start(name).into_iter().collect()
+                    }
                     BreakpointSpec::Offset {
                         module: wanted,
                         offset,
@@ -551,12 +700,13 @@ impl<T> SessionHandler<T> {
                         let named = wanted
                             .as_deref()
                             .is_none_or(|wanted| module.name() == Some(wanted));
-                        (named && info.contains(*offset)).then_some(*offset)
+                        (named && info.contains(*offset))
+                            .then_some(*offset)
+                            .into_iter()
+                            .collect()
                     }
                 };
-                if let Some(pc) = pc {
-                    resolved.push((module.clone(), pc));
-                }
+                resolved.extend(pcs.into_iter().map(|pc| (module.clone(), pc)));
             }
         }
         let Some(mut edit) = store.edit_breakpoints() else {
@@ -573,10 +723,38 @@ impl<T> SessionHandler<T> {
         Ok(())
     }
 
-    /// The stack at a stop, innermost first, and the innermost frame's (module, pc).
-    fn frames(&self, store: &mut StoreContextMut<'_, T>) -> (Vec<DebugFrame>, Option<(u64, u32)>) {
+    /// The request's position, without reading locals: this runs at every single-step event.
+    fn position(&self, store: &mut StoreContextMut<'_, T>) -> Position {
+        let mut position = Position {
+            depth: 0,
+            top: None,
+            line: None,
+        };
+        let exits: Vec<_> = store.debug_exit_frames().collect();
+        for exit in exits {
+            let mut frame = Some(exit);
+            while let Some(current) = frame {
+                if position.depth == 0 {
+                    let module = current.module(&mut *store).ok().flatten().cloned();
+                    let location = current
+                        .wasm_function_index_and_pc(&mut *store)
+                        .ok()
+                        .flatten();
+                    if let (Some(module), Some((_, pc))) = (module, location) {
+                        position.top = Some((module.debug_index_in_engine(), pc.raw()));
+                        position.line = self.info(&module).location(pc.raw());
+                    }
+                }
+                position.depth += 1;
+                frame = current.parent(&mut *store).ok().flatten();
+            }
+        }
+        position
+    }
+
+    /// The stack at a stop, innermost first, with each frame's locals.
+    fn frames(&self, store: &mut StoreContextMut<'_, T>) -> Vec<DebugFrame> {
         let mut frames = Vec::new();
-        let mut top = None;
         let exits: Vec<_> = store.debug_exit_frames().collect();
         for exit in exits {
             let mut frame = Some(exit);
@@ -588,9 +766,7 @@ impl<T> SessionHandler<T> {
                     .flatten();
                 if let (Some(module), Some((defined, pc))) = (module, location) {
                     let info = self.info(&module);
-                    if top.is_none() {
-                        top = Some((module.debug_index_in_engine(), pc.raw()));
-                    }
+                    let source = info.location(pc.raw());
                     let locals = current
                         .num_locals(&mut *store)
                         .map(|count| {
@@ -609,13 +785,15 @@ impl<T> SessionHandler<T> {
                         module: module.name().map(str::to_owned),
                         function: info.function_name(defined.as_u32()),
                         offset: pc.raw(),
+                        file: source.as_ref().map(|(file, _)| file.clone()),
+                        line: source.map(|(_, line)| line),
                         locals,
                     });
                 }
                 frame = current.parent(&mut *store).ok().flatten();
             }
         }
-        (frames, top)
+        frames
     }
 }
 
@@ -643,28 +821,25 @@ impl<T: Send + 'static> DebugHandler for SessionHandler<T> {
         let stop = if matches!(event, DebugEvent::Breakpoint)
             && !handler.session.terminated.load(Ordering::Acquire)
         {
-            let (frames, top) = handler.frames(&mut store);
-            let depth = frames.len();
-            let plan = *lock(&handler.plan);
-            let at_breakpoint = top.is_some_and(|top| lock(&handler.breakpoints).contains(&top));
-            let stepped = match plan {
-                StepPlan::None => false,
-                StepPlan::Into => true,
-                StepPlan::Over(limit) => depth <= limit,
-                StepPlan::Out(limit) => depth < limit,
-            };
-            (at_breakpoint || stepped).then_some((frames, depth))
+            let position = handler.position(&mut store);
+            let at_breakpoint = position
+                .top
+                .is_some_and(|top| lock(&handler.breakpoints).contains(&top));
+            let stepped = lock(&handler.plan)
+                .as_ref()
+                .is_some_and(|plan| plan.done(&position));
+            (at_breakpoint || stepped).then(|| (handler.frames(&mut store), position))
         } else {
             None
         };
         if stop.is_some() {
-            *lock(&handler.plan) = StepPlan::None;
+            *lock(&handler.plan) = None;
             if let Some(mut edit) = store.as_context_mut().edit_breakpoints() {
                 let _ = edit.single_step(false);
             }
         }
         async move {
-            let Some((frames, depth)) = stop else {
+            let Some((frames, position)) = stop else {
                 return;
             };
             let Some((seq, receiver)) = handler.session.push_stop(DebugStop {
@@ -686,15 +861,15 @@ impl<T: Send + 'static> DebugHandler for SessionHandler<T> {
             };
             handler.clock.resume();
             let plan = match resume {
-                Resume::Continue => StepPlan::None,
-                Resume::Step(StepDepth::Into) => StepPlan::Into,
-                Resume::Step(StepDepth::Over) => StepPlan::Over(depth),
-                Resume::Step(StepDepth::Out) => StepPlan::Out(depth),
+                Resume::Continue => None,
+                Resume::Step(depth) => Some(StepPlan {
+                    depth,
+                    from: position,
+                }),
             };
+            let stepping = plan.is_some();
             *lock(&handler.plan) = plan;
-            if plan != StepPlan::None
-                && let Some(mut edit) = store.edit_breakpoints()
-            {
+            if stepping && let Some(mut edit) = store.edit_breakpoints() {
                 let _ = edit.single_step(true);
             }
         }
@@ -715,9 +890,77 @@ mod tests {
                 module: None,
                 function: function.into(),
                 offset: 0x24,
+                file: None,
+                line: None,
                 locals: vec!["21".into()],
             }],
         }
+    }
+
+    #[test]
+    fn the_line_table_maps_pcs_to_lines_and_lines_to_their_first_pcs() {
+        let range = |start, end, path: &str, line, statement| LineRange {
+            start,
+            end,
+            path: path.into(),
+            line,
+            statement,
+        };
+        let info = CoreModuleInfo {
+            lines: vec![
+                range(0x100, 0x104, "/build/src/lib.rs", 10, true),
+                range(0x104, 0x108, "/build/src/lib.rs", 10, false),
+                range(0x108, 0x110, "/build/src/lib.rs", 11, true),
+                range(0x110, 0x118, "/build/src/lib.rs", 10, true),
+                range(0x200, 0x204, "/rustc/library/core/src/option.rs", 10, true),
+            ],
+            ..CoreModuleInfo::default()
+        };
+        // Only the file name leaves the module (design 08).
+        assert_eq!(info.location(0x106), Some(("lib.rs".into(), 10)));
+        assert_eq!(info.location(0x10c), Some(("lib.rs".into(), 11)));
+        assert_eq!(info.location(0x150), None);
+        // One breakpoint per run of the line's statements; the file matches by name or suffix.
+        assert_eq!(info.line_starts("lib.rs", 10), vec![0x100, 0x110]);
+        assert_eq!(info.line_starts("src/lib.rs", 11), vec![0x108]);
+        assert_eq!(info.line_starts("option.rs", 10), vec![0x200]);
+        assert!(
+            info.line_starts("lib.rs", 99).is_empty(),
+            "no such line: nothing to patch"
+        );
+    }
+
+    #[test]
+    fn steps_go_by_line_with_dwarf_and_by_instruction_without() {
+        let at = |depth: usize, line: Option<u32>| Position {
+            depth,
+            top: None,
+            line: line.map(|line| ("lib.rs".to_owned(), line)),
+        };
+        let plan = |depth, from| StepPlan { depth, from };
+        // With lines: over waits for another line in the same frame, or a return.
+        let over = plan(StepDepth::Over, at(2, Some(10)));
+        assert!(!over.done(&at(2, Some(10))));
+        assert!(
+            !over.done(&at(2, None)),
+            "an instruction without a line is not a line"
+        );
+        assert!(
+            !over.done(&at(3, Some(40))),
+            "over does not stop in a callee"
+        );
+        assert!(over.done(&at(2, Some(11))));
+        assert!(over.done(&at(1, Some(5))));
+        // Into stops in a callee at its first line; out only after returning.
+        let into = plan(StepDepth::Into, at(2, Some(10)));
+        assert!(!into.done(&at(3, None)));
+        assert!(into.done(&at(3, Some(40))));
+        let out = plan(StepDepth::Out, at(2, Some(10)));
+        assert!(!out.done(&at(2, Some(11))));
+        assert!(out.done(&at(1, Some(5))));
+        // Without DWARF a step is one instruction.
+        assert!(plan(StepDepth::Over, at(2, None)).done(&at(2, None)));
+        assert!(plan(StepDepth::Into, at(2, None)).done(&at(3, None)));
     }
 
     #[test]

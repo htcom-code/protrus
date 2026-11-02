@@ -161,11 +161,13 @@ pub(super) fn mcp_debug_tools() -> Vec<Value> {
         json!({
             "name": "debug.set_breakpoint",
             "title": "Set Breakpoint",
-            "description": "Sets a breakpoint at a function's first instruction, or at a byte offset in a core module (the offset debug.frames shows). Applies to requests that start afterwards.",
+            "description": "Sets a breakpoint at file:line (needs DWARF in the module), at a function's first instruction, or at a byte offset in a core module (the offset debug.frames shows). Applies to requests that start afterwards.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "sessionId": session_id,
+                    "file": {"type": "string", "description": "Source file name, or a path suffix."},
+                    "line": {"type": "integer"},
                     "function": {"type": "string", "description": "Function name, or func[N]."},
                     "offset": {"type": "integer", "description": "Byte offset in the core module."},
                     "module": {"type": "string", "description": "Core module name, to pick one for an offset."}
@@ -214,6 +216,8 @@ pub(super) fn mcp_debug_tools() -> Vec<Value> {
                     "revision": {"type": ["integer", "null"]},
                     "function": {"type": "string"},
                     "offset": {"type": "integer"},
+                    "file": {"type": ["string", "null"]},
+                    "line": {"type": ["integer", "null"]},
                     "frames": {"type": "array", "items": frame}
                 },
                 "required": ["stopped"]
@@ -322,6 +326,8 @@ fn session_stop(stop: Option<&DebugStop>) -> (String, Value) {
                     "revision": stop.revision,
                     "function": top.map(|frame| frame.function.clone()).unwrap_or_default(),
                     "offset": top.map_or(0, |frame| frame.offset),
+                    "file": top.and_then(|frame| frame.file.clone()),
+                    "line": top.and_then(|frame| frame.line),
                     "frames": stop.frames,
                 }),
             )
@@ -413,19 +419,25 @@ pub(super) async fn mcp_debug_call(
         }
         "debug.set_breakpoint" => {
             let session = session!();
-            let spec = match (
-                optional(arguments, "function"),
+            let number = |key: &str| {
                 arguments
-                    .and_then(|arguments| arguments.get("offset"))
-                    .and_then(Value::as_u64),
-            ) {
+                    .and_then(|arguments| arguments.get(key))
+                    .and_then(Value::as_u64)
+            };
+            if let Some(line) = number("line") {
+                let file = required(arguments, "file")?;
+                let line = u32::try_from(line).map_err(|_| format!("line out of range: {line}"))?;
+                session.set_breakpoint(BreakpointSpec::Line { file, line });
+                return Ok(mcp_tool_text("Breakpoint set".into()));
+            }
+            let spec = match (optional(arguments, "function"), number("offset")) {
                 (Some(function), _) => BreakpointSpec::Function(function),
                 (None, Some(offset)) => BreakpointSpec::Offset {
                     module: optional(arguments, "module"),
                     offset: u32::try_from(offset)
                         .map_err(|_| format!("offset out of range: {offset}"))?,
                 },
-                (None, None) => return Err("missing required argument: function".into()),
+                (None, None) => return Err("missing required argument: line".into()),
             };
             session.set_breakpoint(spec);
             Ok(mcp_tool_text("Breakpoint set".into()))

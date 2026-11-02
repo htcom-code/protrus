@@ -442,25 +442,33 @@ protocol이 필요), ABI 2 stream component는 stream host의 deadline이 멈춘
   필요 없다: session이 있는 module의 **새** 요청은 `guest_debug` engine으로 컴파일되고(비용은 debug 중인 module만
   치른다) store에 session handler와 breakpoint가 걸린다. 진행 중이던 요청에는 걸리지 않는다. `debug.terminate`는
   멈춘 요청을 모두 continue로 풀고 session을 지운다. `debug.attach`(host:port)는 대응이 없어 등록하지 않는다.
-- **breakpoint 위치**: `{function}`(name section 이름 또는 `func[N]`, 그 함수의 첫 명령) 또는 `{offset}`(core module
-  기준 byte offset, `debug.frames`·`debug.traps`의 `offset`과 같은 단위). 명령 경계가 아니면 wasmtime이 다음 명령으로
-  옮긴다. `{file, line}`(DWARF)은 다음 PR이다(Protrus가 DWARF를 직접 읽어 offset으로 바꾼다).
+- **breakpoint 위치**: `{file, line}`(DWARF), `{function}`(name section 이름 또는 `func[N]`, 그 함수의 첫 명령),
+  `{offset}`(core module 기준 byte offset, `debug.frames`·`debug.traps`의 `offset`과 같은 단위) 중 하나. Java처럼
+  `line`을 먼저 보고(`line`이 있으면 `file` 필수), 없으면 `function`, 그다음 `offset`이다. 명령 경계가 아니면
+  wasmtime이 다음 명령으로 옮긴다.
+- **DWARF**: wasmtime은 PC→소스 변환을 공개하지 않아 Protrus가 core module의 `.debug_*` section을 `gimli`(wasmtime과
+  같은 0.33)로 읽는다. Wasm DWARF 주소는 code section 내용 기준이라 code section 시작 offset을 더해 module PC로 바꾼다.
+  `file`은 파일 이름이나 경로 끝부분으로 맞추고, 그 줄의 statement 행이 이어지는 구간마다 첫 PC에 breakpoint를 건다.
+  frame의 `file`은 파일 이름만 싣는다(설계 08). 맞는 줄이 없거나 DWARF가 없으면 breakpoint는 걸리지 않는다(resolution은
+  각 요청이 instantiate된 뒤라 set_breakpoint 시점에는 module bytes가 없다).
 - **멈춤**: breakpoint에 걸리면 handler가 그 자리의 frame(안쪽부터 `{index, module, function, offset}`)과 frame마다
-  local 값을 snapshot으로 남기고, continue·step 명령을 기다린다. 기다리는 동안 요청 deadline은 흐르지 않고
+  local 값을 snapshot으로 남기고(DWARF가 있으면 frame에 `file`·`line`), continue·step 명령을 기다린다. 기다리는 동안 요청 deadline은 흐르지 않고
   (멈춘 시간을 뺀다), fuel은 wasm이 돌지 않아 줄지 않는다. 멈춘 채 `mcp.debug.session-idle-timeout`(기본 `PT30M`,
   기동 때 읽음)을 넘으면 handler가 스스로 continue한다. 한 session에 여러 요청이 멈추면 먼저 멈춘 것이 현재 stop이고,
   continue·step은 현재 stop에 작용한다.
-- **step**: DWARF가 없으므로 1차는 명령 단위다. `into`=다음 명령, `over`=깊이가 같거나 얕아진 다음 명령,
-  `out`=깊이가 얕아진 다음 명령. 줄 단위 step은 DWARF PR에서 더한다.
+- **step**: DWARF가 있으면 Java처럼 줄 단위다. `over`=같은 frame에서 줄이 바뀌거나 return한 곳, `into`=그것 또는
+  callee의 첫 줄, `out`=return한 곳. 줄 정보가 없는 명령(예: DWARF 없는 adapter)은 지나친다. DWARF가 없으면 명령
+  단위(`into`=다음 명령, `over`=깊이가 같거나 얕아진 다음 명령, `out`=깊이가 얕아진 다음 명령). single-step 사건마다는
+  깊이와 맨 안쪽 위치만 보고, frame·local은 실제로 멈출 때만 읽는다.
 
 | tool | 인자 | 결과 | Java 대응 |
 | --- | --- | --- | --- |
 | `debug.list_sessions` | 없음 | `{sessions:[{sessionId, vmName, idleMs, paused, lastStop}]}`, `vmName`은 module id, `lastStop`은 `function+0x<offset>` | 같다(`owner` 없음) |
 | `debug.launch` | `id` | `{sessionId, vmName, moduleId}`, text `debug-launch: <id> → session <sessionId>` | 같은 이름(입력은 deploy 입력 대신 배포된 module id, `workerPort`·`jdwpPort`·`paths` 없음) |
-| `debug.set_breakpoint` | `sessionId`, `function` 또는 `offset`(+`module`) | text `Breakpoint set` | `{sessionId, className, line}` |
+| `debug.set_breakpoint` | `sessionId`, `file`+`line`, `function`, 또는 `offset`(+`module`) | text `Breakpoint set` | `{sessionId, className, line}` |
 | `debug.continue` | `sessionId` | `Resumed` | 같다 |
 | `debug.step` | `sessionId`, `depth`(`over`·`into`·`out`, 기본 `over`) | `{depth}` | 같다(명령 단위) |
-| `debug.await_stop` | `sessionId` 또는 `id`, `timeoutMs` | `sessionId`: 다음 stop `{stopped, moduleId, function, offset, revision}` / `id`: §5.1 trap | `{stopped, className, method, line, threadId}` |
+| `debug.await_stop` | `sessionId` 또는 `id`, `timeoutMs` | `sessionId`: 다음 stop `{stopped, moduleId, revision, function, offset, file, line, frames}` / `id`: §5.1 trap | `{stopped, className, method, line, threadId}` |
 | `debug.frames` | `sessionId` 또는 `id` | `sessionId`: 현재 stop의 frame / `id`: §5.1 | 같은 이름 |
 | `debug.get_variables` | `sessionId`, `frame`(기본 0) | `{local0: "21", …}` (Wasm local은 이름이 없다) | 같다(이름은 `-g` 대신 index) |
 | `debug.terminate` | `sessionId` | `Session terminated` | 같다 |
@@ -477,8 +485,9 @@ session이 없는 topology(worker·OCI)는 `interactive debug sessions are not a
 | Java | Rust | 사용자 영향 | 검증 |
 | --- | --- | --- | --- |
 | `debug.evaluate`(임의 Java 식), `debug.redefine`(class 교체), `debug.attach`(JDWP host:port) | 미등록 | 식 평가 대신 `get_variables`로 local을 본다. 고친 코드는 새 revision으로 배포한다 | `debug_session_tools_follow_protean_debug_tools` |
-| breakpoint는 `className:line` | `function`·`offset`(1차), `file:line`(DWARF, 다음 PR) | 위치를 함수나 offset으로 준다 | `a_debug_session_stops_a_request_at_a_function_breakpoint_and_resumes_it` |
-| step은 줄 단위 | 1차는 명령 단위 | step 한 번이 Wasm 명령 하나다 | 같은 테스트 |
+| breakpoint는 `className:line` | `file:line`(DWARF), `function`, `offset` | class 대신 소스 파일 이름. DWARF 없는 module은 함수나 offset으로 준다 | `a_debug_session_stops_at_a_source_line_and_steps_by_line`, `a_debug_session_stops_a_request_at_a_function_breakpoint_and_resumes_it` |
+| step은 줄 단위 | DWARF가 있으면 줄 단위, 없으면 명령 단위 | DWARF 없이 빌드한 module은 step 한 번이 Wasm 명령 하나다 | `steps_go_by_line_with_dwarf_and_by_instruction_without` |
+| 없는 줄은 `line has no executable location` 오류 | breakpoint를 받아 두고 요청마다 맞춰 본다(맞는 줄이 없으면 걸리지 않음) | 잘못된 줄은 오류 대신 멈추지 않는 것으로 드러난다 | `the_line_table_maps_pcs_to_lines_and_lines_to_their_first_pcs` |
 | variable은 이름→값 | `local<N>`→값 | 값만 보고 이름은 소스로 맞춘다 | 같은 테스트 |
 | 한 session에 여러 VM thread가 멈출 수 있고 `threadId`로 구분 | 멈춘 요청은 순서대로 쌓이고 가장 먼저 멈춘 것이 현재 stop | 동시에 멈춘 요청은 하나씩 다룬다 | `a_session_reports_each_stop_once_and_resumes_the_oldest_first` |
 

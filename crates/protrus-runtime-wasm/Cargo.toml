@@ -11,6 +11,9 @@ arc-swap.workspace = true
 protrus-artifact = { path = "../protrus-artifact" }
 protrus-core = { path = "../protrus-core" }
 protrus-observe = { path = "../protrus-observe" }
+serde.workspace = true
+tokio = { version = "1", features = ["sync", "time"] }
+wasmparser = "0.261"
 wasmtime.workspace = true
 
 [dev-dependencies]

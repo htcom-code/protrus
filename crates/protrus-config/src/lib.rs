@@ -190,8 +190,6 @@ pub struct ConfigRegistry {
 const JVM_ONLY: &str = "JVM-only in Protean; Protrus has no equivalent (design 30)";
 const SOCKET_BRIDGE: &str =
     "Protrus bridges over a private socket, which meets this key's purpose (design 30 D5)";
-const NO_DEBUG_SESSIONS: &str =
-    "Protrus debugs Wasm guest traps, which have no debug sessions to reclaim (design 17 §5)";
 
 impl Default for ConfigRegistry {
     fn default() -> Self {
@@ -207,7 +205,6 @@ impl ConfigRegistry {
         let pending = Support::ReadPending;
         let jvm = Support::Unsupported(JVM_ONLY);
         let bridge = Support::Unsupported(SOCKET_BRIDGE);
-        let no_sessions = Support::Unsupported(NO_DEBUG_SESSIONS);
         #[rustfmt::skip]
         let table: Vec<(&'static str, ConfigTier, ConfigKind, Value, bool, Support)> = vec![
             ("gate.tests-enabled", Live, Bool, json!(true), false, pending),
@@ -273,7 +270,7 @@ impl ConfigRegistry {
             ("bridge.secret", RestartArtifact, Str, json!(""), true, bridge),
             ("bridge.url", RestartArtifact, Str, json!(""), false, bridge),
             ("bridge.auth-mode", RestartArtifact, Str, json!("token"), false, bridge),
-            ("mcp.debug.session-idle-timeout", RestartArtifact, Str, json!("PT30M"), false, no_sessions),
+            ("mcp.debug.session-idle-timeout", RestartArtifact, Str, json!("PT30M"), false, pending),
         ];
         let mut registry = Self {
             keys: Vec::with_capacity(table.len()),

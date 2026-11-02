@@ -2110,7 +2110,9 @@ dependencies = [
  "protrus-artifact",
  "protrus-core",
  "protrus-observe",
+ "serde",
  "tokio",
+ "wasmparser 0.261.0",
  "wasmtime",
  "wat",
 ]

@@ -115,7 +115,7 @@
 | bridge.secret | RESTART_ARTIFACT | "" (마스킹) | X (D5) | private socket bridge가 같은 목적을 이룬다(설계 07) |
 | bridge.url | RESTART_ARTIFACT | "" | X (D5) | private socket bridge가 같은 목적을 이룬다(설계 07) |
 | bridge.auth-mode | RESTART_ARTIFACT | token | X (D5) | private socket bridge가 같은 목적을 이룬다(설계 07) |
-| mcp.debug.session-idle-timeout | RESTART_ARTIFACT | — | X | Wasm debug는 trap 사후 분석이라 회수할 세션이 없다(설계 17 §5.1) |
+| mcp.debug.session-idle-timeout | RESTART_ARTIFACT | PT30M | P | debug session에서 멈춘 요청이 이만큼 기다리면 스스로 continue(설계 17 §5.3). `async-wasm` host가 기동 때 읽는다(ISO-8601) |
 
 ## 4. 결정 (2026-10-26, 사용자)
 

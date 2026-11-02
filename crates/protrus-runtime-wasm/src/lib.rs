@@ -2,6 +2,7 @@
 //! guest SDK or component/WIT API until the lifecycle gates are proven.
 pub mod async_component_host;
 pub mod component_host;
+pub mod debug_session;
 pub mod request_db;
 pub mod shared_lib;
 mod trap;

@@ -457,15 +457,18 @@ fn run(manifest: &str) {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    // Unix socket paths are short on macOS, so worker control sockets live under /tmp.
+    // Unix socket paths are short on macOS, so worker control sockets live under /tmp. The
+    // counter keeps scenarios that start together in this process apart.
+    static NEXT_SOCKETS: AtomicUsize = AtomicUsize::new(0);
     let sockets = PathBuf::from(format!(
-        "/tmp/psc-{}-{}",
+        "/tmp/psc-{}-{}-{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_micros()
-            % 1_000_000
+            % 1_000_000,
+        NEXT_SOCKETS.fetch_add(1, Ordering::Relaxed)
     ));
     let _sockets = SocketDirectory(sockets.clone());
     let host = serde_json::to_string(&scenario.host)

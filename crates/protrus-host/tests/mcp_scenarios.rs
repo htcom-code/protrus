@@ -34,6 +34,26 @@ struct Scenario {
     /// Runbook sections that do not apply to this topology, with why.
     #[serde(default)]
     not_applicable: Vec<Value>,
+    #[serde(default)]
+    steps: Vec<Step>,
+    /// Separate hosts, each started with `host` plus its own `config` keys, for runbooks that
+    /// set configuration at launch. Without runs, `steps` run against one host.
+    #[serde(default)]
+    runs: Vec<Run>,
+}
+
+/// One host to start: its run id (none for a single-host manifest), its config, and its steps.
+type RunPlan<'a> = (
+    Option<&'a str>,
+    &'a serde_json::Map<String, Value>,
+    &'a [Step],
+);
+
+#[derive(Deserialize)]
+struct Run {
+    id: String,
+    #[serde(default)]
+    config: serde_json::Map<String, Value>,
     steps: Vec<Step>,
 }
 
@@ -48,6 +68,9 @@ struct ArtifactSpec {
     #[serde(default)]
     capabilities: Vec<String>,
     routes: Vec<Value>,
+    /// Sends the envelope without its signed artifact, as an unsigned deploy.
+    #[serde(default)]
+    unsigned: bool,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +84,9 @@ struct Step {
     /// Repeats the action until `expect` holds, for at most this long (asynchronous recovery).
     #[serde(default)]
     until_ms: Option<u64>,
+    /// Performs the action this many times first (traffic); the last one is checked.
+    #[serde(default)]
+    repeat: Option<u64>,
     /// A known difference from Java: `expect` holds Java's contract, which must still fail, and
     /// `why` says what differs. A gap that starts passing fails the run so the manifest is updated.
     #[serde(default)]
@@ -377,7 +403,7 @@ fn deploy_arguments(spec: &ArtifactSpec, key: &SigningKey, idempotency_key: &str
         "expected_revision": spec.expected_revision,
         "record": record,
         "routes": spec.routes,
-        "signed_artifact": signed,
+        "signed_artifact": if spec.unsigned { Value::Null } else { json!(signed) },
     })
 }
 
@@ -424,6 +450,21 @@ fn check(observed: &Observed, expect: &Value) -> Vec<String> {
                 .get("content-type")
                 .is_some_and(|value| value.starts_with(wanted.as_str().unwrap())),
             "header_present" => observed.headers.contains_key(wanted.as_str().unwrap()),
+            "header_absent" => !observed.headers.contains_key(wanted.as_str().unwrap()),
+            "body_contains" => observed.body.contains(wanted.as_str().unwrap()),
+            "json" => serde_json::from_str::<Value>(&observed.body)
+                .is_ok_and(|body| contains(&body, wanted)),
+            "json_len" => {
+                serde_json::from_str::<Value>(&observed.body)
+                    .ok()
+                    .and_then(|body| body.as_array().map(|items| items.len() as u64))
+                    == wanted.as_u64()
+            }
+            "structured_len" => structured.is_some_and(|value| {
+                wanted.as_object().unwrap().iter().all(|(field, length)| {
+                    value[field].as_array().map(|items| items.len() as u64) == length.as_u64()
+                })
+            }),
             "is_error" => {
                 result.map(|result| result["isError"].as_bool().unwrap_or(false))
                     == wanted.as_bool()
@@ -460,7 +501,6 @@ fn run(manifest: &str) {
         &std::fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display())),
     )
     .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()));
-    let directory = TestDirectory::new(&scenario.scenario);
     let key = SigningKey::from_bytes(&[61; 32]);
     let public_key: String = key
         .verifying_key()
@@ -468,185 +508,210 @@ fn run(manifest: &str) {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    // Unix socket paths are short on macOS, so worker control sockets live under /tmp. The
-    // counter keeps scenarios that start together in this process apart.
-    static NEXT_SOCKETS: AtomicUsize = AtomicUsize::new(0);
-    let sockets = PathBuf::from(format!(
-        "/tmp/psc-{}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_micros()
-            % 1_000_000,
-        NEXT_SOCKETS.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _sockets = SocketDirectory(sockets.clone());
-    let host = serde_json::to_string(&scenario.host)
-        .unwrap()
-        .replace("${sockets}", sockets.to_str().unwrap())
-        .replace("${worker_program}", env!("CARGO_BIN_EXE_protrus-worker"));
-    let mut config: Value = serde_json::from_str(&host).unwrap();
-    let object = config.as_object_mut().expect("host is an object");
-    object.insert("state_root".into(), json!(directory.0.join("state")));
-    object.insert("artifact_root".into(), json!(directory.0.join("artifacts")));
-    object.insert("trusted_signers_hex".into(), json!({ SIGNER: public_key }));
-    let mut auth = Vec::new();
-    if let Some(operator) = &scenario.operator {
-        let token_file = directory.0.join("operator-token");
-        std::fs::write(&token_file, b"scenario-operator-token").unwrap();
-        // The host refuses a token file others can read.
-        let mut permissions = std::fs::metadata(&token_file).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o600);
-        std::fs::set_permissions(&token_file, permissions).unwrap();
-        object.insert(
-            "identity".into(),
-            json!({"principal": operator["principal"], "bearer_token_file": token_file}),
-        );
-        auth.push((
-            "Authorization".into(),
-            "Bearer scenario-operator-token".into(),
-        ));
-    }
-    let config_path = directory.0.join("bootstrap.json");
-    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
-    let (_host, address) = spawn_host(&config_path);
-
-    let mut session: Option<String> = None;
+    let empty = serde_json::Map::new();
+    let runs: Vec<RunPlan> = if scenario.runs.is_empty() {
+        vec![(None, &empty, scenario.steps.as_slice())]
+    } else {
+        scenario
+            .runs
+            .iter()
+            .map(|run| (Some(run.id.as_str()), &run.config, run.steps.as_slice()))
+            .collect()
+    };
     let mut report = Vec::new();
     let mut failed = false;
-    for (index, step) in scenario.steps.iter().enumerate() {
-        let action = &step.action;
-        let mut perform = || {
-            if let Some(tool) = action["mcp"].as_str() {
-                let arguments = match action["deploy"].as_str() {
-                    Some(name) => deploy_arguments(
-                        &scenario.artifacts[name],
-                        &key,
-                        &format!("{}-{index}", scenario.scenario),
-                    ),
-                    None => action["arguments"].clone(),
-                };
-                let call = json!({"jsonrpc": "2.0", "id": index + 1, "method": "tools/call",
+    for (run_id, overrides, steps) in runs {
+        let directory = TestDirectory::new(&scenario.scenario);
+        if let Some(run_id) = run_id {
+            report.push(format!("RUN {run_id} {}", Value::Object(overrides.clone())));
+        }
+        // Unix socket paths are short on macOS, so worker control sockets live under /tmp. The
+        // counter keeps scenarios that start together in this process apart.
+        static NEXT_SOCKETS: AtomicUsize = AtomicUsize::new(0);
+        let sockets = PathBuf::from(format!(
+            "/tmp/psc-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_micros()
+                % 1_000_000,
+            NEXT_SOCKETS.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _sockets = SocketDirectory(sockets.clone());
+        let host = serde_json::to_string(&scenario.host)
+            .unwrap()
+            .replace("${sockets}", sockets.to_str().unwrap())
+            .replace("${worker_program}", env!("CARGO_BIN_EXE_protrus-worker"));
+        let mut config: Value = serde_json::from_str(&host).unwrap();
+        let object = config.as_object_mut().expect("host is an object");
+        object.insert("state_root".into(), json!(directory.0.join("state")));
+        object.insert("artifact_root".into(), json!(directory.0.join("artifacts")));
+        object.insert("trusted_signers_hex".into(), json!({ SIGNER: public_key }));
+        let host_config = object
+            .entry("config")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .expect("host config is an object");
+        host_config.extend(overrides.clone());
+        let mut auth = Vec::new();
+        if let Some(operator) = &scenario.operator {
+            let token_file = directory.0.join("operator-token");
+            std::fs::write(&token_file, b"scenario-operator-token").unwrap();
+            // The host refuses a token file others can read.
+            let mut permissions = std::fs::metadata(&token_file).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o600);
+            std::fs::set_permissions(&token_file, permissions).unwrap();
+            object.insert(
+                "identity".into(),
+                json!({"principal": operator["principal"], "bearer_token_file": token_file}),
+            );
+            auth.push((
+                "Authorization".into(),
+                "Bearer scenario-operator-token".into(),
+            ));
+        }
+        let config_path = directory.0.join("bootstrap.json");
+        std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let (_host, address) = spawn_host(&config_path);
+
+        let mut session: Option<String> = None;
+        for (index, step) in steps.iter().enumerate() {
+            let action = &step.action;
+            let mut perform = || {
+                if let Some(tool) = action["mcp"].as_str() {
+                    let arguments = match action["deploy"].as_str() {
+                        Some(name) => deploy_arguments(
+                            &scenario.artifacts[name],
+                            &key,
+                            &format!("{}-{index}", scenario.scenario),
+                        ),
+                        None => action["arguments"].clone(),
+                    };
+                    let call = json!({"jsonrpc": "2.0", "id": index + 1, "method": "tools/call",
                               "params": {"name": tool, "arguments": arguments}});
-                let mut observed = http(
-                    address,
-                    "POST",
-                    "/platform/mcp",
-                    &mcp_headers(session.as_deref(), &auth),
-                    call.to_string().as_bytes(),
-                    false,
-                );
-                let message = rpc_message(&observed);
-                observed.result = Some(
-                    message
-                        .get("result")
-                        .cloned()
-                        .unwrap_or_else(|| json!({"rpcError": message["error"]})),
-                );
-                observed
-            } else if action["initialize"].as_bool() == Some(true) {
-                let call = json!({"jsonrpc": "2.0", "id": index + 1, "method": "initialize",
+                    let mut observed = http(
+                        address,
+                        "POST",
+                        "/platform/mcp",
+                        &mcp_headers(session.as_deref(), &auth),
+                        call.to_string().as_bytes(),
+                        false,
+                    );
+                    let message = rpc_message(&observed);
+                    observed.result = Some(
+                        message
+                            .get("result")
+                            .cloned()
+                            .unwrap_or_else(|| json!({"rpcError": message["error"]})),
+                    );
+                    observed
+                } else if action["initialize"].as_bool() == Some(true) {
+                    let call = json!({"jsonrpc": "2.0", "id": index + 1, "method": "initialize",
                               "params": {"protocolVersion": "2025-11-25"}});
-                let observed = http(
-                    address,
-                    "POST",
-                    "/platform/mcp",
-                    &mcp_headers(None, &auth),
-                    call.to_string().as_bytes(),
-                    false,
-                );
-                session = observed.headers.get("mcp-session-id").cloned();
-                observed
-            } else if let Some(module) = action["kill_worker"].as_str() {
-                kill_worker(&sockets, module);
-                Observed::default()
-            } else if let Some(millis) = action["wait_ms"].as_u64() {
-                thread::sleep(Duration::from_millis(millis));
-                Observed::default()
-            } else if let Some(method) = action["http"].as_str() {
-                let mut headers: Vec<(String, String)> = auth.clone();
-                headers.extend(
-                    action["headers"]
-                        .as_object()
-                        .map(|headers| {
-                            headers
-                                .iter()
-                                .map(|(name, value)| {
-                                    (name.clone(), value.as_str().unwrap().to_owned())
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default(),
-                );
-                if action["session"].as_bool() == Some(true) {
-                    headers.push((
-                        "Mcp-Session-Id".into(),
-                        session
-                            .clone()
-                            .expect("a session from an earlier initialize"),
-                    ));
+                    let observed = http(
+                        address,
+                        "POST",
+                        "/platform/mcp",
+                        &mcp_headers(None, &auth),
+                        call.to_string().as_bytes(),
+                        false,
+                    );
+                    session = observed.headers.get("mcp-session-id").cloned();
+                    observed
+                } else if let Some(module) = action["kill_worker"].as_str() {
+                    kill_worker(&sockets, module);
+                    Observed::default()
+                } else if let Some(millis) = action["wait_ms"].as_u64() {
+                    thread::sleep(Duration::from_millis(millis));
+                    Observed::default()
+                } else if let Some(method) = action["http"].as_str() {
+                    let mut headers: Vec<(String, String)> = auth.clone();
+                    headers.extend(
+                        action["headers"]
+                            .as_object()
+                            .map(|headers| {
+                                headers
+                                    .iter()
+                                    .map(|(name, value)| {
+                                        (name.clone(), value.as_str().unwrap().to_owned())
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default(),
+                    );
+                    if action["session"].as_bool() == Some(true) {
+                        headers.push((
+                            "Mcp-Session-Id".into(),
+                            session
+                                .clone()
+                                .expect("a session from an earlier initialize"),
+                        ));
+                    }
+                    http(
+                        address,
+                        method,
+                        action["path"].as_str().unwrap(),
+                        &headers,
+                        action["body"].as_str().unwrap_or("").as_bytes(),
+                        action["headers_only"].as_bool() == Some(true),
+                    )
+                } else {
+                    panic!("step {index} ({}) has no known action: {action}", step.id);
                 }
-                http(
-                    address,
-                    method,
-                    action["path"].as_str().unwrap(),
-                    &headers,
-                    action["body"].as_str().unwrap_or("").as_bytes(),
-                    action["headers_only"].as_bool() == Some(true),
-                )
+            };
+            let deadline =
+                std::time::Instant::now() + Duration::from_millis(step.until_ms.unwrap_or(0));
+            for _ in 1..step.repeat.unwrap_or(1) {
+                perform();
+            }
+            let (observed, failures) = loop {
+                let observed = perform();
+                let failures = check(&observed, &step.expect);
+                if failures.is_empty() || std::time::Instant::now() >= deadline {
+                    break (observed, failures);
+                }
+                thread::sleep(Duration::from_millis(100));
+            };
+            let label = format!(
+                "{} #{index}{}",
+                step.id,
+                step.note
+                    .as_deref()
+                    .map(|note| format!(" — {note}"))
+                    .unwrap_or_default()
+            );
+            let gap = step
+                .gap
+                .as_ref()
+                .map(|gap| (gap, check(&observed, &gap.expect)));
+            if let Some((gap, gap_failures)) = &gap {
+                if gap_failures.is_empty() {
+                    failed = true;
+                    report.push(format!(
+                        "GAP CLOSED {label}: Java's contract now holds; move it into `expect` ({})",
+                        gap.why
+                    ));
+                } else {
+                    report.push(format!("GAP {label}: {}", gap.why));
+                }
+            }
+            if failures.is_empty() {
+                report.push(format!("PASS {label}"));
             } else {
-                panic!("step {index} ({}) has no known action: {action}", step.id);
-            }
-        };
-        let deadline =
-            std::time::Instant::now() + Duration::from_millis(step.until_ms.unwrap_or(0));
-        let (observed, failures) = loop {
-            let observed = perform();
-            let failures = check(&observed, &step.expect);
-            if failures.is_empty() || std::time::Instant::now() >= deadline {
-                break (observed, failures);
-            }
-            thread::sleep(Duration::from_millis(100));
-        };
-        let label = format!(
-            "{} #{index}{}",
-            step.id,
-            step.note
-                .as_deref()
-                .map(|note| format!(" — {note}"))
-                .unwrap_or_default()
-        );
-        let gap = step
-            .gap
-            .as_ref()
-            .map(|gap| (gap, check(&observed, &gap.expect)));
-        if let Some((gap, gap_failures)) = &gap {
-            if gap_failures.is_empty() {
                 failed = true;
                 report.push(format!(
-                    "GAP CLOSED {label}: Java's contract now holds; move it into `expect` ({})",
-                    gap.why
+                    "FAIL {label}\n    {}\n    observed: status={} result={} body={}",
+                    failures.join("\n    "),
+                    observed.status,
+                    observed
+                        .result
+                        .as_ref()
+                        .map(Value::to_string)
+                        .unwrap_or_default(),
+                    observed.body.chars().take(400).collect::<String>()
                 ));
-            } else {
-                report.push(format!("GAP {label}: {}", gap.why));
             }
-        }
-        if failures.is_empty() {
-            report.push(format!("PASS {label}"));
-        } else {
-            failed = true;
-            report.push(format!(
-                "FAIL {label}\n    {}\n    observed: status={} result={} body={}",
-                failures.join("\n    "),
-                observed.status,
-                observed
-                    .result
-                    .as_ref()
-                    .map(Value::to_string)
-                    .unwrap_or_default(),
-                observed.body.chars().take(400).collect::<String>()
-            ));
         }
     }
     for skipped in &scenario.not_applicable {
@@ -669,4 +734,14 @@ fn java_mcp_in_process_scenario() {
 #[test]
 fn java_mcp_worker_scenario() {
     run("worker-mcp.json");
+}
+
+#[test]
+fn java_mcp_configuration_scenario() {
+    run("configuration-mcp.json");
+}
+
+#[test]
+fn java_mcp_config_reload_scenario() {
+    run("config-reload-mcp.json");
 }

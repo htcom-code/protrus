@@ -1531,6 +1531,16 @@ impl WorkerSupervisor {
         Ok(status)
     }
 
+    /// Whether the worker of this revision has exited on its own (crashed or killed). An unknown
+    /// revision counts as not exited.
+    pub fn has_exited(&self, module_id: &ModuleId, revision: &Revision) -> bool {
+        self.workers
+            .lock()
+            .expect("worker lock is not poisoned")
+            .get_mut(&(module_id.clone(), revision.clone()))
+            .is_some_and(|worker| matches!(worker.child.try_wait(), Ok(Some(_))))
+    }
+
     pub fn status(&self, module_id: &ModuleId) -> Option<WorkerStatus> {
         self.workers
             .lock()
@@ -1832,10 +1842,22 @@ impl<R: WorkerProcessResolver> RuntimeBackend for WorkerProcessRuntimeFactory<R>
             );
         }
         self.proxy.remove(&record.module_id, &record.revision);
+        // A worker that already exited has nothing left to drain, as Protean's undeploy drops a
+        // module whatever its worker's state; only a live worker's refusal fails the stop.
         let control_result = runtime
             .as_ref()
             .map(|runtime| runtime.backend.drain_and_stop(record))
-            .unwrap_or(Ok(()));
+            .unwrap_or(Ok(()))
+            .or_else(|error| {
+                if self
+                    .supervisor
+                    .has_exited(&record.module_id, &record.revision)
+                {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            });
         let process_result = self
             .supervisor
             .stop_revision(&record.module_id, &record.revision)
@@ -3200,6 +3222,41 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn supervisor_tells_a_worker_that_exited_on_its_own_from_a_running_one() {
+        let sequence = SOCKET_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let output = std::env::temp_dir().join(format!(
+            "protrus-worker-exited-{}-{sequence}.txt",
+            std::process::id()
+        ));
+        let module = ModuleId::parse("worker-module").unwrap();
+        let supervisor = WorkerSupervisor::default();
+        // This worker writes its output and exits at once, as a crashed worker is gone.
+        supervisor
+            .spawn(launch(1, output.clone()), "runtime-1")
+            .unwrap();
+        let mut running = launch(2, output.clone());
+        running.args = vec!["-c".into(), "sleep 30".into()];
+        supervisor.spawn(running, "runtime-2").unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !supervisor.has_exited(&module, &Revision(1)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the worker did not exit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!supervisor.has_exited(&module, &Revision(2)));
+        assert!(
+            !supervisor.has_exited(&module, &Revision(3)),
+            "unknown revision"
+        );
+        supervisor.stop(&module).unwrap();
+        let _ = supervisor.stop_revision(&module, &Revision(1));
+        let _ = std::fs::remove_file(output);
+    }
+
     #[test]
     fn supervisor_keeps_previous_revision_alive_until_candidate_is_stopped() {
         let sequence = SOCKET_SEQUENCE.fetch_add(1, Ordering::Relaxed);

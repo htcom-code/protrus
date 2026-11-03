@@ -99,14 +99,10 @@
      "do": {"kill_worker": "ip-echo"},
      "expect": {}},
     {"id": "S7", "do": {"mcp": "protean.uninstall_module", "arguments": {"id": "ip-echo"}},
-     "expect": {"is_error": true, "text_contains": "Broken pipe"},
-     "gap": {"expect": {"is_error": false},
-             "why": "Java's undeploy drops the module and its routes even when its worker is dead; Rust's drain asks the dead worker over its control socket and fails, leaving the module DRAINING"}},
+     "expect": {"is_error": false}},
     {"id": "Cleanup", "do": {"mcp": "protean.uninstall_module", "arguments": {"id": "wk-calc"}},
      "expect": {"is_error": false}},
     {"id": "Cleanup", "do": {"mcp": "protean.list_modules", "arguments": {}},
-     "expect": {"is_error": false, "module_ids_exclude": ["wk-calc"]},
-     "gap": {"expect": {"module_ids_exclude": ["ip-echo"]},
-             "why": "ip-echo stays listed: its uninstall failed on the dead worker (S7 above)"}}
+     "expect": {"is_error": false, "module_ids_exclude": ["wk-calc", "ip-echo"]}}
   ]
 }

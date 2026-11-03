@@ -1,0 +1,563 @@
+//! MCP black-box scenarios (design 20 §6): the `java_mcp` runbooks as declarative manifests under
+//! `examples/scenarios`, run against the production `protrus-host` binary over HTTP. The runner only
+//! speaks MCP and HTTP; it builds signed deploy inputs the way a client would.
+use ed25519_dalek::SigningKey;
+use protrus_artifact::{ArtifactBundle, ManifestV1, SignedArtifact};
+use protrus_core::{DesiredState, ModuleId, ModuleRecord, ObservedState, Revision};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const SIGNER: &str = "scenario-signer";
+
+#[derive(Deserialize)]
+struct Scenario {
+    scenario: String,
+    host: Value,
+    /// When set, the host gets this identity and every request carries its bearer token.
+    #[serde(default)]
+    operator: Option<Value>,
+    artifacts: BTreeMap<String, ArtifactSpec>,
+    /// Runbook sections that do not apply to this topology, with why.
+    #[serde(default)]
+    not_applicable: Vec<Value>,
+    steps: Vec<Step>,
+}
+
+#[derive(Deserialize)]
+struct ArtifactSpec {
+    module: String,
+    version: String,
+    component: String,
+    revision: u64,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+    #[serde(default)]
+    capabilities: Vec<String>,
+    routes: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+struct Step {
+    id: String,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(rename = "do")]
+    action: Value,
+    expect: Value,
+    /// A known difference from Java: `expect` holds Java's contract, which must still fail, and
+    /// `why` says what differs. A gap that starts passing fails the run so the manifest is updated.
+    #[serde(default)]
+    gap: Option<Gap>,
+}
+
+#[derive(Deserialize)]
+struct Gap {
+    expect: Value,
+    why: String,
+}
+
+/// What one step observed, before its expectations are checked.
+#[derive(Default, Debug)]
+struct Observed {
+    status: u16,
+    headers: BTreeMap<String, String>,
+    body: String,
+    /// The JSON-RPC `result` of an MCP call.
+    result: Option<Value>,
+}
+
+struct TestDirectory(PathBuf);
+
+impl TestDirectory {
+    fn new(name: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "protrus-scenario-{name}-{}-{nonce}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).expect("create scenario directory");
+        Self(path)
+    }
+}
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn repository_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// Builds the scenario components once per test process.
+fn component(name: &str) -> Vec<u8> {
+    static BUILT: OnceLock<()> = OnceLock::new();
+    let directory = repository_root().join("examples/artifacts/scenario-modules");
+    BUILT.get_or_init(|| {
+        let status = Command::new("sh")
+            .arg(directory.join("build.sh"))
+            .status()
+            .expect("run the scenario module build");
+        assert!(status.success(), "scenario modules failed to build");
+    });
+    std::fs::read(directory.join(format!("target/{name}.wasm")))
+        .unwrap_or_else(|error| panic!("read component {name}: {error}"))
+}
+
+fn spawn_host(config_path: &Path) -> (ChildGuard, SocketAddr) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_protrus-host"))
+        .arg(config_path)
+        .arg("127.0.0.1:0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start production host binary");
+    let stderr = child.stderr.take().expect("host stderr");
+    let child = ChildGuard(child);
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let address = serde_json::from_str::<Value>(&line)
+                .ok()
+                .filter(|event| event["event"] == "protrus_host_listening")
+                .and_then(|event| event["address"].as_str()?.parse::<SocketAddr>().ok());
+            let _ = sender.send(address.ok_or(line));
+        }
+    });
+    let mut output = Vec::new();
+    loop {
+        match receiver.recv_timeout(Duration::from_secs(20)) {
+            Ok(Ok(address)) => return (child, address),
+            Ok(Err(line)) => output.push(line),
+            Err(error) => panic!("host did not report its listener ({error}): {output:?}"),
+        }
+    }
+}
+
+/// One HTTP/1.1 exchange. `headers_only` returns once the head arrives, for streams left open.
+fn http(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    headers_only: bool,
+) -> Observed {
+    let mut stream = TcpStream::connect(address).expect("connect to host");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(body).unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).unwrap();
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("bad status line: {status_line:?}"));
+    let mut response_headers = BTreeMap::new();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            response_headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+        }
+    }
+    let mut body = Vec::new();
+    if !headers_only {
+        if response_headers
+            .get("transfer-encoding")
+            .map(String::as_str)
+            == Some("chunked")
+        {
+            loop {
+                let mut size = String::new();
+                reader.read_line(&mut size).unwrap();
+                let size = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+                if size == 0 {
+                    break;
+                }
+                let mut chunk = vec![0; size + 2];
+                reader.read_exact(&mut chunk).unwrap();
+                body.extend_from_slice(&chunk[..size]);
+            }
+        } else {
+            reader.read_to_end(&mut body).unwrap();
+        }
+    }
+    Observed {
+        status,
+        headers: response_headers,
+        body: String::from_utf8_lossy(&body).into_owned(),
+        result: None,
+    }
+}
+
+fn mcp_headers(session: Option<&str>, auth: &[(String, String)]) -> Vec<(String, String)> {
+    let mut headers: Vec<(String, String)> = auth.to_vec();
+    headers.extend([
+        ("Content-Type".into(), "application/json".into()),
+        (
+            "Accept".into(),
+            "application/json, text/event-stream".into(),
+        ),
+    ]);
+    if let Some(session) = session {
+        headers.push(("Mcp-Session-Id".into(), session.into()));
+    }
+    headers
+}
+
+/// The JSON-RPC message of a reply: the body itself, or the last `data:` event of a stream.
+fn rpc_message(observed: &Observed) -> Value {
+    let text = if observed
+        .headers
+        .get("content-type")
+        .is_some_and(|value| value.starts_with("text/event-stream"))
+    {
+        observed
+            .body
+            .lines()
+            .rev()
+            .find_map(|line| line.strip_prefix("data:"))
+            .unwrap_or("")
+            .trim()
+            .to_owned()
+    } else {
+        observed.body.clone()
+    };
+    serde_json::from_str(&text)
+        .unwrap_or_else(|error| panic!("MCP reply is not JSON ({error}): {}", observed.body))
+}
+
+fn deploy_arguments(spec: &ArtifactSpec, key: &SigningKey, idempotency_key: &str) -> Value {
+    let module_id = ModuleId::parse(&spec.module).unwrap();
+    let signed = SignedArtifact::sign(
+        ArtifactBundle {
+            manifest: ManifestV1 {
+                api_version: "protrus/v1".into(),
+                kind: "module".into(),
+                id: module_id.clone(),
+                version: spec.version.clone(),
+                component_abi_version: 1,
+                scope: None,
+                routes: spec
+                    .routes
+                    .iter()
+                    .map(|route| serde_json::from_value(route.clone()).unwrap())
+                    .collect(),
+                capabilities: spec.capabilities.clone(),
+                dependencies: Vec::new(),
+            },
+            files: BTreeMap::from([("component.wasm".into(), component(&spec.component))]),
+        },
+        SIGNER,
+        key,
+    )
+    .unwrap();
+    let record = ModuleRecord {
+        module_id,
+        revision: Revision(spec.revision),
+        scope: None,
+        artifact_digest: signed.bundle.digest().unwrap().0,
+        dependency_generations: vec![],
+        provided_generation: None,
+        observed_binding: None,
+        sticky_reason: None,
+        routes: vec![],
+        pending_cleanup: vec![],
+        desired_state: DesiredState::Active,
+        observed_state: ObservedState::Absent,
+    };
+    json!({
+        "idempotency_key": idempotency_key,
+        "expected_revision": spec.expected_revision,
+        "record": record,
+        "routes": spec.routes,
+        "signed_artifact": signed,
+    })
+}
+
+/// `expected` is contained in `actual`: objects by key, arrays by each expected element
+/// matching some actual element, scalars by equality.
+fn contains(actual: &Value, expected: &Value) -> bool {
+    match (actual, expected) {
+        (Value::Object(actual), Value::Object(expected)) => expected
+            .iter()
+            .all(|(key, value)| actual.get(key).is_some_and(|found| contains(found, value))),
+        (Value::Array(actual), Value::Array(expected)) => expected
+            .iter()
+            .all(|value| actual.iter().any(|found| contains(found, value))),
+        _ => actual == expected,
+    }
+}
+
+/// Checks one step's expectations and returns each mismatch.
+fn check(observed: &Observed, expect: &Value) -> Vec<String> {
+    let mut failures = Vec::new();
+    let result = observed.result.as_ref();
+    let structured = result.and_then(|result| result.get("structuredContent"));
+    let text = result
+        .and_then(|result| result["content"].as_array())
+        .map(|content| {
+            content
+                .iter()
+                .filter_map(|item| item["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    for (name, wanted) in expect.as_object().expect("expect is an object") {
+        let ok = match name.as_str() {
+            "status" => Some(observed.status as u64) == wanted.as_u64(),
+            "body" => Some(observed.body.as_str()) == wanted.as_str(),
+            "content_type" => observed
+                .headers
+                .get("content-type")
+                .is_some_and(|value| value.starts_with(wanted.as_str().unwrap())),
+            "header_present" => observed.headers.contains_key(wanted.as_str().unwrap()),
+            "is_error" => {
+                result.map(|result| result["isError"].as_bool().unwrap_or(false))
+                    == wanted.as_bool()
+            }
+            "text_contains" => text.contains(wanted.as_str().unwrap()),
+            "structured" => structured.is_some_and(|value| contains(value, wanted)),
+            "module_ids_exclude" => {
+                let ids: Vec<&str> = structured
+                    .and_then(|value| value["modules"].as_array())
+                    .map(|modules| modules.iter().filter_map(|m| m["id"].as_str()).collect())
+                    .unwrap_or_default();
+                structured.is_some()
+                    && wanted
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|id| !ids.contains(&id.as_str().unwrap()))
+            }
+            other => panic!("unknown expectation {other}"),
+        };
+        if !ok {
+            failures.push(format!("{name}: expected {wanted}"));
+        }
+    }
+    failures
+}
+
+fn run(manifest: &str) {
+    let path = repository_root().join("examples/scenarios").join(manifest);
+    let scenario: Scenario = serde_json::from_slice(
+        &std::fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display())),
+    )
+    .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()));
+    let directory = TestDirectory::new(&scenario.scenario);
+    let key = SigningKey::from_bytes(&[61; 32]);
+    let public_key: String = key
+        .verifying_key()
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mut config = scenario.host.clone();
+    let object = config.as_object_mut().expect("host is an object");
+    object.insert("state_root".into(), json!(directory.0.join("state")));
+    object.insert("artifact_root".into(), json!(directory.0.join("artifacts")));
+    object.insert("trusted_signers_hex".into(), json!({ SIGNER: public_key }));
+    let mut auth = Vec::new();
+    if let Some(operator) = &scenario.operator {
+        let token_file = directory.0.join("operator-token");
+        std::fs::write(&token_file, b"scenario-operator-token").unwrap();
+        // The host refuses a token file others can read.
+        let mut permissions = std::fs::metadata(&token_file).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o600);
+        std::fs::set_permissions(&token_file, permissions).unwrap();
+        object.insert(
+            "identity".into(),
+            json!({"principal": operator["principal"], "bearer_token_file": token_file}),
+        );
+        auth.push((
+            "Authorization".into(),
+            "Bearer scenario-operator-token".into(),
+        ));
+    }
+    let config_path = directory.0.join("bootstrap.json");
+    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let (_host, address) = spawn_host(&config_path);
+
+    let mut session: Option<String> = None;
+    let mut report = Vec::new();
+    let mut failed = false;
+    for (index, step) in scenario.steps.iter().enumerate() {
+        let action = &step.action;
+        let observed = if let Some(tool) = action["mcp"].as_str() {
+            let arguments = match action["deploy"].as_str() {
+                Some(name) => deploy_arguments(
+                    &scenario.artifacts[name],
+                    &key,
+                    &format!("{}-{index}", scenario.scenario),
+                ),
+                None => action["arguments"].clone(),
+            };
+            let call = json!({"jsonrpc": "2.0", "id": index + 1, "method": "tools/call",
+                              "params": {"name": tool, "arguments": arguments}});
+            let mut observed = http(
+                address,
+                "POST",
+                "/platform/mcp",
+                &mcp_headers(session.as_deref(), &auth),
+                call.to_string().as_bytes(),
+                false,
+            );
+            let message = rpc_message(&observed);
+            observed.result = Some(
+                message
+                    .get("result")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"rpcError": message["error"]})),
+            );
+            observed
+        } else if action["initialize"].as_bool() == Some(true) {
+            let call = json!({"jsonrpc": "2.0", "id": index + 1, "method": "initialize",
+                              "params": {"protocolVersion": "2025-11-25"}});
+            let observed = http(
+                address,
+                "POST",
+                "/platform/mcp",
+                &mcp_headers(None, &auth),
+                call.to_string().as_bytes(),
+                false,
+            );
+            session = observed.headers.get("mcp-session-id").cloned();
+            observed
+        } else if let Some(method) = action["http"].as_str() {
+            let mut headers: Vec<(String, String)> = auth.clone();
+            headers.extend(
+                action["headers"]
+                    .as_object()
+                    .map(|headers| {
+                        headers
+                            .iter()
+                            .map(|(name, value)| (name.clone(), value.as_str().unwrap().to_owned()))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default(),
+            );
+            if action["session"].as_bool() == Some(true) {
+                headers.push((
+                    "Mcp-Session-Id".into(),
+                    session
+                        .clone()
+                        .expect("a session from an earlier initialize"),
+                ));
+            }
+            http(
+                address,
+                method,
+                action["path"].as_str().unwrap(),
+                &headers,
+                action["body"].as_str().unwrap_or("").as_bytes(),
+                action["headers_only"].as_bool() == Some(true),
+            )
+        } else {
+            panic!("step {index} ({}) has no known action: {action}", step.id);
+        };
+        let failures = check(&observed, &step.expect);
+        let label = format!(
+            "{} #{index}{}",
+            step.id,
+            step.note
+                .as_deref()
+                .map(|note| format!(" — {note}"))
+                .unwrap_or_default()
+        );
+        let gap = step
+            .gap
+            .as_ref()
+            .map(|gap| (gap, check(&observed, &gap.expect)));
+        if let Some((gap, gap_failures)) = &gap {
+            if gap_failures.is_empty() {
+                failed = true;
+                report.push(format!(
+                    "GAP CLOSED {label}: Java's contract now holds; move it into `expect` ({})",
+                    gap.why
+                ));
+            } else {
+                report.push(format!("GAP {label}: {}", gap.why));
+            }
+        }
+        if failures.is_empty() {
+            report.push(format!("PASS {label}"));
+        } else {
+            failed = true;
+            report.push(format!(
+                "FAIL {label}\n    {}\n    observed: status={} result={} body={}",
+                failures.join("\n    "),
+                observed.status,
+                observed
+                    .result
+                    .as_ref()
+                    .map(Value::to_string)
+                    .unwrap_or_default(),
+                observed.body.chars().take(400).collect::<String>()
+            ));
+        }
+    }
+    for skipped in &scenario.not_applicable {
+        report.push(format!(
+            "N/A {}: {}",
+            skipped["id"].as_str().unwrap_or("?"),
+            skipped["reason"].as_str().unwrap_or("")
+        ));
+    }
+    let report = report.join("\n");
+    println!("{report}");
+    assert!(!failed, "scenario {} failed:\n{report}", scenario.scenario);
+}
+
+#[test]
+fn java_mcp_in_process_scenario() {
+    run("inprocess-mcp.json");
+}

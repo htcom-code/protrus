@@ -6952,10 +6952,22 @@ mod tests {
         assert_eq!(text(&set), "Breakpoint set");
         assert!(set["result"].get("structuredContent").is_none());
         let missing = call("debug.set_breakpoint", json!({"sessionId": id})).await;
+        // Java checks `line` before the location, so a call naming none misses `line`.
         assert_eq!(
             missing["error"]["message"],
-            "[INVALID_ARGUMENT] missing required argument: function"
+            "[INVALID_ARGUMENT] missing required argument: line"
         );
+        let no_file = call("debug.set_breakpoint", json!({"sessionId": id, "line": 12})).await;
+        assert_eq!(
+            no_file["error"]["message"],
+            "[INVALID_ARGUMENT] missing required argument: file"
+        );
+        let by_line = call(
+            "debug.set_breakpoint",
+            json!({"sessionId": id, "file": "lib.rs", "line": 12}),
+        )
+        .await;
+        assert_eq!(text(&by_line), "Breakpoint set");
         let bad_depth = call("debug.step", json!({"sessionId": id, "depth": "sideways"})).await;
         assert_eq!(
             bad_depth["error"]["message"],

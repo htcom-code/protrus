@@ -116,6 +116,22 @@ Scenario manifest is declarative: prerequisites, host config, artifact inputs, o
 status/schema/body, cleanup, required backend cells. The same manifest drives CI and a documented `protrus scenario run`
 developer command. Shell scripts can wrap the command but do not become the only source of assertions.
 
+### 6.1 구현 상태 (2026-11-03)
+
+- manifest는 `examples/scenarios/<name>.json`, fixture component는 `examples/artifacts/scenario-modules`
+  (cargo feature 하나가 `java_mcp` 예제 module 하나, `build.sh`가 `target/<module>.wasm`을 만든다)다.
+- runner는 `crates/protrus-host/tests/mcp_scenarios.rs`다. manifest마다 `protrus-host` 바이너리를 띄우고 HTTP로만
+  MCP·route를 부른다. client처럼 deploy 입력(서명된 artifact envelope)을 만드는 데에만 `protrus-artifact`를 쓴다.
+  `cargo test -p protrus-host --test mcp_scenarios`가 CI와 개발자 실행을 겸한다(`protrus scenario run` CLI는 아직 없다).
+- host binary는 변경 도구에 설정된 identity를 요구하므로(설계 17) manifest `operator`가 bootstrap `identity`와
+  bearer token을 준다. Java 기본 authorizer는 모두 허용한다.
+- step의 `gap`은 Java 계약과 다른 알려진 차이다. `gap.expect`는 Java 계약이고 지금은 실패해야 한다. 통과하기
+  시작하면 run이 실패해 manifest를 `expect`로 옮기게 한다. 적용되지 않는 runbook 절은 `not_applicable`에 사유와 함께 둔다.
+
+| runbook | manifest | 결과 | 남은 차이 |
+| --- | --- | --- | --- |
+| `SCENARIO-inprocess-mcp.md` | `inprocess-mcp.json` | S1·S2·S4·S5·S8·cleanup 통과 | S1 입력은 query 대신 body(설계 25 §2 non-parity), S3 unit-test gate 미이식(설계 30 P\*), S4 gate 거부에 `GATE_FAILED` code 없음(gap) |
+
 ## 7. config verification
 
 `java_mcp` configuration runbooks establish two separate tests:

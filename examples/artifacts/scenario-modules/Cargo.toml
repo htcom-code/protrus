@@ -1,0 +1,19 @@
+[package]
+name = "protrus-scenario-modules"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.41"
+
+# One component per feature: the Wasm counterparts of java_mcp's example modules.
+[features]
+wk-calc = []
+wk-calc-v2 = []
+ip-echo = []
+
+[workspace]

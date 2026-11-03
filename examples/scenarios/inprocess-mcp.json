@@ -43,9 +43,9 @@
 
     {"id": "S4", "note": "forbidden capability fails closed (Java: forbidden-API gate)",
      "do": {"mcp": "protean.deploy_module", "deploy": "wk-forbidden-1"},
-     "expect": {"is_error": true, "text_contains": "capability net is not allowed"},
-     "gap": {"expect": {"text_contains": "[GATE_FAILED] promotion gate"},
-             "why": "Java answers GATE_FAILED (422) 'promotion gate {gate} failed: {reason}' with a problem in _meta; the control plane flattens GateRejection to a codeless text"}},
+     "expect": {"is_error": true,
+                "text_contains": "[GATE_FAILED] promotion gate policy failed: capability net is not allowed",
+                "problem": {"code": "GATE_FAILED", "gate": "policy"}}},
     {"id": "S4", "do": {"http": "POST", "path": "/gf/ping", "body": ""},
      "expect": {"status": 404}},
     {"id": "S4", "do": {"mcp": "protean.list_modules", "arguments": {}},

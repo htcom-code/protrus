@@ -130,7 +130,7 @@ developer command. Shell scripts can wrap the command but do not become the only
 
 | runbook | manifest | 결과 | 남은 차이 |
 | --- | --- | --- | --- |
-| `SCENARIO-inprocess-mcp.md` | `inprocess-mcp.json` | S1·S2·S4·S5·S8·cleanup 통과 | S1 입력은 query 대신 body(설계 25 §2 non-parity), S3 unit-test gate 미이식(설계 30 P\*), S4 gate 거부에 `GATE_FAILED` code 없음(gap) |
+| `SCENARIO-inprocess-mcp.md` | `inprocess-mcp.json` | S1·S2·S4·S5·S8·cleanup 통과 | S1 입력은 query 대신 body(설계 25 §2 non-parity), S3 unit-test gate 미이식(설계 30 P\*) |
 
 ## 7. config verification
 

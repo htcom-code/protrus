@@ -366,6 +366,9 @@ fn check(observed: &Observed, expect: &Value) -> Vec<String> {
             }
             "text_contains" => text.contains(wanted.as_str().unwrap()),
             "structured" => structured.is_some_and(|value| contains(value, wanted)),
+            "problem" => result
+                .and_then(|result| result["_meta"].get("org.htcom.protean/problem"))
+                .is_some_and(|value| contains(value, wanted)),
             "module_ids_exclude" => {
                 let ids: Vec<&str> = structured
                     .and_then(|value| value["modules"].as_array())

@@ -468,6 +468,7 @@ impl AsyncComponentInvocation {
                     self.fuel,
                     host,
                     Some(&on_trap),
+                    debug,
                 )
                 .await
             }
@@ -927,6 +928,7 @@ pub async fn invoke_component_http_stream_async(
 }
 
 /// [`invoke_component_http_stream_async_linked`] telling `on_trap` a failed call's error.
+#[allow(clippy::too_many_arguments)] // Keeps the explicit capability/debug boundary visible.
 async fn invoke_component_http_stream_async_observed(
     bytes: &[u8],
     shared_libs: &[LinkedSharedLib],
@@ -935,9 +937,19 @@ async fn invoke_component_http_stream_async_observed(
     fuel: u64,
     host: AsyncStreamingHost,
     on_trap: TrapObserver<'_>,
+    debug: Option<DebugAttach>,
 ) -> Result<HttpResponse, String> {
-    invoke_component_http_stream_async_inner(bytes, shared_libs, request, limits, fuel, host, on_trap)
-        .await
+    invoke_component_http_stream_async_inner(
+        bytes,
+        shared_libs,
+        request,
+        limits,
+        fuel,
+        host,
+        on_trap,
+        debug,
+    )
+    .await
 }
 
 /// [`invoke_component_http_stream_async`] with `shared_libs` linked into the module's imports.
@@ -949,7 +961,17 @@ pub async fn invoke_component_http_stream_async_linked(
     fuel: u64,
     host: AsyncStreamingHost,
 ) -> Result<HttpResponse, String> {
-    invoke_component_http_stream_async_inner(bytes, shared_libs, request, limits, fuel, host, None).await
+    invoke_component_http_stream_async_inner(
+        bytes,
+        shared_libs,
+        request,
+        limits,
+        fuel,
+        host,
+        None,
+        None,
+    )
+    .await
 }
 
 /// [`invoke_component_http_stream_async_linked`] that tells `on_trap` a guest trap.
@@ -971,18 +993,21 @@ pub async fn invoke_component_http_stream_async_reporting(
         fuel,
         host,
         Some(&observe),
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)] // Keeps the explicit capability/debug boundary visible.
 async fn invoke_component_http_stream_async_inner(
     bytes: &[u8],
     shared_libs: &[LinkedSharedLib],
     request: HttpRequest,
     limits: HttpLimits,
     fuel: u64,
-    host: AsyncStreamingHost,
+    mut host: AsyncStreamingHost,
     on_trap: TrapObserver<'_>,
+    debug: Option<DebugAttach>,
 ) -> Result<HttpResponse, String> {
     if request.body.len() > limits.max_request_body {
         return Err("request body exceeds host limit".into());
@@ -994,9 +1019,14 @@ async fn invoke_component_http_stream_async_inner(
     {
         return Err("invalid request header".into());
     }
-    let engine = async_component_engine()?;
+    let engine = async_component_engine_with(debug.is_some())?;
     let component = Component::new(&engine, bytes).map_err(|error| error.to_string())?;
     let mut linker = async_http_stream_component_linker(&engine)?;
+    // Time stopped at a breakpoint does not count against the stream deadline.
+    let clock = PauseClock::default();
+    if debug.is_some() {
+        host.set_pause_clock(clock.clone());
+    }
     let mut store = Store::new(&engine, host);
     store.set_fuel(fuel).map_err(|error| error.to_string())?;
     store.set_epoch_deadline(u64::MAX);
@@ -1010,6 +1040,12 @@ async fn invoke_component_http_stream_async_inner(
                 }
                 error.to_string()
             })?;
+    if let Some(debug) = debug {
+        let handler = SessionHandler::new(debug.session, &debug.record, debug.idle_timeout, clock);
+        // A breakpoint that fails to patch only does not stop; the request still runs.
+        let _ = handler.apply_breakpoints(store.as_context_mut());
+        store.set_debug_handler(handler);
+    }
     let response = instance
         .call_handle(
             &mut store,
@@ -1219,6 +1255,8 @@ pub struct AsyncStreamingHost {
     readers: BTreeMap<u32, crate::stream::PullStreamReader>,
     next_reader: u32,
     deadline: std::time::Instant,
+    /// Set while the request is under a debug session; stopped time extends `deadline`.
+    pause_clock: Option<PauseClock>,
     max_chunk_bytes: usize,
     max_total_bytes: usize,
     limits: BridgeLimits,
@@ -1239,11 +1277,16 @@ impl AsyncStreamingHost {
             readers: BTreeMap::new(),
             next_reader: 1,
             deadline,
+            pause_clock: None,
             max_chunk_bytes,
             max_total_bytes,
             limits,
             calls: 0,
         }
+    }
+
+    fn set_pause_clock(&mut self, clock: PauseClock) {
+        self.pause_clock = Some(clock);
     }
 
     pub fn register(
@@ -1323,7 +1366,7 @@ impl stream_bindings::protrus::module::bridge::Host for AsyncStreamingHost {
             self.max_chunk_bytes,
             self.max_total_bytes,
         ) {
-            Ok(reader) => reader,
+            Ok(reader) => reader.with_pause_clock(self.pause_clock.clone()),
             Err(error) => return Ok(Err(failure(error.code, &error.message))),
         };
         let rep = self.next_reader;
@@ -1462,7 +1505,7 @@ impl http_stream_bindings::protrus::module::bridge::Host for AsyncStreamingHost 
             self.max_chunk_bytes,
             self.max_total_bytes,
         ) {
-            Ok(reader) => reader,
+            Ok(reader) => reader.with_pause_clock(self.pause_clock.clone()),
             Err(error) => return Ok(Err(failure(error.code, &error.message))),
         };
         let rep = self.next_reader;

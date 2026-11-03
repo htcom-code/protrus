@@ -1,4 +1,5 @@
 use crate::component_host::CancellationToken;
+use crate::debug_session::PauseClock;
 use std::time::Instant;
 
 pub const MAX_STREAM_CHUNK_BYTES: usize = 16 * 1024;
@@ -28,6 +29,8 @@ pub struct PullStreamReader {
     producer: Box<dyn StreamProducer>,
     cancellation: CancellationToken,
     deadline: Instant,
+    /// Time the request spent stopped in a debug session moves the deadline back (design 17 §5.3).
+    paused: Option<PauseClock>,
     max_chunk_bytes: usize,
     max_total_bytes: usize,
     total_bytes: usize,
@@ -55,12 +58,29 @@ impl PullStreamReader {
             producer,
             cancellation,
             deadline,
+            paused: None,
             max_chunk_bytes,
             max_total_bytes,
             total_bytes: 0,
             next_sequence: 0,
             closed: false,
         })
+    }
+
+    /// Counts only the time the request runs against the deadline, not the time `clock` says it
+    /// was stopped at a breakpoint.
+    pub(crate) fn with_pause_clock(mut self, clock: Option<PauseClock>) -> Self {
+        self.paused = clock;
+        self
+    }
+
+    fn deadline_elapsed(&self) -> bool {
+        let stopped = self
+            .paused
+            .as_ref()
+            .map(|clock| clock.paused().0)
+            .unwrap_or_default();
+        Instant::now() >= self.deadline + stopped
     }
 
     pub fn read(&mut self, credit: usize) -> Result<StreamChunk, StreamFailure> {
@@ -84,7 +104,7 @@ impl PullStreamReader {
                 message: "invocation was cancelled".into(),
             });
         }
-        if Instant::now() >= self.deadline {
+        if self.deadline_elapsed() {
             self.close_once()?;
             return Err(StreamFailure {
                 code: "deadline",
@@ -229,5 +249,29 @@ mod tests {
         assert_eq!(reader.read(0).unwrap_err().code, "invalid_credit");
         drop(reader);
         assert_eq!(closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn time_stopped_at_a_breakpoint_does_not_count_against_the_deadline() {
+        let clock = PauseClock::default();
+        let mut reader = PullStreamReader::new(
+            Box::new(BytesProducer {
+                bytes: b"abcdef".to_vec(),
+                offset: 0,
+                closes: Arc::new(AtomicUsize::new(0)),
+            }),
+            CancellationToken::default(),
+            Instant::now() + std::time::Duration::from_millis(50),
+            4,
+            8,
+        )
+        .unwrap()
+        .with_pause_clock(Some(clock.clone()));
+        clock.pause();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        clock.resume();
+        assert_eq!(reader.read(4).unwrap().bytes, b"abcd");
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(reader.read(4).unwrap_err().code, "deadline");
     }
 }

@@ -42,6 +42,13 @@ struct Scenario {
     runs: Vec<Run>,
 }
 
+/// One host to start: its run id (none for a single-host manifest), its config, and its steps.
+type RunPlan<'a> = (
+    Option<&'a str>,
+    &'a serde_json::Map<String, Value>,
+    &'a [Step],
+);
+
 #[derive(Deserialize)]
 struct Run {
     id: String,
@@ -502,16 +509,15 @@ fn run(manifest: &str) {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     let empty = serde_json::Map::new();
-    let runs: Vec<(Option<&str>, &serde_json::Map<String, Value>, &[Step])> =
-        if scenario.runs.is_empty() {
-            vec![(None, &empty, scenario.steps.as_slice())]
-        } else {
-            scenario
-                .runs
-                .iter()
-                .map(|run| (Some(run.id.as_str()), &run.config, run.steps.as_slice()))
-                .collect()
-        };
+    let runs: Vec<RunPlan> = if scenario.runs.is_empty() {
+        vec![(None, &empty, scenario.steps.as_slice())]
+    } else {
+        scenario
+            .runs
+            .iter()
+            .map(|run| (Some(run.id.as_str()), &run.config, run.steps.as_slice()))
+            .collect()
+    };
     let mut report = Vec::new();
     let mut failed = false;
     for (run_id, overrides, steps) in runs {

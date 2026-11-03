@@ -91,6 +91,7 @@ async fn serve_worker(
         .record_traps_into(trace_store.traps().clone());
     let debug = Arc::new(debug_surface(&registry, &trace_store));
     deployment.reconcile_stored()?;
+    let _crash_watch = deployment.start_crash_watch()?;
     let traces =
         protrus_host::trace_surface(&mut registry, trace_store, deployment.service.clone())?;
     let service = deployment.service.clone();

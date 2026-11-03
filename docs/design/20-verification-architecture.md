@@ -131,7 +131,7 @@ developer command. Shell scripts can wrap the command but do not become the only
 | runbook | manifest | 결과 | 남은 차이 |
 | --- | --- | --- | --- |
 | `SCENARIO-inprocess-mcp.md` | `inprocess-mcp.json` | S1·S2·S4·S5·S8·cleanup 통과 | S1 입력은 query 대신 body(설계 25 §2 non-parity), S3 unit-test gate 미이식(설계 30 P\*) |
-| `SCENARIO-worker-mcp.md` | `worker-mcp.json` | S1·S4·S5·S6·S7(기본 off: 자가 복구 없음, update로 복구, 죽은 worker의 module도 uninstall된다)·cleanup 통과 | **gap**: `worker.auto-restart`가 registry에서 아직 pending이라 S7 opt-in 변형을 돌릴 수 없다(설계 30은 P). S2 isolation 혼재·worker packing은 P\*라 module마다 worker 하나다 |
+| `SCENARIO-worker-mcp.md` | `worker-mcp.json` | S1·S4·S5·S6·S7(기본 off: 자가 복구 없음, update로 복구, 죽은 worker의 module도 uninstall된다)·S7 opt-in(`worker.auto-restart`를 MCP로 켜면 같은 revision으로 스스로 복구)·cleanup 통과 | S2 isolation 혼재·worker packing은 P\*라 module마다 worker 하나다 |
 
 worker manifest는 `${sockets}`(macOS Unix socket 경로 길이 때문에 `/tmp` 아래 짧은 경로)와 `${worker_program}`
 (`protrus-worker` 바이너리)를 runner가 채운다. `kill_worker` step은 module의 control socket

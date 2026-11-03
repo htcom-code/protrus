@@ -1671,6 +1671,20 @@ impl<R: WorkerProcessResolver> WorkerProcessRuntimeFactory<R> {
         self.proxy.clone()
     }
 
+    /// The runtimes still in service whose worker process exited on its own (Protean's worker exit
+    /// callback for a worker that was not retiring), as their record and runtime id. A runtime
+    /// pulled for an intentional drain has already left this set.
+    pub fn exited_runtimes(&self) -> Vec<(ModuleRecord, String)> {
+        let Ok(runtimes) = self.runtimes.lock() else {
+            return Vec::new();
+        };
+        runtimes
+            .iter()
+            .filter(|(key, _)| self.supervisor.has_exited(&key.0, &key.1))
+            .map(|(_, runtime)| (runtime.record.clone(), runtime.runtime_id.clone()))
+            .collect()
+    }
+
     fn key(record: &ModuleRecord) -> ProcessRuntimeKey {
         ProcessRuntimeKey(record.module_id.clone(), record.revision.clone())
     }

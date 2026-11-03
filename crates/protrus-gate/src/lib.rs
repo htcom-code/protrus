@@ -1285,6 +1285,77 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
             .map(|request| self.deploy(request))
             .collect()
     }
+    /// Protean's `redeployAfterCrash`: the stored active revision of `module_id`, whose runtime
+    /// died, is stopped and deployed again onto a fresh runtime. The record keeps its revision; only
+    /// the runtime is new. `attempt` keeps each restart's idempotency key distinct.
+    pub fn redeploy_after_crash(
+        &self,
+        module_id: &ModuleId,
+        revision: &Revision,
+        attempt: &str,
+    ) -> Result<DeploymentOutcome, DeploymentError> {
+        let record = self
+            .store
+            .load(module_id)
+            .map_err(Self::store_error)?
+            .filter(|record| {
+                record.desired_state == DesiredState::Active
+                    && record.observed_state == ObservedState::Active
+                    && &record.revision == revision
+            })
+            .ok_or_else(|| {
+                DeploymentError::InvalidState(format!(
+                    "{module_id} revision {} is no longer the active revision",
+                    revision.0
+                ))
+            })?;
+        self.backend
+            .drain_and_stop(&record)
+            .map_err(|error| DeploymentError::Runtime(error.to_string()))?;
+        self.deactivate_data_plane(&record);
+        let result = self.deploy(self.stored_request(
+            &record,
+            format!(
+                "restart:{}:{}:{attempt}",
+                record.module_id.as_str(),
+                record.revision.0
+            ),
+        )?);
+        self.audit_event(
+            "restart",
+            &record,
+            match &result {
+                Ok(_) => "active".to_owned(),
+                Err(error) => format!("failed: {error}"),
+            },
+        );
+        result
+    }
+
+    /// The deploy request that brings a stored record back: its own revision, routes, and signed
+    /// artifact, under `idempotency_key`.
+    fn stored_request(
+        &self,
+        record: &ModuleRecord,
+        idempotency_key: String,
+    ) -> Result<DeployRequest, DeploymentError> {
+        let routes = record
+            .routes
+            .iter()
+            .map(|route| RouteKey::parse(&route.method, &route.path))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(DeployRequest {
+            idempotency_key,
+            expected_revision: Some(record.revision.clone()),
+            record: record.clone(),
+            routes,
+            signed_artifact: self
+                .artifacts
+                .load(&ArtifactDigest(record.artifact_digest.clone()))
+                .map_err(|error| DeploymentError::ArtifactRepository(error.to_string()))?,
+        })
+    }
+
     pub fn reconcile_stored(
         &self,
     ) -> Result<Vec<Result<DeploymentOutcome, DeploymentError>>, DeploymentError> {
@@ -1307,27 +1378,14 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
                 .filter(|record| record.desired_state == DesiredState::Active)
                 .map(|record| {
                     self.restore_persisted_cleanup(&record)?;
-                    let routes = record
-                        .routes
-                        .iter()
-                        .map(|route| RouteKey::parse(&route.method, &route.path))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let result = self.deploy(DeployRequest {
-                        idempotency_key: format!(
+                    let result = self.deploy(self.stored_request(
+                        &record,
+                        format!(
                             "reconcile:{}:{}",
                             record.module_id.as_str(),
                             record.revision.0
                         ),
-                        expected_revision: Some(record.revision.clone()),
-                        record: record.clone(),
-                        routes,
-                        signed_artifact: self
-                            .artifacts
-                            .load(&ArtifactDigest(record.artifact_digest.clone()))
-                            .map_err(|error| {
-                                DeploymentError::ArtifactRepository(error.to_string())
-                            })?,
-                    });
+                    )?);
                     if let Err(error) = &result {
                         let mut degraded = self
                             .store
@@ -2621,6 +2679,44 @@ mod tests {
             registry.retire(&new_generation),
             Err(protrus_core::DomainError::Conflict(_))
         ));
+    }
+    #[test]
+    fn a_crashed_revision_is_stopped_and_brought_back_at_the_same_revision() {
+        let stops = Arc::new(Mutex::new(0));
+        let routes = Arc::new(RouteRegistry::default());
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            CountingBackend {
+                stops: stops.clone(),
+            },
+            routes.clone(),
+            GatePipeline::default(),
+        );
+        service.deploy(request("first", 1, "/crash")).unwrap();
+        let module_id = ModuleId::parse("hello").unwrap();
+
+        // Each crash has its own runtime, so each restart is a distinct deployment.
+        for (attempt, expected_stops) in [("runtime-a", 1), ("runtime-b", 2)] {
+            let outcome = service
+                .redeploy_after_crash(&module_id, &Revision(1), attempt)
+                .unwrap();
+            assert_eq!(outcome.record.revision, Revision(1));
+            assert_eq!(outcome.record.observed_state, ObservedState::Active);
+            assert_eq!(*stops.lock().unwrap(), expected_stops, "{attempt}");
+        }
+        assert!(
+            routes
+                .resolve(&RouteKey::parse("GET", "/crash").unwrap())
+                .is_some(),
+            "the route serves again"
+        );
+
+        // A revision that is no longer the active one is left alone.
+        assert!(matches!(
+            service.redeploy_after_crash(&module_id, &Revision(7), "runtime-c"),
+            Err(DeploymentError::InvalidState(_))
+        ));
+        assert_eq!(*stops.lock().unwrap(), 2);
     }
     #[test]
     fn successful_replacement_stops_the_previous_active_target() {

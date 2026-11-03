@@ -25,8 +25,7 @@
   "not_applicable": [
     {"id": "S2", "reason": "Mixing isolation modes on one host (isolation.mode per module) is not ported (design 30, P*): a worker host runs every module in a worker."},
     {"id": "S3", "reason": "Java's unit-test gate (gate.tests-enabled) is not ported yet (design 30, P*)."},
-    {"id": "S8", "reason": "Transport only; the in-process scenario covers it."},
-    {"id": "S7 opt-in", "reason": "GAP: worker.auto-restart self-heal cannot run — the key is still pending in the registry though design 30 classes it P."}
+    {"id": "S8", "reason": "Transport only; the in-process scenario covers it."}
   ],
   "steps": [
     {"id": "S1", "note": "deploy wk-calc into a worker",
@@ -95,6 +94,21 @@
     {"id": "S7", "do": {"http": "POST", "path": "/wk/square", "body": "9"},
      "expect": {"status": 200, "body": "square=81"}},
 
+    {"id": "S7 opt-in", "note": "turn worker.auto-restart on at runtime (LIVE)",
+     "do": {"mcp": "config.set", "arguments": {"changes": {"worker.auto-restart": true}}},
+     "expect": {"is_error": false}},
+    {"id": "S7 opt-in", "note": "kill -9 wk-calc's worker again",
+     "do": {"kill_worker": "wk-calc"},
+     "expect": {}},
+    {"id": "S7 opt-in", "note": "the module comes back on its own on a fresh worker (Java: ~1s)",
+     "do": {"http": "POST", "path": "/wk/square", "body": "9"}, "until_ms": 15000,
+     "expect": {"status": 200, "body": "square=81"}},
+    {"id": "S7 opt-in", "note": "same revision, no new version (Java redeploys the same descriptor)",
+     "do": {"mcp": "protean.get_module", "arguments": {"id": "wk-calc"}},
+     "expect": {"is_error": false, "structured": {"version": "4", "desiredState": "ACTIVE", "observedState": "active"}}},
+    {"id": "S7 opt-in", "note": "turn it off again for the next step",
+     "do": {"mcp": "config.set", "arguments": {"changes": {"worker.auto-restart": false}}},
+     "expect": {"is_error": false}},
     {"id": "S7", "note": "a module whose worker died can be uninstalled without recovering it first",
      "do": {"kill_worker": "ip-echo"},
      "expect": {}},

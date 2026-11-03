@@ -105,6 +105,54 @@ impl Drop for TestDirectory {
     }
 }
 
+struct SocketDirectory(PathBuf);
+
+impl Drop for SocketDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Kills, as `kill -9` would, the worker process serving `module`: the one listening on its
+/// control socket `<module>-<revision>.sock` (the newest revision).
+fn kill_worker(sockets: &Path, module: &str) {
+    let mut candidates: Vec<(u64, PathBuf)> = std::fs::read_dir(sockets)
+        .expect("read the control socket directory")
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let revision = name
+                .strip_prefix(&format!("{module}-"))?
+                .strip_suffix(".sock")?
+                .parse()
+                .ok()?;
+            Some((revision, entry.path()))
+        })
+        .collect();
+    candidates.sort();
+    let (_, socket) = candidates
+        .pop()
+        .unwrap_or_else(|| panic!("no control socket for {module}"));
+    let output = Command::new("lsof")
+        .args(["-t"])
+        .arg(&socket)
+        .output()
+        .expect("run lsof");
+    let pids: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_owned)
+        .filter(|pid| {
+            Command::new("ps")
+                .args(["-o", "comm=", "-p", pid])
+                .output()
+                .is_ok_and(|ps| String::from_utf8_lossy(&ps.stdout).contains("protrus-worker"))
+        })
+        .collect();
+    assert_eq!(pids.len(), 1, "one worker listens on {}: {pids:?}", socket.display());
+    let status = Command::new("kill").args(["-9", &pids[0]]).status().unwrap();
+    assert!(status.success(), "kill -9 {}", pids[0]);
+}
+
 struct ChildGuard(Child);
 
 impl Drop for ChildGuard {
@@ -354,6 +402,11 @@ fn check(observed: &Observed, expect: &Value) -> Vec<String> {
     for (name, wanted) in expect.as_object().expect("expect is an object") {
         let ok = match name.as_str() {
             "status" => Some(observed.status as u64) == wanted.as_u64(),
+            "status_in" => wanted
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|status| status.as_u64() == Some(observed.status as u64)),
             "body" => Some(observed.body.as_str()) == wanted.as_str(),
             "content_type" => observed
                 .headers
@@ -404,7 +457,25 @@ fn run(manifest: &str) {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    let mut config = scenario.host.clone();
+    // Unix socket paths are short on macOS, so worker control sockets live under /tmp. The
+    // counter keeps scenarios that start together in this process apart.
+    static NEXT_SOCKETS: AtomicUsize = AtomicUsize::new(0);
+    let sockets = PathBuf::from(format!(
+        "/tmp/psc-{}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros()
+            % 1_000_000,
+        NEXT_SOCKETS.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _sockets = SocketDirectory(sockets.clone());
+    let host = serde_json::to_string(&scenario.host)
+        .unwrap()
+        .replace("${sockets}", sockets.to_str().unwrap())
+        .replace("${worker_program}", env!("CARGO_BIN_EXE_protrus-worker"));
+    let mut config: Value = serde_json::from_str(&host).unwrap();
     let object = config.as_object_mut().expect("host is an object");
     object.insert("state_root".into(), json!(directory.0.join("state")));
     object.insert("artifact_root".into(), json!(directory.0.join("artifacts")));
@@ -475,6 +546,12 @@ fn run(manifest: &str) {
             );
             session = observed.headers.get("mcp-session-id").cloned();
             observed
+        } else if let Some(module) = action["kill_worker"].as_str() {
+            kill_worker(&sockets, module);
+            Observed::default()
+        } else if let Some(millis) = action["wait_ms"].as_u64() {
+            thread::sleep(Duration::from_millis(millis));
+            Observed::default()
         } else if let Some(method) = action["http"].as_str() {
             let mut headers: Vec<(String, String)> = auth.clone();
             headers.extend(
@@ -563,4 +640,9 @@ fn run(manifest: &str) {
 #[test]
 fn java_mcp_in_process_scenario() {
     run("inprocess-mcp.json");
+}
+
+#[test]
+fn java_mcp_worker_scenario() {
+    run("worker-mcp.json");
 }

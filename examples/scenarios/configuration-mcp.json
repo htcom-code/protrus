@@ -21,7 +21,7 @@
   "not_applicable": [
     {"id": "C1, C9", "reason": "The unit-test gate and its captured output are not ported (gate.tests-enabled, mcp.capture-test-output: design 30, P*)."},
     {"id": "C2", "reason": "The bytecode review gate is Java-only; Protrus gates components by capability policy (design 12)."},
-    {"id": "C4", "reason": "A module cannot block for seconds: components have no clock or sleep import and run under fuel, so a long request ends on fuel first. Recorded as a check of the key's state only."},
+    {"id": "C4 timeout", "reason": "A module cannot block for seconds: components have no clock or sleep import and run under fuel, so a long request ends on fuel first. The run checks the key is live and requests run under it; the 503 mapping is unit-tested (protrus-runtime-wasm, protrus-web)."},
     {"id": "C10", "reason": "Java's /__admin/* surface has no Protrus counterpart; the control plane is /platform (AGENTS.md)."},
     {"id": "C15, C16", "reason": "Internal tuning without a black-box signal, as in the runbook."},
     {"id": "C17-C23", "reason": "Worker packing, warm pool, RPC bridge, and shared-lib-dir are not ported (P*) or JVM-only; C19 auto-restart runs in worker-mcp.json."},
@@ -61,11 +61,21 @@
        "expect": {"status": 200, "body": "echo=approved-and-live"}}
     ]},
     {"id": "C4", "config": {"module.request-timeout-ms": 2000}, "steps": [
-      {"id": "C4", "note": "the key takes the value",
+      {"id": "C4", "note": "the key takes the value and is read live",
        "do": {"mcp": "config.get", "arguments": {"key": "module.request-timeout-ms"}},
-       "expect": {"is_error": false, "structured": {"value": 2000, "liveApplicable": false}},
-       "gap": {"expect": {"structured": {"liveApplicable": true}},
-               "why": "module.request-timeout-ms is still pending (no consumer reads it), though design 30 classes it P (D2); requests keep the fixed 30 s deadline"}}
+       "expect": {"is_error": false, "structured": {"value": 2000, "liveApplicable": true}}},
+      {"id": "C4", "do": {"mcp": "protean.deploy_module", "deploy": "wk-calc-1"},
+       "expect": {"is_error": false}},
+      {"id": "C4", "note": "a request that finishes inside the watchdog is served",
+       "do": {"http": "POST", "path": "/wk/square", "body": "9"},
+       "expect": {"status": 200, "body": "square=81"}},
+      {"id": "C4", "note": "a change applies to the next request (LIVE)",
+       "do": {"mcp": "config.set", "arguments": {"changes": {"module.request-timeout-ms": 5000}}},
+       "expect": {"is_error": false, "structured": {"applied": true, "outcomes": [{"key": "module.request-timeout-ms", "outcome": "APPLIED_LIVE"}]}}},
+      {"id": "C4", "do": {"mcp": "config.get", "arguments": {"key": "module.request-timeout-ms"}},
+       "expect": {"is_error": false, "structured": {"value": 5000}}},
+      {"id": "C4", "do": {"http": "POST", "path": "/wk/square", "body": "9"},
+       "expect": {"status": 200, "body": "square=81"}}
     ]},
     {"id": "C5", "config": {"trace.metrics.enabled": true}, "steps": [
       {"id": "C5", "do": {"mcp": "protean.deploy_module", "deploy": "wk-calc-1"},

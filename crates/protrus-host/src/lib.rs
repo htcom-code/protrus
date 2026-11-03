@@ -522,7 +522,18 @@ impl AsyncWasmDeployment {
 
     /// Binds the config keys this deployment consumes (design 30).
     pub fn bind_config(&self, registry: &mut protrus_config::ConfigRegistry) -> Result<(), String> {
-        registry.bind("gate.approval.required", approval_cell(self.service.clone()))
+        registry.bind("gate.approval.required", approval_cell(self.service.clone()))?;
+        let (get, set) = (
+            self.invocations.request_timeout().clone(),
+            self.invocations.request_timeout().clone(),
+        );
+        registry.bind(
+            "module.request-timeout-ms",
+            Arc::new(protrus_config::FnCell {
+                get: move || serde_json::json!(get.millis()),
+                set: move |value: &serde_json::Value| set.set_millis(value.as_u64().unwrap_or(0)),
+            }),
+        )
     }
 
     /// The status source behind `/platform`, shared by the REST and MCP surfaces.

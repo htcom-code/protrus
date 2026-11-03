@@ -61,7 +61,7 @@
 | gate.approval.required | LIVE | false | P | `DeploymentService::set_approval_required` (#10). 세 토폴로지 모두 bound |
 | mcp.capture-test-output | LIVE | false | P\* | test gate |
 | mcp.strict-schema | LIVE | false | P | MCP input/output schema 검증(설계 17 §4.6). MCP가 켜진 세 토폴로지에서 bound |
-| module.request-timeout-ms | LIVE | 0 (없음) | P (D2) | >0이면 요청 deadline. 0이어도 fuel 한도는 남는다 |
+| module.request-timeout-ms | LIVE | 0 (없음) | P (D2) | >0이면 요청 deadline. 0이어도 fuel 한도는 남는다. async-wasm host에서 bound(`AsyncComponentInvocationRegistry::request_timeout`, 매 요청 읽음). worker·OCI는 아직 pending(worker protocol에 deadline field가 없다) |
 | trace.enabled | LIVE | true | P | `TraceStore::set_enabled`. 요청 기록 layer와 component 호출 기록이 함께 따른다. 세 토폴로지 모두 bound |
 | trace.capacity | LIVE | 200 | P | `TraceStore::set_capacity`(줄이면 즉시 trim). 세 토폴로지 모두 bound |
 | trace.summary-window-ms | LIVE | 60 000 | P | `ConsoleStreamHub::set_summary_window_ms`. tick과 연결마다 읽는다 |
@@ -127,6 +127,15 @@
 - **D2 request timeout.** 기본 0은 Protean과 같이 요청 watchdog이 없다는 뜻이다. 0보다 크면 epoch deadline이
   되고, 넘기면 503을 낸다(Protean과 같은 status). 0일 때도 호출당 fuel 한도는 내부 안전망으로 남아 guest가
   host를 무한히 점유하지 못한다. fuel 한도는 config key가 아니다.
+  구현(2026-11-04): 0이면 호출의 내부 deadline(30초, 설계 25의 504/`deadline`)이 그대로 안전망으로 남는다.
+  0보다 크면 그 값이 내부 deadline을 대신하고, 넘기면 Protean `ModuleTimeoutFilter.handleTimeout`처럼 503,
+  `text/plain;charset=UTF-8`, 본문 `module execution timeout`을 내며 trace phase는 `timeout`(503)이다.
+  Protean의 `DebugRouteRegistry` 면제처럼 debug session이 붙은 모듈의 요청에는 watchdog을 걸지 않는다.
+  non-parity: Protean은 0이면 wall-clock 상한이 전혀 없지만 Protrus는 이 30초 내부 상한을 유지한다. 사유: async
+  host call(DB, bridge, stream)은 fuel을 쓰지 않고 기다리므로 fuel만으로는 무한 대기를 막지 못한다. 사용자 영향:
+  30초를 넘는 요청은 key를 그보다 크게 두어야 한다(key가 내부 상한을 대신한다). 검증: 단위 테스트
+  `request_timeout_is_off_at_zero_and_under_a_debug_session`,
+  `only_a_watchdog_deadline_is_reported_as_module_execution_timeout`, configuration 시나리오 C4.
 - **D3 부트스트랩.** Protean key map으로 받는다(§2-3).
 - **D5 bridge.** private socket과 파일 권한이 token/HMAC의 목적(인증되지 않은 호출 차단)을 네트워크 노출 없이
   달성하므로, bridge key 5개는 X다(§3 X 규칙).
@@ -150,7 +159,8 @@
    - 세 `execution_mode` 모두 `/platform/config`를 마운트하고 부트스트랩 `config` map으로 레지스트리를 초기화한다.
    - bound key: `gate.approval.required`(세 토폴로지), `worker.auto-restart`(worker), `worker.container.auto-restart`(OCI),
      `worker.db.allow-destroy`(DB provisioning이 있는 worker·OCI), `gate.signature.shared-lib-required`(세 토폴로지), `module.shared-lib.eager-invalidation`(세 토폴로지),
-     `mcp.strict-schema`(MCP가 켜졌을 때), `mcp.authorization.*` 세 목록(`mcp.authorization.resource`가 있을 때).
+     `mcp.strict-schema`(MCP가 켜졌을 때), `mcp.authorization.*` 세 목록(`mcp.authorization.resource`가 있을 때),
+     `module.request-timeout-ms`(async-wasm).
      기동 시 읽는 restart key: `mcp.enabled`, `mcp.stdio`, `module.shared-lib-store-dir`, `mcp.authorization.resource`.
    - audit: 적용된 batch마다 stderr에 `{"event":"protrus_config_changed","actor":…,"keys":[…]}`를 쓴다. actor는
      REST가 `rest`, MCP가 `mcp:<principal|anonymous>`다.

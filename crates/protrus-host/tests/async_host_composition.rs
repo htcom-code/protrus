@@ -3117,3 +3117,110 @@ fn bootstrap_rejects_module_scope_grants_without_a_registered_pool() {
         .insert("hello".into(), BTreeSet::from(["missing".into()]));
     assert!(AsyncWasmDeployment::from_config(config).is_err());
 }
+
+#[tokio::test]
+async fn a_debug_session_stops_an_abi_2_stream_component_without_spending_its_stream_deadline() {
+    use protrus_runtime_wasm::async_component_host::{
+        AsyncComponentInvocation, AsyncStreamBridgeRegistry, AsyncStreamBridgeService,
+        StreamProducerFuture,
+    };
+    use protrus_runtime_wasm::debug_session::{BreakpointSpec, DebugSessions, Resume};
+    use protrus_runtime_wasm::stream::{StreamFailure, StreamProducer};
+    use std::sync::Arc;
+
+    struct Producer(Vec<u8>);
+    impl StreamProducer for Producer {
+        fn read(&mut self, credit: usize) -> Result<Option<Vec<u8>>, StreamFailure> {
+            if self.0.is_empty() {
+                return Ok(None);
+            }
+            let rest = self.0.split_off(credit.min(self.0.len()));
+            Ok(Some(std::mem::replace(&mut self.0, rest)))
+        }
+        fn close(&mut self) -> Result<(), StreamFailure> {
+            Ok(())
+        }
+    }
+    struct Service;
+    impl AsyncStreamBridgeService for Service {
+        fn open(&self, _service: &str, _version: &str, _input: &[u8]) -> StreamProducerFuture<'_> {
+            Box::pin(async {
+                Ok(Box::new(Producer(b"after-the-pause".to_vec())) as Box<dyn StreamProducer>)
+            })
+        }
+    }
+
+    let bridges = AsyncStreamBridgeRegistry::default();
+    bridges
+        .register("fixture-stream", "1", Arc::new(Service))
+        .unwrap();
+    let sessions = Arc::new(DebugSessions::default());
+    // The stream deadline starts before compilation, so it leaves room for a loaded machine.
+    let deadline = Duration::from_secs(3);
+    let record = ModuleRecord {
+        module_id: ModuleId::parse("hello").unwrap(),
+        revision: Revision(1),
+        scope: None,
+        artifact_digest: String::new(),
+        dependency_generations: vec![],
+        provided_generation: None,
+        observed_binding: None,
+        sticky_reason: None,
+        routes: vec![],
+        pending_cleanup: vec![],
+        desired_state: DesiredState::Active,
+        observed_state: ObservedState::Absent,
+    };
+    let invocation = Arc::new(
+        AsyncComponentInvocation::new(
+            record,
+            stream_fixture().clone(),
+            protrus_runtime_wasm::component_host::HttpLimits::default(),
+            100_000_000,
+            deadline,
+            Arc::new(protrus_observe::TraceStore::new(100)),
+        )
+        .with_component_abi(2, bridges)
+        .with_debug_sessions(sessions.clone()),
+    );
+    let session = sessions.launch("hello").unwrap();
+    session.set_breakpoint(BreakpointSpec::Function("handle".into()));
+    let request = {
+        let invocation = invocation.clone();
+        tokio::spawn(async move {
+            invocation
+                .invoke(
+                    protrus_runtime_wasm::component_host::HttpRequest {
+                        method: "GET".into(),
+                        path: "/stream".into(),
+                        headers: vec![],
+                        body: vec![],
+                    },
+                    0,
+                    None,
+                )
+                .await
+        })
+    };
+    let stop = session
+        .await_stop(Duration::from_secs(10))
+        .await
+        .expect("the ABI 2 request stops");
+    assert_eq!(stop.frames[0].function, "handle");
+
+    // Stopped longer than the whole deadline; the stream it opens next still reads.
+    tokio::time::sleep(deadline + Duration::from_millis(500)).await;
+    assert!(
+        !request.is_finished(),
+        "the request waits at the breakpoint"
+    );
+    assert!(session.resume(Resume::Continue));
+    let response = request.await.unwrap().expect("the request completes");
+    assert_eq!(
+        (response.status, response.body.as_slice()),
+        (200, b"/stream:after-the-pause".as_slice()),
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert!(sessions.terminate(&session.id));
+}

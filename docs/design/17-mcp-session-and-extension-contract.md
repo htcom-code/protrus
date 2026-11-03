@@ -434,8 +434,9 @@ Protean의 `debug.*` tools는 JDI로 JVM에 붙어 breakpoint·evaluate·redefin
 ### 5.3 2단계: 대화형 debug session (사용자 결정 2026-11-02)
 
 wasmtime 50의 guest debug(`Config::guest_debug`, store별 breakpoint·single-step, 멈춘 frame의 local 읽기,
-`DebugHandler`)를 쓴다. 1차 범위는 in-process async component(ABI 1)다. worker·OCI는 후속(worker 안에서 멈추므로
-protocol이 필요), ABI 2 stream component는 stream host의 deadline이 멈춘 시간을 빼지 못해 후속이다.
+`DebugHandler`)를 쓴다. 범위는 in-process async component(ABI 1과 ABI 2 stream)다. worker·OCI는 후속(worker 안에서
+멈추므로 protocol이 필요). ABI 2 stream host는 deadline을 절대 시각으로 받으므로, 멈춘 시간만큼 그 시각을 뒤로 민다
+(`a_debug_session_stops_an_abi_2_stream_component_without_spending_its_stream_deadline`).
 
 - **session**: `debug.launch{id}`가 배포된 module 하나에 session을 연다(module당 하나).
   Java launch는 deploy 입력으로 JDWP worker에 재배포하지만, Rust는 요청마다 engine·store를 새로 만들므로 재배포가
@@ -453,7 +454,7 @@ protocol이 필요), ABI 2 stream component는 stream host의 deadline이 멈춘
   각 요청이 instantiate된 뒤라 set_breakpoint 시점에는 module bytes가 없다).
 - **멈춤**: breakpoint에 걸리면 handler가 그 자리의 frame(안쪽부터 `{index, module, function, offset}`)과 frame마다
   local 값을 snapshot으로 남기고(DWARF가 있으면 frame에 `file`·`line`), continue·step 명령을 기다린다. 기다리는 동안 요청 deadline은 흐르지 않고
-  (멈춘 시간을 뺀다), fuel은 wasm이 돌지 않아 줄지 않는다. 멈춘 채 `mcp.debug.session-idle-timeout`(기본 `PT30M`,
+  (멈춘 시간을 뺀다. ABI 2는 stream 읽기의 deadline도 같다), fuel은 wasm이 돌지 않아 줄지 않는다. 멈춘 채 `mcp.debug.session-idle-timeout`(기본 `PT30M`,
   기동 때 읽음)을 넘으면 handler가 스스로 continue한다. 한 session에 여러 요청이 멈추면 먼저 멈춘 것이 현재 stop이고,
   continue·step은 현재 stop에 작용한다.
 - **step**: DWARF가 있으면 Java처럼 줄 단위다. `over`=같은 frame에서 줄이 바뀌거나 return한 곳, `into`=그것 또는

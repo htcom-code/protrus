@@ -357,11 +357,11 @@ impl DebugSessions {
 pub(crate) struct PauseClock(Arc<Mutex<(Duration, Option<Instant>)>>);
 
 impl PauseClock {
-    fn pause(&self) {
+    pub(crate) fn pause(&self) {
         lock(&self.0).1 = Some(Instant::now());
     }
 
-    fn resume(&self) {
+    pub(crate) fn resume(&self) {
         let mut state = lock(&self.0);
         if let Some(since) = state.1.take() {
             state.0 += since.elapsed();

@@ -91,14 +91,10 @@
     {"id": "C7", "config": {"mcp.session.enabled": false}, "steps": [
       {"id": "C7", "note": "initialize issues no session",
        "do": {"initialize": true},
-       "expect": {"status": 200, "header_present": "mcp-session-id"},
-       "gap": {"expect": {"header_absent": "mcp-session-id"},
-               "why": "mcp.session.enabled is still pending, though design 30 classes it P: sessions are issued whatever its value"}},
+       "expect": {"status": 200, "header_absent": "mcp-session-id"}},
       {"id": "C7", "note": "no server-to-client stream",
        "do": {"http": "GET", "path": "/platform/mcp", "headers": {"Accept": "text/event-stream"}, "headers_only": true},
-       "expect": {"status": 400},
-       "gap": {"expect": {"status": 405},
-               "why": "with sessions off Java has no GET stream (405); Protrus still serves the session GET (400 without an id)"}},
+       "expect": {"status": 405}},
       {"id": "C7", "note": "stateless tools/call still works",
        "do": {"mcp": "protean.list_modules", "arguments": {}},
        "expect": {"is_error": false}}

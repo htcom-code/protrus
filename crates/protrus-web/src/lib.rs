@@ -566,6 +566,9 @@ pub struct McpSessionStore {
     tools: std::sync::RwLock<Vec<Arc<dyn McpTool>>>,
     inflight: std::sync::Mutex<BTreeMap<String, Arc<mcp_features::McpCancellation>>>,
     strict_schema: std::sync::atomic::AtomicBool,
+    /// Protean's `mcp.session.enabled`: when off there is no session registry, so `initialize`
+    /// issues no `Mcp-Session-Id`, a session id is not checked, and GET has no stream (405).
+    sessions_enabled: bool,
 }
 
 impl Default for McpSessionStore {
@@ -579,11 +582,29 @@ impl Default for McpSessionStore {
             tools: std::sync::RwLock::default(),
             inflight: std::sync::Mutex::default(),
             strict_schema: std::sync::atomic::AtomicBool::new(false),
+            sessions_enabled: true,
         }
     }
 }
 
 impl McpSessionStore {
+    /// A purely stateless store, Protean's transport with `mcp.session.enabled=false`.
+    pub fn without_sessions() -> Self {
+        Self {
+            sessions_enabled: false,
+            ..Self::default()
+        }
+    }
+
+    pub fn sessions_enabled(&self) -> bool {
+        self.sessions_enabled
+    }
+
+    /// Java answers 404 to a session id it does not know, and checks nothing when sessions are off.
+    async fn rejects_session(&self, id: &str) -> bool {
+        self.sessions_enabled && !self.contains(id).await
+    }
+
     /// Java's `McpSessionRegistry.broadcast`: the notification goes to every session's stream.
     pub async fn broadcast(&self, payload: Value) {
         let ids: Vec<String> = self.sessions.lock().await.keys().cloned().collect();
@@ -973,7 +994,7 @@ async fn mcp_post(
             return mcp_problem(version);
         }
         if let Some(session_id) = session_id.as_deref()
-            && !state.mcp.contains(session_id).await
+            && state.mcp.rejects_session(session_id).await
         {
             return mcp_session_problem(session_id, StatusCode::NOT_FOUND).into_response();
         }
@@ -1060,7 +1081,7 @@ async fn mcp_respond(
     };
     if let Some(session_id) = session_id.as_deref()
         && method != "initialize"
-        && !mcp.contains(session_id).await
+        && mcp.rejects_session(session_id).await
     {
         return mcp_session_problem(session_id, StatusCode::NOT_FOUND).into_response();
     }
@@ -1360,7 +1381,7 @@ async fn mcp_respond(
         return StatusCode::ACCEPTED.into_response();
     }
     let mut response = Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response();
-    if method == "initialize" {
+    if method == "initialize" && mcp.sessions_enabled() {
         let session_id = mcp.create().await;
         response.headers_mut().insert(
             "Mcp-Session-Id",
@@ -1371,6 +1392,10 @@ async fn mcp_respond(
 }
 
 async fn mcp_get(State(WebState { mcp, .. }): State<WebState>, headers: HeaderMap) -> Response {
+    // Java answers GET errors with a bare status: 405 without sessions, then 400 and 404.
+    if !mcp.sessions_enabled() {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
     let Some(session_id) = headers
         .get("Mcp-Session-Id")
         .and_then(|value| value.to_str().ok())
@@ -4438,6 +4463,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn mcp_without_sessions_issues_none_checks_none_and_has_no_stream() {
+        let app = router_with_mcp(
+            Arc::new(Source),
+            McpMount::On(Arc::new(McpSessionStore::without_sessions())),
+        );
+        let initialize = app
+            .clone()
+            .oneshot(
+                Request::post("/platform/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initialize.status(), StatusCode::OK);
+        assert!(initialize.headers().get("Mcp-Session-Id").is_none());
+
+        let stream = app
+            .clone()
+            .oneshot(
+                Request::get("/platform/mcp")
+                    .header("Mcp-Session-Id", "mcp-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        let stateless = app
+            .oneshot(
+                Request::post("/platform/mcp")
+                    .header("content-type", "application/json")
+                    .header("Mcp-Session-Id", "mcp-unknown")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stateless.status(), StatusCode::OK);
     }
 
     #[tokio::test]

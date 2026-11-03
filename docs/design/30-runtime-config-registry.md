@@ -66,7 +66,7 @@
 | trace.capacity | LIVE | 200 | P | `TraceStore::set_capacity`(줄이면 즉시 trim). 세 토폴로지 모두 bound |
 | trace.summary-window-ms | LIVE | 60 000 | P | `ConsoleStreamHub::set_summary_window_ms`. tick과 연결마다 읽는다 |
 | trace.metrics.enabled | LIVE | false | P | `TraceMetrics::set_enabled`. `observe`만 막고 이미 집계된 행은 남긴다(Java와 같다) |
-| worker.auto-restart | LIVE | false | P | process worker supervisor |
+| worker.auto-restart | LIVE | false | P | process worker crash watch(`WorkerProcessDeployment::start_crash_watch`). Java `onWorkerExit`처럼 crash를 볼 때의 값을 읽고, 켜져 있으면 같은 revision을 새 worker에 다시 배포한다 |
 | worker.shutdown-grace-ms | LIVE | 5 000 | P | worker drain |
 | worker.container.auto-restart | LIVE | false | P | OCI pair watcher의 `LiveAutoRestart`. bound |
 | worker.db.allow-destroy | LIVE | false | P | `DbScopeAdmin`의 destroy guard(설계 29). DB provisioning이 있는 worker·OCI에서 bound |
@@ -148,7 +148,7 @@
      problem을 result `_meta["org.htcom.protean/problem"]`에, abort 시 `outcomes` 확장)가 Java와 같다. set은 `ControlAction::Configure`로
      인가하고, 거부되면 `PERMISSION_DENIED`(`action: CUSTOM`, `tool`)다. Java처럼 MCP가 켜져 있을 때만 보인다.
    - 세 `execution_mode` 모두 `/platform/config`를 마운트하고 부트스트랩 `config` map으로 레지스트리를 초기화한다.
-   - bound key: `gate.approval.required`(세 토폴로지), `worker.container.auto-restart`(OCI),
+   - bound key: `gate.approval.required`(세 토폴로지), `worker.auto-restart`(worker), `worker.container.auto-restart`(OCI),
      `worker.db.allow-destroy`(DB provisioning이 있는 worker·OCI), `gate.signature.shared-lib-required`(세 토폴로지), `module.shared-lib.eager-invalidation`(세 토폴로지),
      `mcp.strict-schema`(MCP가 켜졌을 때), `mcp.authorization.*` 세 목록(`mcp.authorization.resource`가 있을 때).
      기동 시 읽는 restart key: `mcp.enabled`, `mcp.stdio`, `module.shared-lib-store-dir`, `mcp.authorization.resource`.

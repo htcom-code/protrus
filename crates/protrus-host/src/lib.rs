@@ -1397,6 +1397,29 @@ pub struct WorkerProcessDeployment {
     pub database_credentials: Option<Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>,
     pub stream_bridges: AsyncStreamBridgeRegistry,
     shared_libs: Option<Arc<shared_lib::SharedLibStore>>,
+    /// `worker.auto-restart`: whether a crashed worker's module is redeployed (read at each crash).
+    pub auto_restart: Arc<LiveAutoRestart>,
+}
+
+/// How often the worker crash watch looks for workers that exited on their own. Protean reacts to
+/// `Process.onExit`; polling the supervisor's children is the Rust equivalent.
+const WORKER_CRASH_WATCH_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Background driver of `worker.auto-restart` (Protean's `onWorkerExit`). Dropping it stops the
+/// thread.
+pub struct WorkerCrashWatch {
+    shutdown: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for WorkerCrashWatch {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
 }
 
 impl WorkerProcessDeployment {
@@ -1407,7 +1430,58 @@ impl WorkerProcessDeployment {
             "gate.approval.required",
             approval_cell(self.service.clone()),
         )?;
+        registry.bind("worker.auto-restart", self.auto_restart.clone())?;
         bind_scope_seed(self.database_credentials.as_ref(), registry)
+    }
+
+    /// Watches for workers that exit on their own. Each crash is handled once, with the
+    /// `worker.auto-restart` value live when it is seen: on, the module is redeployed onto a fresh
+    /// worker at the same revision; off, it stays down until an update or a host restart, as in
+    /// Protean. Every crash is reported as a `protrus_worker_crash` event on stderr.
+    pub fn start_crash_watch(&self) -> Result<WorkerCrashWatch, String> {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let thread_shutdown = shutdown.clone();
+        let factory = self.factory.clone();
+        let service = self.service.clone();
+        let auto_restart = self.auto_restart.clone();
+        let thread = thread::Builder::new()
+            .name("protrus-worker-crash-watch".into())
+            .spawn(move || {
+                // Runtime ids are unique per spawned worker, so a restarted module is watched anew.
+                let mut handled = BTreeSet::new();
+                while !thread_shutdown.load(Ordering::Acquire) {
+                    for (record, runtime_id) in factory.exited_runtimes() {
+                        if !handled.insert(runtime_id.clone()) {
+                            continue;
+                        }
+                        let outcome = if auto_restart.enabled() {
+                            match service.redeploy_after_crash(
+                                &record.module_id,
+                                &record.revision,
+                                &runtime_id,
+                            ) {
+                                Ok(_) => "restarted".to_owned(),
+                                Err(error) => format!("restart failed: {error}"),
+                            }
+                        } else {
+                            "left down (worker.auto-restart is off)".to_owned()
+                        };
+                        eprintln!(
+                            "{{\"event\":\"protrus_worker_crash\",\"module_id\":{},\"revision\":{},\"runtime_id\":{},\"outcome\":{}}}",
+                            json_string(record.module_id.as_str()),
+                            record.revision.0,
+                            json_string(&runtime_id),
+                            json_string(&outcome)
+                        );
+                    }
+                    thread::park_timeout(WORKER_CRASH_WATCH_INTERVAL);
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(WorkerCrashWatch {
+            shutdown,
+            thread: Some(thread),
+        })
     }
     pub fn from_config(config: WorkerProcessBootstrapConfig) -> Result<Self, String> {
         Self::from_config_with_shared_libs(config, None)
@@ -1475,6 +1549,7 @@ impl WorkerProcessDeployment {
             database_credentials,
             stream_bridges,
             shared_libs,
+            auto_restart: Arc::new(LiveAutoRestart::default()),
         })
     }
 

@@ -58,6 +58,9 @@ struct Step {
     #[serde(rename = "do")]
     action: Value,
     expect: Value,
+    /// Repeats the action until `expect` holds, for at most this long (asynchronous recovery).
+    #[serde(default)]
+    until_ms: Option<u64>,
     /// A known difference from Java: `expect` holds Java's contract, which must still fail, and
     /// `why` says what differs. A gap that starts passing fails the run so the manifest is updated.
     #[serde(default)]
@@ -148,8 +151,16 @@ fn kill_worker(sockets: &Path, module: &str) {
                 .is_ok_and(|ps| String::from_utf8_lossy(&ps.stdout).contains("protrus-worker"))
         })
         .collect();
-    assert_eq!(pids.len(), 1, "one worker listens on {}: {pids:?}", socket.display());
-    let status = Command::new("kill").args(["-9", &pids[0]]).status().unwrap();
+    assert_eq!(
+        pids.len(),
+        1,
+        "one worker listens on {}: {pids:?}",
+        socket.display()
+    );
+    let status = Command::new("kill")
+        .args(["-9", &pids[0]])
+        .status()
+        .unwrap();
     assert!(status.success(), "kill -9 {}", pids[0]);
 }
 
@@ -506,85 +517,98 @@ fn run(manifest: &str) {
     let mut failed = false;
     for (index, step) in scenario.steps.iter().enumerate() {
         let action = &step.action;
-        let observed = if let Some(tool) = action["mcp"].as_str() {
-            let arguments = match action["deploy"].as_str() {
-                Some(name) => deploy_arguments(
-                    &scenario.artifacts[name],
-                    &key,
-                    &format!("{}-{index}", scenario.scenario),
-                ),
-                None => action["arguments"].clone(),
-            };
-            let call = json!({"jsonrpc": "2.0", "id": index + 1, "method": "tools/call",
+        let mut perform = || {
+            if let Some(tool) = action["mcp"].as_str() {
+                let arguments = match action["deploy"].as_str() {
+                    Some(name) => deploy_arguments(
+                        &scenario.artifacts[name],
+                        &key,
+                        &format!("{}-{index}", scenario.scenario),
+                    ),
+                    None => action["arguments"].clone(),
+                };
+                let call = json!({"jsonrpc": "2.0", "id": index + 1, "method": "tools/call",
                               "params": {"name": tool, "arguments": arguments}});
-            let mut observed = http(
-                address,
-                "POST",
-                "/platform/mcp",
-                &mcp_headers(session.as_deref(), &auth),
-                call.to_string().as_bytes(),
-                false,
-            );
-            let message = rpc_message(&observed);
-            observed.result = Some(
-                message
-                    .get("result")
-                    .cloned()
-                    .unwrap_or_else(|| json!({"rpcError": message["error"]})),
-            );
-            observed
-        } else if action["initialize"].as_bool() == Some(true) {
-            let call = json!({"jsonrpc": "2.0", "id": index + 1, "method": "initialize",
+                let mut observed = http(
+                    address,
+                    "POST",
+                    "/platform/mcp",
+                    &mcp_headers(session.as_deref(), &auth),
+                    call.to_string().as_bytes(),
+                    false,
+                );
+                let message = rpc_message(&observed);
+                observed.result = Some(
+                    message
+                        .get("result")
+                        .cloned()
+                        .unwrap_or_else(|| json!({"rpcError": message["error"]})),
+                );
+                observed
+            } else if action["initialize"].as_bool() == Some(true) {
+                let call = json!({"jsonrpc": "2.0", "id": index + 1, "method": "initialize",
                               "params": {"protocolVersion": "2025-11-25"}});
-            let observed = http(
-                address,
-                "POST",
-                "/platform/mcp",
-                &mcp_headers(None, &auth),
-                call.to_string().as_bytes(),
-                false,
-            );
-            session = observed.headers.get("mcp-session-id").cloned();
-            observed
-        } else if let Some(module) = action["kill_worker"].as_str() {
-            kill_worker(&sockets, module);
-            Observed::default()
-        } else if let Some(millis) = action["wait_ms"].as_u64() {
-            thread::sleep(Duration::from_millis(millis));
-            Observed::default()
-        } else if let Some(method) = action["http"].as_str() {
-            let mut headers: Vec<(String, String)> = auth.clone();
-            headers.extend(
-                action["headers"]
-                    .as_object()
-                    .map(|headers| {
-                        headers
-                            .iter()
-                            .map(|(name, value)| (name.clone(), value.as_str().unwrap().to_owned()))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default(),
-            );
-            if action["session"].as_bool() == Some(true) {
-                headers.push((
-                    "Mcp-Session-Id".into(),
-                    session
-                        .clone()
-                        .expect("a session from an earlier initialize"),
-                ));
+                let observed = http(
+                    address,
+                    "POST",
+                    "/platform/mcp",
+                    &mcp_headers(None, &auth),
+                    call.to_string().as_bytes(),
+                    false,
+                );
+                session = observed.headers.get("mcp-session-id").cloned();
+                observed
+            } else if let Some(module) = action["kill_worker"].as_str() {
+                kill_worker(&sockets, module);
+                Observed::default()
+            } else if let Some(millis) = action["wait_ms"].as_u64() {
+                thread::sleep(Duration::from_millis(millis));
+                Observed::default()
+            } else if let Some(method) = action["http"].as_str() {
+                let mut headers: Vec<(String, String)> = auth.clone();
+                headers.extend(
+                    action["headers"]
+                        .as_object()
+                        .map(|headers| {
+                            headers
+                                .iter()
+                                .map(|(name, value)| {
+                                    (name.clone(), value.as_str().unwrap().to_owned())
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default(),
+                );
+                if action["session"].as_bool() == Some(true) {
+                    headers.push((
+                        "Mcp-Session-Id".into(),
+                        session
+                            .clone()
+                            .expect("a session from an earlier initialize"),
+                    ));
+                }
+                http(
+                    address,
+                    method,
+                    action["path"].as_str().unwrap(),
+                    &headers,
+                    action["body"].as_str().unwrap_or("").as_bytes(),
+                    action["headers_only"].as_bool() == Some(true),
+                )
+            } else {
+                panic!("step {index} ({}) has no known action: {action}", step.id);
             }
-            http(
-                address,
-                method,
-                action["path"].as_str().unwrap(),
-                &headers,
-                action["body"].as_str().unwrap_or("").as_bytes(),
-                action["headers_only"].as_bool() == Some(true),
-            )
-        } else {
-            panic!("step {index} ({}) has no known action: {action}", step.id);
         };
-        let failures = check(&observed, &step.expect);
+        let deadline =
+            std::time::Instant::now() + Duration::from_millis(step.until_ms.unwrap_or(0));
+        let (observed, failures) = loop {
+            let observed = perform();
+            let failures = check(&observed, &step.expect);
+            if failures.is_empty() || std::time::Instant::now() >= deadline {
+                break (observed, failures);
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
         let label = format!(
             "{} #{index}{}",
             step.id,

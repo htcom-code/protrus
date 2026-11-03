@@ -133,6 +133,12 @@ developer command. Shell scripts can wrap the command but do not become the only
 | `SCENARIO-inprocess-mcp.md` | `inprocess-mcp.json` | S1·S2·S4·S5·S8·cleanup 통과 | S1 입력은 query 대신 body(설계 25 §2 non-parity), S3 unit-test gate 미이식(설계 30 P\*) |
 | `SCENARIO-worker-mcp.md` | `worker-mcp.json` | S1·S4·S5·S6·S7(기본 off: 자가 복구 없음, update로 복구, 죽은 worker의 module도 uninstall된다)·S7 opt-in(`worker.auto-restart`를 MCP로 켜면 같은 revision으로 스스로 복구)·cleanup 통과 | S2 isolation 혼재·worker packing은 P\*라 module마다 worker 하나다 |
 
+| `SCENARIO-configuration.md` | `configuration-mcp.json` | C3(approval)·C5(metrics)·C6(strict-schema)·C8(debug gate)·C11(mcp.enabled)·C12·C13·C14(trace)·C33(서명 필수)·C34(protected-resource metadata) 통과 | **gap**: `mcp.session.enabled`(C7)와 `module.request-timeout-ms`(C4)가 설계 30에서는 P인데 아직 pending. C1·C2·C9는 test/review gate 미이식, C17–C32는 P\*·JVM 전용·Docker |
+| `SCENARIO-config-reload.md` | `config-reload-mcp.json` | S1–S9·S11–S13·S15 통과(REST와 MCP가 같은 64개 key, LIVE 적용, restart key 보고, 원자 abort, trace·metrics live 전환) | **gap**: `worker.container.memory` 등 spawn key가 P인데 pending이라 `APPLIED_FUTURE` 대신 `REQUIRES_RESTART`(S14). trace가 꺼진 동안 metrics도 세지 않는 것은 Java `RequestTraceFilter`와 같다 |
+
+configuration처럼 launch 설정이 다른 항목은 manifest `runs`로 host를 run마다 따로 띄운다(각 run의 `config`가 bootstrap
+`config`에 더해진다).
+
 worker manifest는 `${sockets}`(macOS Unix socket 경로 길이 때문에 `/tmp` 아래 짧은 경로)와 `${worker_program}`
 (`protrus-worker` 바이너리)를 runner가 채운다. `kill_worker` step은 module의 control socket
 `<module>-<revision>.sock`을 연 `protrus-worker` 프로세스를 `lsof`로 찾아 `kill -9`한다.

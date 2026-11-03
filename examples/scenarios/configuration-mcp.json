@@ -1,0 +1,157 @@
+{
+  "scenario": "configuration-mcp",
+  "source": "java_mcp/SCENARIO-configuration.md",
+  "host": {
+    "execution_mode": "async-wasm",
+    "allowed_capabilities": [],
+    "config": {"mcp.enabled": true}
+  },
+  "operator": {"principal": "scenario-operator",
+               "why": "The host binary opens reads and requires its configured identity for changes (design 17); Java's default authorizer allows all."},
+  "artifacts": {
+    "wk-calc-1": {"module": "wk-calc", "version": "1", "component": "wk-calc", "revision": 1,
+                  "routes": [{"method": "POST", "path": "/wk/square"}]},
+    "ip-echo-1": {"module": "ip-echo", "version": "1", "component": "ip-echo", "revision": 1,
+                  "routes": [{"method": "POST", "path": "/ip/echo"}]},
+    "cfg-approval-1": {"module": "cfg-approval", "version": "1", "component": "ip-echo", "revision": 1,
+                       "routes": [{"method": "POST", "path": "/ip/echo"}]},
+    "wk-unsigned-1": {"module": "wk-unsigned", "version": "1", "component": "wk-calc", "revision": 1,
+                      "unsigned": true, "routes": [{"method": "POST", "path": "/sig/ping"}]}
+  },
+  "not_applicable": [
+    {"id": "C1, C9", "reason": "The unit-test gate and its captured output are not ported (gate.tests-enabled, mcp.capture-test-output: design 30, P*)."},
+    {"id": "C2", "reason": "The bytecode review gate is Java-only; Protrus gates components by capability policy (design 12)."},
+    {"id": "C4", "reason": "A module cannot block for seconds: components have no clock or sleep import and run under fuel, so a long request ends on fuel first. Recorded as a check of the key's state only."},
+    {"id": "C10", "reason": "Java's /__admin/* surface has no Protrus counterpart; the control plane is /platform (AGENTS.md)."},
+    {"id": "C15, C16", "reason": "Internal tuning without a black-box signal, as in the runbook."},
+    {"id": "C17-C23", "reason": "Worker packing, warm pool, RPC bridge, and shared-lib-dir are not ported (P*) or JVM-only; C19 auto-restart runs in worker-mcp.json."},
+    {"id": "C24-C32", "reason": "Container and DB provisioning need Docker; they belong to the container and shared-lib runbooks."}
+  ],
+  "runs": [
+    {"id": "defaults", "steps": [
+      {"id": "C34 off", "note": "no protected-resource metadata unless configured",
+       "do": {"http": "GET", "path": "/.well-known/oauth-protected-resource"},
+       "expect": {"status": 404}},
+      {"id": "C33", "note": "an unsigned deploy is rejected by the signature gate (Protrus requires signatures by default, design 30 D1)",
+       "do": {"mcp": "protean.deploy_module", "deploy": "wk-unsigned-1"},
+       "expect": {"is_error": true, "text_contains": "[GATE_FAILED] promotion gate signature failed",
+                  "problem": {"code": "GATE_FAILED", "gate": "signature"}}},
+      {"id": "C33", "do": {"http": "POST", "path": "/sig/ping", "body": ""},
+       "expect": {"status": 404}},
+      {"id": "C8 off", "note": "debug tools refuse while mcp.debug.enabled is off",
+       "do": {"mcp": "debug.list_sessions", "arguments": {}},
+       "expect": {"is_error": true, "problem": {"code": "DEBUG_DISABLED"}}},
+      {"id": "C5 off", "note": "metrics are off by default",
+       "do": {"mcp": "protean.module_metrics", "arguments": {}},
+       "expect": {"is_error": false, "structured": {"enabled": false}, "structured_len": {"metrics": 0}}}
+    ]},
+    {"id": "C3", "config": {"gate.approval.required": true}, "steps": [
+      {"id": "C3", "note": "deploy waits for approval",
+       "do": {"mcp": "protean.deploy_module", "deploy": "cfg-approval-1"},
+       "expect": {"is_error": false,
+                  "text_contains": "Module cfg-approval passed automatic gates → awaiting approval (PENDING_APPROVAL). Approve via protean.approve_module.",
+                  "structured": {"desiredState": "PENDING_APPROVAL"}}},
+      {"id": "C3", "note": "not served while pending",
+       "do": {"http": "POST", "path": "/ip/echo", "body": "x"},
+       "expect": {"status": 404}},
+      {"id": "C3", "do": {"mcp": "protean.approve_module", "arguments": {"id": "cfg-approval", "approver": "htjulia"}},
+       "expect": {"is_error": false, "text_contains": "Module cfg-approval approved (ACTIVE)"}},
+      {"id": "C3", "note": "served after approval",
+       "do": {"http": "POST", "path": "/ip/echo", "body": "approved-and-live"},
+       "expect": {"status": 200, "body": "echo=approved-and-live"}}
+    ]},
+    {"id": "C4", "config": {"module.request-timeout-ms": 2000}, "steps": [
+      {"id": "C4", "note": "the key takes the value",
+       "do": {"mcp": "config.get", "arguments": {"key": "module.request-timeout-ms"}},
+       "expect": {"is_error": false, "structured": {"value": 2000, "liveApplicable": false}},
+       "gap": {"expect": {"structured": {"liveApplicable": true}},
+               "why": "module.request-timeout-ms is still pending (no consumer reads it), though design 30 classes it P (D2); requests keep the fixed 30 s deadline"}}
+    ]},
+    {"id": "C5", "config": {"trace.metrics.enabled": true}, "steps": [
+      {"id": "C5", "do": {"mcp": "protean.deploy_module", "deploy": "wk-calc-1"},
+       "expect": {"is_error": false}},
+      {"id": "C5", "note": "traffic", "repeat": 3,
+       "do": {"http": "POST", "path": "/wk/square", "body": "9"},
+       "expect": {"status": 200}},
+      {"id": "C5", "note": "per-module aggregates",
+       "do": {"mcp": "protean.module_metrics", "arguments": {}},
+       "expect": {"is_error": false, "structured": {"enabled": true, "metrics": [{"moduleId": "wk-calc", "count": 3, "errorCount": 0}]}}}
+    ]},
+    {"id": "C6", "config": {"mcp.strict-schema": true}, "steps": [
+      {"id": "C6", "note": "a number where the schema wants a string",
+       "do": {"mcp": "protean.get_module", "arguments": {"id": 12345}},
+       "expect": {"text_contains": "[INVALID_ARGUMENT] arguments violate inputSchema"}},
+      {"id": "C6", "note": "a missing required property",
+       "do": {"mcp": "protean.get_module", "arguments": {}},
+       "expect": {"text_contains": "[INVALID_ARGUMENT]"}},
+      {"id": "C6", "note": "a conforming call passes",
+       "do": {"mcp": "protean.list_modules", "arguments": {}},
+       "expect": {"is_error": false}}
+    ]},
+    {"id": "C7", "config": {"mcp.session.enabled": false}, "steps": [
+      {"id": "C7", "note": "initialize issues no session",
+       "do": {"initialize": true},
+       "expect": {"status": 200, "header_present": "mcp-session-id"},
+       "gap": {"expect": {"header_absent": "mcp-session-id"},
+               "why": "mcp.session.enabled is still pending, though design 30 classes it P: sessions are issued whatever its value"}},
+      {"id": "C7", "note": "no server-to-client stream",
+       "do": {"http": "GET", "path": "/platform/mcp", "headers": {"Accept": "text/event-stream"}, "headers_only": true},
+       "expect": {"status": 400},
+       "gap": {"expect": {"status": 405},
+               "why": "with sessions off Java has no GET stream (405); Protrus still serves the session GET (400 without an id)"}},
+      {"id": "C7", "note": "stateless tools/call still works",
+       "do": {"mcp": "protean.list_modules", "arguments": {}},
+       "expect": {"is_error": false}}
+    ]},
+    {"id": "C8", "config": {"mcp.debug.enabled": true}, "steps": [
+      {"id": "C8", "note": "Protrus lists debug tools always and gates their execution (design 17 §5.1); on, they run",
+       "do": {"mcp": "debug.list_sessions", "arguments": {}},
+       "expect": {"is_error": false, "structured": {"sessions": []}}}
+    ]},
+    {"id": "C11", "config": {"mcp.enabled": false}, "steps": [
+      {"id": "C11", "note": "the MCP transport is not mounted",
+       "do": {"http": "POST", "path": "/platform/mcp", "body": "{}", "headers": {"Content-Type": "application/json"}},
+       "expect": {"status": 404}}
+    ]},
+    {"id": "C12", "config": {"trace.enabled": false}, "steps": [
+      {"id": "C12", "do": {"mcp": "protean.deploy_module", "deploy": "wk-calc-1"},
+       "expect": {"is_error": false}},
+      {"id": "C12", "do": {"http": "POST", "path": "/wk/square", "body": "9"},
+       "expect": {"status": 200}},
+      {"id": "C12", "note": "nothing is recorded and the result says so",
+       "do": {"mcp": "protean.query_traces", "arguments": {}},
+       "expect": {"is_error": false, "structured": {"enabled": false}, "structured_len": {"traces": 0},
+                  "text_contains": "trace capture disabled (set protean.trace.enabled=true)"}}
+    ]},
+    {"id": "C13", "config": {"trace.capacity": 5}, "steps": [
+      {"id": "C13", "do": {"mcp": "protean.deploy_module", "deploy": "wk-calc-1"},
+       "expect": {"is_error": false}},
+      {"id": "C13", "note": "10 requests", "repeat": 10,
+       "do": {"http": "POST", "path": "/wk/square", "body": "9"},
+       "expect": {"status": 200}},
+      {"id": "C13", "note": "the ring keeps the newest 5",
+       "do": {"mcp": "protean.query_traces", "arguments": {}},
+       "expect": {"is_error": false, "structured_len": {"traces": 5}}}
+    ]},
+    {"id": "C14", "config": {"trace.metrics.enabled": true, "trace.metrics.max-modules": 2}, "steps": [
+      {"id": "C14", "do": {"mcp": "protean.deploy_module", "deploy": "wk-calc-1"},
+       "expect": {"is_error": false}},
+      {"id": "C14", "do": {"mcp": "protean.deploy_module", "deploy": "ip-echo-1"},
+       "expect": {"is_error": false}},
+      {"id": "C14", "do": {"http": "POST", "path": "/wk/square", "body": "9"},
+       "expect": {"status": 200}},
+      {"id": "C14", "do": {"http": "POST", "path": "/ip/echo", "body": "x"},
+       "expect": {"status": 200}},
+      {"id": "C14", "note": "a third bucket: unattributed requests land in (platform)",
+       "do": {"http": "GET", "path": "/nowhere"},
+       "expect": {"status": 404}},
+      {"id": "C14", "note": "the LRU keeps 2 buckets",
+       "do": {"mcp": "protean.module_metrics", "arguments": {}},
+       "expect": {"is_error": false, "structured_len": {"metrics": 2}}}
+    ]},
+    {"id": "C34", "config": {"mcp.authorization.resource": "http://localhost:8080"}, "steps": [
+      {"id": "C34", "do": {"http": "GET", "path": "/.well-known/oauth-protected-resource"},
+       "expect": {"status": 200, "body_contains": "\"resource\":\"http://localhost:8080\""}}
+    ]}
+  ]
+}

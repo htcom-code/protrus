@@ -100,7 +100,7 @@
 | admin.enabled | RESTART_CONDITIONAL | true | P | `/platform` REST 마운트 |
 | mcp.enabled | RESTART_CONDITIONAL | false | P | 기동 시 `/platform/mcp` 마운트 (#11) |
 | mcp.stdio | RESTART_CONDITIONAL | false | P | 기동 시 stdio transport (#11) |
-| mcp.session.enabled | RESTART_CONDITIONAL | true | P | MCP session 발급 |
+| mcp.session.enabled | RESTART_CONDITIONAL | true | P | MCP session 발급. host가 기동 때 읽는다. 끄면 `initialize`가 `Mcp-Session-Id`를 주지 않고, session id를 검사하지 않으며, GET은 405다(Java `McpHttpController`의 registry 부재와 같다) |
 | mcp.debug.enabled | RESTART_CONDITIONAL | false | P | debug 도구 실행 gate(설계 17 §5.1). 세 모드의 host가 기동 때 읽는다 |
 | mcp.authorization.resource | RESTART_CONDITIONAL | — | P | metadata endpoint 마운트 |
 | bridge.auth-enabled | RESTART_CONDITIONAL | false | X (D5) | private socket bridge가 같은 목적을 이룬다(설계 07) |

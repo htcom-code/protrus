@@ -328,7 +328,7 @@ struct McpTransport {
 impl McpTransport {
     /// Mounts MCP over one session store, binds `mcp.strict-schema` (LIVE) to it, and hands its
     /// resource-update bridge to `listen`, the deployment's module-change listener (Protean's
-    /// `McpResourceUpdateBridge`).
+    /// `McpResourceUpdateBridge`). `mcp.session.enabled` (restart tier) is read once here.
     fn mount(
         self,
         registry: &mut protrus_config::ConfigRegistry,
@@ -337,7 +337,11 @@ impl McpTransport {
         if !self.http {
             return Ok(protrus_web::McpMount::Off);
         }
-        let store = Arc::new(protrus_web::McpSessionStore::default());
+        let store = Arc::new(if protrus_host::config_flag(registry, "mcp.session.enabled") {
+            protrus_web::McpSessionStore::default()
+        } else {
+            protrus_web::McpSessionStore::without_sessions()
+        });
         let (reader, writer) = (store.clone(), store.clone());
         registry.bind(
             "mcp.strict-schema",

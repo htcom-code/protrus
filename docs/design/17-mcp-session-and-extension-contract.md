@@ -119,7 +119,10 @@ Protean `mcp/tools`의 module 도구를 같은 이름·인자 이름으로 이�
 오류는 Java `McpDispatcher`의 세 갈래를 따른다. 필수 인자가 없거나 비어 있으면(absent·null·blank가 같은
 경우) JSON-RPC `-32602` `[INVALID_ARGUMENT] <tool>: <field> is required`와 `error.data` problem을 낸다.
 권한 거부는 tool result `PERMISSION_DENIED` problem(`action`, `tool` 확장), 대상이 없으면
-`MODULE_NOT_FOUND` problem(`moduleId` 확장)이다. 그 밖의 도메인 실패는 code 없는 `isError` text다.
+`MODULE_NOT_FOUND` problem(`moduleId` 확장)이다. 배포·갱신이 gate에서 거부되면 Java `GateFailedException`처럼
+`GATE_FAILED` problem(`promotion gate <gate> failed: <reason>`, `gate` 확장)이다. gate 이름은 Java와 같은
+`signature`와 Rust capability policy gate의 `policy`다(Java의 `tests`·`review`·`verification`은 아직 없다).
+control plane은 이것을 `ControlError::Problem`으로 넘긴다. 그 밖의 도메인 실패는 code 없는 `isError` text다.
 code가 붙은 tool 오류는 `[CODE] detail` text와 함께 RFC 9457 problem을 result `_meta["org.htcom.protean/problem"]`
 (`MCP_PROBLEM_META_KEY`, Java `McpToolResult.PROBLEM_META_KEY`)에 싣고 `structuredContent`는 싣지 않는다(Java PR #91).
 선언된 `outputSchema`는 성공 payload를 기술하고, 오류 result까지 검증하는 client는 실제 오류 대신 schema 위반을

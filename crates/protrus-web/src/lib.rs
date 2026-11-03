@@ -114,15 +114,68 @@ pub trait RollbackSource: Send + Sync {
     ) -> Result<ModuleRecord, String>;
 }
 
+/// A control-plane failure. Like Protean's `ProteanException` it may carry a stable code and its
+/// problem extensions; a failure without one is a plain message, as Java's not-yet-migrated
+/// domain failures are (`McpDispatcher`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ControlError {
+    Problem {
+        code: &'static str,
+        detail: String,
+        extensions: serde_json::Map<String, Value>,
+    },
+    Message(String),
+}
+
+impl ControlError {
+    /// Protean's `GateFailedException`: `GATE_FAILED`, "promotion gate {gate} failed: {reason}",
+    /// and the gate in the `gate` extension.
+    pub fn gate_failed(gate: &str, reason: &str) -> Self {
+        let mut extensions = serde_json::Map::new();
+        extensions.insert("gate".into(), json!(gate));
+        Self::Problem {
+            code: "GATE_FAILED",
+            detail: format!("promotion gate {gate} failed: {reason}"),
+            extensions,
+        }
+    }
+}
+
+impl std::fmt::Display for ControlError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Problem { detail, .. } => formatter.write_str(detail),
+            Self::Message(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl From<String> for ControlError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl From<protrus_gate::DeploymentError> for ControlError {
+    fn from(error: protrus_gate::DeploymentError) -> Self {
+        match error {
+            protrus_gate::DeploymentError::Gate(rejection) => {
+                Self::gate_failed(rejection.gate, &rejection.reason)
+            }
+            other => Self::Message(other.to_string()),
+        }
+    }
+}
+
 pub trait DeploySource: Send + Sync {
-    fn deploy(&self, request: protrus_gate::DeployRequest) -> Result<ModuleRecord, String>;
+    fn deploy(&self, request: protrus_gate::DeployRequest) -> Result<ModuleRecord, ControlError>;
     /// `deploy` with stage progress and safe-point cancellation (design 17 §4.6). A source that
     /// cannot report stages deploys without them.
     fn deploy_with_progress(
         &self,
         request: protrus_gate::DeployRequest,
         progress: &dyn protrus_gate::DeployProgress,
-    ) -> Result<ModuleRecord, String> {
+    ) -> Result<ModuleRecord, ControlError> {
         let _ = progress;
         self.deploy(request)
     }
@@ -286,7 +339,7 @@ fn dispatch_control_command(
     command: ControlCommand,
 ) -> Result<ControlCommandResult, String> {
     authorizer.authorize(principal, command.action(), Some(command.module_id().as_str()))?;
-    execute_control_command(source, command)
+    execute_control_command(source, command).map_err(|error| error.to_string())
 }
 
 /// The command half of `dispatch_control_command`, for callers (MCP) that must report an
@@ -294,7 +347,7 @@ fn dispatch_control_command(
 fn execute_control_command(
     source: &dyn ControlPlaneSource,
     command: ControlCommand,
-) -> Result<ControlCommandResult, String> {
+) -> Result<ControlCommandResult, ControlError> {
     execute_control_command_with_progress(source, command, &protrus_gate::NoDeployProgress)
 }
 
@@ -303,7 +356,7 @@ fn execute_control_command_with_progress(
     source: &dyn ControlPlaneSource,
     command: ControlCommand,
     progress: &dyn protrus_gate::DeployProgress,
-) -> Result<ControlCommandResult, String> {
+) -> Result<ControlCommandResult, ControlError> {
     match command {
         ControlCommand::Deploy(request) | ControlCommand::Update(request) => source
             .deploy_with_progress(request, progress)
@@ -314,14 +367,16 @@ fn execute_control_command_with_progress(
         }
         ControlCommand::Approve { id, approver } => source
             .approve_pending(&id, &approver)
-            .map(ControlCommandResult::Module),
+            .map(ControlCommandResult::Module)
+            .map_err(ControlError::from),
         ControlCommand::Reject { id, approver } => {
             source.reject_pending(&id, &approver)?;
             Ok(ControlCommandResult::Rejected)
         }
         ControlCommand::Rollback { id, revision } => source
             .rollback_stored(&id, revision)
-            .map(ControlCommandResult::Module),
+            .map(ControlCommandResult::Module)
+            .map_err(ControlError::from),
     }
 }
 
@@ -433,19 +488,19 @@ where
     S: protrus_core::ModuleStore,
     B: protrus_core::RuntimeBackend,
 {
-    fn deploy(&self, request: protrus_gate::DeployRequest) -> Result<ModuleRecord, String> {
+    fn deploy(&self, request: protrus_gate::DeployRequest) -> Result<ModuleRecord, ControlError> {
         self.deploy(request)
             .map(|outcome| outcome.record)
-            .map_err(|e| e.to_string())
+            .map_err(ControlError::from)
     }
     fn deploy_with_progress(
         &self,
         request: protrus_gate::DeployRequest,
         progress: &dyn protrus_gate::DeployProgress,
-    ) -> Result<ModuleRecord, String> {
+    ) -> Result<ModuleRecord, ControlError> {
         self.deploy_with_progress(request, progress)
             .map(|outcome| outcome.record)
-            .map_err(|e| e.to_string())
+            .map_err(ControlError::from)
     }
 }
 impl<S, B> ArtifactSource for DeploymentService<S, B>
@@ -1619,6 +1674,19 @@ fn mcp_tool_text(text: String) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": false})
 }
 
+/// A control-plane failure as Java's dispatcher reports a `ProteanException` (stable code and its
+/// extensions in the problem) or any other domain failure (plain text).
+fn mcp_control_error(error: &ControlError) -> Value {
+    match error {
+        ControlError::Problem {
+            code,
+            detail,
+            extensions,
+        } => mcp_tool_problem(code, detail, Value::Object(extensions.clone())),
+        ControlError::Message(message) => mcp_tool_error(message),
+    }
+}
+
 /// A domain failure without a stable code: Java's `McpToolResult.error(text)`.
 fn mcp_tool_error(text: &str) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": true})
@@ -2223,10 +2291,10 @@ fn mcp_module_call(
     }
     let required = |field| mcp_required(arguments, tool, field);
     let status = |record| module_status(source, record);
-    let module_result = |result: Result<ControlCommandResult, String>| match result {
+    let module_result = |result: Result<ControlCommandResult, ControlError>| match result {
         Ok(ControlCommandResult::Module(record)) => Ok(status(record)),
         Ok(_) => Err(mcp_tool_error("unexpected control command result")),
-        Err(error) => Err(mcp_tool_error(&error)),
+        Err(error) => Err(mcp_control_error(&error)),
     };
     let result: Result<Value, Value> = match name {
         "protean.list_modules" => mcp_list_modules(source)
@@ -2354,7 +2422,7 @@ fn mcp_module_call(
             mcp_existing_module(source, &id).and_then(|(module_id, _)| {
                 execute_control_command(source, ControlCommand::Uninstall(module_id))
                     .map(|_| mcp_tool_text(format!("Module {id} uninstalled")))
-                    .map_err(|error| mcp_tool_error(&error))
+                    .map_err(|error| mcp_control_error(&error))
             })
         }
         "protean.approve_module" => {
@@ -2381,7 +2449,7 @@ fn mcp_module_call(
                         ControlCommand::Reject { id: module_id, approver },
                     )
                     .map(|_| mcp_tool_text(format!("Module {id} rejected and removed")))
-                    .map_err(|error| mcp_tool_error(&error))
+                    .map_err(|error| mcp_control_error(&error))
                 })
         }
         _ => Err(mcp_tool_error(&format!("unknown tool: {name}"))),
@@ -4215,14 +4283,17 @@ mod tests {
         }
     }
     impl DeploySource for Source {
-        fn deploy(&self, request: protrus_gate::DeployRequest) -> Result<ModuleRecord, String> {
+        fn deploy(
+            &self,
+            request: protrus_gate::DeployRequest,
+        ) -> Result<ModuleRecord, ControlError> {
             Ok(request.record)
         }
         fn deploy_with_progress(
             &self,
             request: protrus_gate::DeployRequest,
             progress: &dyn protrus_gate::DeployProgress,
-        ) -> Result<ModuleRecord, String> {
+        ) -> Result<ModuleRecord, ControlError> {
             progress.checkpoint("gates (signature/capability)")?;
             progress.checkpoint("prepare")?;
             progress.report("active (ACTIVE)");
@@ -6726,6 +6797,38 @@ mod tests {
             "routes": [{"method": "GET", "path": "/hello"}]
         })
     }
+    #[test]
+    fn a_gate_rejection_becomes_protean_gate_failed_and_other_failures_stay_codeless() {
+        let rejected = ControlError::from(protrus_gate::DeploymentError::Gate(
+            protrus_gate::GateRejection {
+                gate: "policy",
+                reason: "capability net is not allowed".into(),
+            },
+        ));
+        let result = mcp_control_error(&rejected);
+        assert_eq!(
+            result["content"][0]["text"],
+            "[GATE_FAILED] promotion gate policy failed: capability net is not allowed"
+        );
+        let problem = &result["_meta"][MCP_PROBLEM_META_KEY];
+        assert_eq!(
+            (&problem["code"], &problem["gate"], &problem["title"]),
+            (
+                &json!("GATE_FAILED"),
+                &json!("policy"),
+                &json!("Promotion gate failed")
+            )
+        );
+        assert!(result.get("structuredContent").is_none());
+
+        let other = ControlError::from(protrus_gate::DeploymentError::Superseded);
+        assert_eq!(
+            mcp_control_error(&other),
+            json!({"content": [{"type": "text", "text": "deployment was superseded by a newer module record"}],
+                   "isError": true})
+        );
+    }
+
     #[tokio::test]
     async fn a_progress_token_streams_stage_progress_then_the_response() {
         let app = || router_with_mcp(Arc::new(Source), true);

@@ -39,9 +39,9 @@ use protrus_runtime_worker::{
 use protrus_store_fs::FsModuleStore;
 use protrus_store_sqlx::SqliteExecutor;
 use protrus_web::{
-    ApprovalSource, ArtifactSource, ControlPlaneSource, DeploySource, ModuleHistorySource,
-    ModuleListSource, ModuleRouteSource, ModuleStatusSource, RollbackSource, RouteInfo,
-    UninstallSource,
+    ApprovalSource, ArtifactSource, ControlError, ControlPlaneSource, DeploySource,
+    ModuleHistorySource, ModuleListSource, ModuleRouteSource, ModuleStatusSource, RollbackSource,
+    RouteInfo, UninstallSource,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -1734,22 +1734,22 @@ delegate_control_read!(ModuleHistorySource, history, (id: &ModuleId) -> Result<V
 delegate_control_read!(ArtifactSource, artifact, (digest: &ArtifactDigest) -> Result<Option<SignedArtifact>, String>);
 
 impl DeploySource for DockerOciControlPlane {
-    fn deploy(&self, request: protrus_gate::DeployRequest) -> Result<ModuleRecord, String> {
+    fn deploy(&self, request: protrus_gate::DeployRequest) -> Result<ModuleRecord, ControlError> {
         self.deploy_with_progress(request, &protrus_gate::NoDeployProgress)
     }
     fn deploy_with_progress(
         &self,
         request: protrus_gate::DeployRequest,
         progress: &dyn protrus_gate::DeployProgress,
-    ) -> Result<ModuleRecord, String> {
+    ) -> Result<ModuleRecord, ControlError> {
         let retiring = self.fence(&request.record.module_id)?;
         match self.service.deploy_with_progress(request, progress) {
-            Ok(outcome) => self
+            Ok(outcome) => Ok(self
                 .finish(retiring, &outcome.record)
-                .map(|_| outcome.record),
+                .map(|_| outcome.record)?),
             Err(error) => {
                 self.restore(retiring.as_ref());
-                Err(error.to_string())
+                Err(error.into())
             }
         }
     }

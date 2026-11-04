@@ -80,14 +80,14 @@
 | worker.modules-per-worker | FUTURE | 128 | P\* | packing |
 | worker.min-warm | FUTURE | 0 | P\* | packing |
 | worker.jvm-args | FUTURE | [] | X | JVM 인자 |
-| worker.datasource.url | FUTURE | "" | P | worker 수동 datasource (AP-off) |
-| worker.container.image | FUTURE | eclipse-temurin:21-jdk | P | `worker_image_digest`. 기본값은 Protrus worker image로 둔다 |
+| worker.datasource.url | FUTURE | "" | X (D6) | worker 수동 datasource (AP-off). Protrus worker는 서명된 scope로만 DB에 닿는다 |
+| worker.container.image | FUTURE | eclipse-temurin:21-jdk | P (D6) | OCI host에서 bound(`OciSpawnSettings`, 다음 spawn부터). `sha256:` digest만 받는다. 기본값("")이면 bootstrap `worker_image_digest`를 쓴다 |
 | worker.container.jar | FUTURE | "" | X | JVM jar |
-| worker.container.memory | FUTURE | 512m | P | `memory_limit_bytes` (engine 기본 512 MiB와 같음) |
-| worker.container.pids-limit | FUTURE | 1024 | P | `pids_limit` (같음) |
-| worker.container.network | FUTURE | "" | P | `worker_network` |
-| worker.container.seccomp | FUTURE | "" | P | `seccomp_profile` |
-| worker.container.db-host | FUTURE | host.docker.internal | P | `container_db_host` |
+| worker.container.memory | FUTURE | 512m | P | OCI host에서 bound. Docker `--memory` 값 그대로(숫자 + `b`/`k`/`m`/`g`). worker와 gateway 컨테이너 모두 |
+| worker.container.pids-limit | FUTURE | 1024 | P | OCI host에서 bound(`--pids-limit`) |
+| worker.container.network | FUTURE | "" | P | `worker_network`. gateway 쌍 검증(provenance)과 묶여 있어 아직 pending |
+| worker.container.seccomp | FUTURE | "" | P | OCI host에서 bound. ""이면 Docker 기본 profile |
+| worker.container.db-host | FUTURE | host.docker.internal | P | OCI host에서 bound. 기본값이면 bootstrap `database_provisioning.container_db_host`를 쓴다 |
 | worker.db.dialect | FUTURE | "" | P | postgres 지원, mysql 미지원은 값 검증으로 거부 |
 | worker.db.admin-url | FUTURE | "" | P | `database_url` |
 | worker.db.admin-username | FUTURE | "" | P | `admin_user` |
@@ -137,6 +137,17 @@
   `request_timeout_is_off_at_zero_and_under_a_debug_session`,
   `only_a_watchdog_deadline_is_reported_as_module_execution_timeout`, configuration 시나리오 C4.
 - **D3 부트스트랩.** Protean key map으로 받는다(§2-3).
+- **D6 container spawn key (2026-11-04, 사용자).** `worker.container.image`는 실행 중 바꿀 수 있지만 `sha256:`
+  digest만 받는다. non-parity 사유: Protrus는 worker image를 digest로 고정한다(bootstrap 검증과 같은 원칙). 사용자
+  영향: Java처럼 `eclipse-temurin:21-jdk` 같은 tag는 `REJECTED_INVALID`다. bootstrap `worker_image_digest`가 초기값이고,
+  config map에 다른 digest를 함께 주면 기동 오류다(`container_db_host`도 같은 규칙). 바뀐 값은 다음 컨테이너부터
+  적용되고 실행 중인 컨테이너는 그대로다. `worker.datasource.url`은 X다. non-parity 사유: Protrus worker는 서명된
+  scope와 provisioning으로만 DB에 닿고(설계 29), auto-provision이 꺼진 worker에 공용 DB URL을 넘기는 경로가 없다.
+  사용자 영향: 이 key를 bootstrap `config`에 넣으면 기동 오류이고, `config.set`은 `REQUIRES_RESTART`(사유 포함)다.
+  migration: AP-off worker의 공용 datasource가 필요하면 scope를 provisioning한다. 검증: 단위 테스트
+  `container_spawn_keys_seed_from_bootstrap_and_apply_to_the_next_spawn`,
+  `a_config_map_image_that_differs_from_the_bootstrap_digest_is_a_startup_error`,
+  `a_spawn_reads_the_limits_current_at_that_spawn`, `container_image_and_memory_are_validated_like_a_spawn_needs_them`.
 - **D5 bridge.** private socket과 파일 권한이 token/HMAC의 목적(인증되지 않은 호출 차단)을 네트워크 노출 없이
   달성하므로, bridge key 5개는 X다(§3 X 규칙).
 
@@ -160,7 +171,7 @@
    - bound key: `gate.approval.required`(세 토폴로지), `worker.auto-restart`(worker), `worker.container.auto-restart`(OCI),
      `worker.db.allow-destroy`(DB provisioning이 있는 worker·OCI), `gate.signature.shared-lib-required`(세 토폴로지), `module.shared-lib.eager-invalidation`(세 토폴로지),
      `mcp.strict-schema`(MCP가 켜졌을 때), `mcp.authorization.*` 세 목록(`mcp.authorization.resource`가 있을 때),
-     `module.request-timeout-ms`(async-wasm).
+     `module.request-timeout-ms`(async-wasm), `worker.container.image`·`memory`·`pids-limit`·`seccomp`·`db-host`(OCI).
      기동 시 읽는 restart key: `mcp.enabled`, `mcp.stdio`, `module.shared-lib-store-dir`, `mcp.authorization.resource`.
    - audit: 적용된 batch마다 stderr에 `{"event":"protrus_config_changed","actor":…,"keys":[…]}`를 쓴다. actor는
      REST가 `rest`, MCP가 `mcp:<principal|anonymous>`다.

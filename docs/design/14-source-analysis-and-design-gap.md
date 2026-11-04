@@ -62,7 +62,7 @@ reconnect와 malformed-frame 계약을 알 수 있다.
 | isolation/worker/container/bridge | 01, 04, 05, 07 | 부분 대응; actual worker protocol parity 보강 필요 |
 | gate/signature/approval | 00, 03, 10 | 대응; source test matrix 재대조 필요 |
 | DB scope/data | 07, 09 | 부분 대응; quickstart DB consumer로 검증 필요 |
-| REST/config/error | 08, 09 | 부분 대응; RFC 9457/error schema 보강 필요 |
+| REST/config/error | 08, 09, 24 | 대응; `/platform/*` 오류는 Java `ErrorCode` RFC 9457 problem(설계 24 §Module error bodies). problem의 `traceId`는 미대응 |
 | MCP transport/tools/session/debug | 06, 08, 17 | session/replay/subscription/debug boundary 대응 |
 | runtime trace/metrics/SSE | 09, 13, 16 | SSE, REST query, correlation/history 대응 |
 | Console | 13, 16 | stream, fallback, local history consumer 대응 |

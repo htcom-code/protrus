@@ -3155,7 +3155,7 @@ async fn a_debug_session_stops_an_abi_2_stream_component_without_spending_its_st
         .register("fixture-stream", "1", Arc::new(Service))
         .unwrap();
     let sessions = Arc::new(DebugSessions::default());
-    // The stream deadline starts before compilation, so it leaves room for a loaded machine.
+    // The stream deadline starts after compilation, so a loaded machine does not spend it.
     let deadline = Duration::from_secs(3);
     let record = ModuleRecord {
         module_id: ModuleId::parse("hello").unwrap(),

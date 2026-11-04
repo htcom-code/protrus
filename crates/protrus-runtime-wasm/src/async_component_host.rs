@@ -1077,9 +1077,12 @@ async fn invoke_component_http_stream_async_inner(
     {
         return Err("invalid request header".into());
     }
+    let preparing = std::time::Instant::now();
     let engine = async_component_engine_with(debug.is_some())?;
     let component = Component::new(&engine, bytes).map_err(|error| error.to_string())?;
     let mut linker = async_http_stream_component_linker(&engine)?;
+    // Like the ABI 1 deadline, the stream deadline starts once the component is compiled.
+    host.defer_deadline(preparing.elapsed());
     // Time stopped at a breakpoint does not count against the stream deadline.
     let clock = PauseClock::default();
     if debug.is_some() {
@@ -1345,6 +1348,11 @@ impl AsyncStreamingHost {
 
     fn set_pause_clock(&mut self, clock: PauseClock) {
         self.pause_clock = Some(clock);
+    }
+
+    /// Moves the stream deadline back by time spent before the request could run.
+    fn defer_deadline(&mut self, by: Duration) {
+        self.deadline += by;
     }
 
     pub fn register(

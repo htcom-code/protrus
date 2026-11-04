@@ -2372,7 +2372,11 @@ mod tests {
                     runtime_id: "oci-runtime".into(),
                     associated_runtime_ids: vec![],
                     control_socket: self.0.clone(),
-                    data_plane_address: "127.0.0.1:18080".parse().unwrap(),
+                    // A port just released, so no other local server answers the forward.
+                    data_plane_address: std::net::TcpListener::bind("127.0.0.1:0")
+                        .unwrap()
+                        .local_addr()
+                        .unwrap(),
                 })
             }
             fn stop(&self, _: &OciContainer) -> Result<(), OciEngineError> {

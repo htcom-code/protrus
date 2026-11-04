@@ -129,11 +129,11 @@
      "do": {"mcp": "config.get", "arguments": {"key": "worker.container.memory"}},
      "expect": {"is_error": false, "structured": {"tier": "FUTURE", "liveApplicable": false}},
      "gap": {"expect": {"structured": {"liveApplicable": true}},
-             "why": "worker.container.memory (and worker.container.image, worker.datasource.url) are P in design 30 but still pending: no spawn path reads them live"}},
+             "why": "Protrus binds the container spawn keys only on the OCI host, where a container spawns (design 30 D6); this scenario's async-wasm host has no consumer. worker.datasource.url is X"}},
     {"id": "S14", "do": {"mcp": "config.set", "arguments": {"changes": {"worker.container.memory": "512m"}}},
      "expect": {"is_error": false, "structured": {"outcomes": [{"key": "worker.container.memory", "outcome": "REQUIRES_RESTART"}]}},
      "gap": {"expect": {"structured": {"outcomes": [{"outcome": "APPLIED_FUTURE"}]}},
-             "why": "pending keys answer REQUIRES_RESTART instead of Java's APPLIED_FUTURE"}},
+             "why": "an unbound key answers REQUIRES_RESTART instead of Java's APPLIED_FUTURE; the OCI binding is unit-tested (container_spawn_keys_seed_from_bootstrap_and_apply_to_the_next_spawn)"}},
     {"id": "S15", "note": "DB-admin keys stay pending",
      "do": {"mcp": "config.set", "arguments": {"changes": {"worker.db.dialect": "postgresql"}}},
      "expect": {"is_error": false, "structured": {"outcomes": [{"key": "worker.db.dialect", "outcome": "REQUIRES_RESTART"}]}}}

@@ -256,6 +256,59 @@ impl<T: OciEngine + ?Sized> OciEngine for &T {
     }
 }
 
+/// What a container spawn reads, Protean's `worker.container.*` (FUTURE tier): a change applies
+/// to the next container, never to one already running.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OciSpawnValues {
+    /// The pinned worker image (`sha256:` digest).
+    pub image_digest: String,
+    /// Docker's `--memory` value, e.g. `512m`.
+    pub memory: String,
+    pub pids_limit: u64,
+    pub seccomp_profile: Option<PathBuf>,
+    /// The host a container reaches the database at.
+    pub container_db_host: String,
+}
+
+impl Default for OciSpawnValues {
+    fn default() -> Self {
+        Self {
+            image_digest: String::new(),
+            memory: "512m".into(),
+            pids_limit: 1024,
+            seccomp_profile: None,
+            container_db_host: "host.docker.internal".into(),
+        }
+    }
+}
+
+/// Shared, updatable `OciSpawnValues`. The engine and the launch resolver hold the same one, and
+/// each spawn reads it once.
+#[derive(Debug, Default)]
+pub struct OciSpawnSettings(std::sync::RwLock<OciSpawnValues>);
+
+impl OciSpawnSettings {
+    pub fn new(values: OciSpawnValues) -> Self {
+        Self(std::sync::RwLock::new(values))
+    }
+
+    pub fn values(&self) -> OciSpawnValues {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn update(&self, change: impl FnOnce(&mut OciSpawnValues)) {
+        change(
+            &mut self
+                .0
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+    }
+}
+
 /// Local Docker CLI adapter. The engine never accepts a target URL from an
 /// artifact: it publishes the worker's fixed internal HTTP port onto host
 /// loopback and discovers that port after Docker has started the container.
@@ -263,10 +316,9 @@ impl<T: OciEngine + ?Sized> OciEngine for &T {
 pub struct DockerCliEngine {
     pub binary: PathBuf,
     pub container_http_port: u16,
-    pub memory_limit_bytes: u64,
-    pub pids_limit: u64,
+    /// Memory, pids and seccomp, read at each spawn.
+    pub spawn: Arc<OciSpawnSettings>,
     pub network: Option<String>,
-    pub seccomp_profile: Option<PathBuf>,
     /// Numeric uid:gid avoids depending on a named user inside the image.
     pub user: String,
     /// The worker image entrypoint may be overridden by the host launcher.
@@ -287,10 +339,8 @@ impl Default for DockerCliEngine {
         Self {
             binary: "docker".into(),
             container_http_port: 8080,
-            memory_limit_bytes: 512 * 1024 * 1024,
-            pids_limit: 1024,
+            spawn: Arc::default(),
             network: None,
-            seccomp_profile: None,
             user: "65532:65532".into(),
             command: vec![],
             gateway: None,
@@ -325,6 +375,7 @@ impl DockerCliEngine {
         worker_name: &str,
         gateway_name: &str,
     ) -> Vec<String> {
+        let spawn = self.spawn.values();
         let mut args = vec![
             "run".into(),
             "-d".into(),
@@ -337,9 +388,9 @@ impl DockerCliEngine {
             "--user".into(),
             self.user.clone(),
             "--pids-limit".into(),
-            self.pids_limit.to_string(),
+            spawn.pids_limit.to_string(),
             "--memory".into(),
-            self.memory_limit_bytes.to_string(),
+            spawn.memory,
             "--tmpfs".into(),
             "/tmp:rw,nosuid,nodev,noexec,size=64m".into(),
             "-p".into(),
@@ -370,6 +421,7 @@ impl DockerCliEngine {
         publish: bool,
         network: Option<&str>,
     ) -> Vec<String> {
+        let spawn = self.spawn.values();
         let mut args = vec![
             "run".into(),
             "-d".into(),
@@ -382,9 +434,9 @@ impl DockerCliEngine {
             "--user".into(),
             self.user.clone(),
             "--pids-limit".into(),
-            self.pids_limit.to_string(),
+            spawn.pids_limit.to_string(),
             "--memory".into(),
-            self.memory_limit_bytes.to_string(),
+            spawn.memory.clone(),
             "--tmpfs".into(),
             "/tmp:rw,nosuid,nodev,noexec,size=64m".into(),
             "-v".into(),
@@ -484,7 +536,7 @@ impl DockerCliEngine {
             args.push("--network".into());
             args.push(network.into());
         }
-        if let Some(profile) = self.seccomp_profile.as_ref() {
+        if let Some(profile) = spawn.seccomp_profile.as_ref() {
             args.push("--security-opt".into());
             args.push(format!("seccomp={}", profile.display()));
         }
@@ -1444,10 +1496,7 @@ mod tests {
                 .any(|args| args == ["--user", "65532:65532"])
         );
         assert!(args.windows(2).any(|args| args == ["--pids-limit", "1024"]));
-        assert!(
-            args.windows(2)
-                .any(|args| args == ["--memory", "536870912"])
-        );
+        assert!(args.windows(2).any(|args| args == ["--memory", "512m"]));
         assert!(args.iter().any(|arg| arg.ends_with(":ro")));
         assert!(args.windows(2).any(|args| args
             == [
@@ -1464,6 +1513,21 @@ mod tests {
                 .iter()
                 .any(|arg| arg.contains("secret=") || arg.contains("password="))
         );
+    }
+
+    #[test]
+    fn a_spawn_reads_the_limits_current_at_that_spawn() {
+        let engine = DockerCliEngine::default();
+        engine.spawn.update(|values| {
+            values.memory = "1g".into();
+            values.pids_limit = 64;
+            values.seccomp_profile = Some("/etc/protrus/seccomp.json".into());
+        });
+        let args = engine.run_args(&launch(), "worker", true, None);
+        assert!(args.windows(2).any(|args| args == ["--memory", "1g"]));
+        assert!(args.windows(2).any(|args| args == ["--pids-limit", "64"]));
+        assert!(args.windows(2).any(|args| args
+            == ["--security-opt", "seccomp=/etc/protrus/seccomp.json"]));
     }
 
     #[test]

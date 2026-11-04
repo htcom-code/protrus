@@ -713,7 +713,8 @@ where
 /// signature and manifest capability checks are deliberately repeated here:
 /// `RuntimeBackend` receives only a persisted record, not a signed artifact.
 pub struct VerifiedOciLaunchPolicy {
-    pub worker_image_digest: String,
+    /// The worker image and container DB host, read at each spawn (shared with the engine).
+    pub spawn: Arc<protrus_runtime_oci::OciSpawnSettings>,
     pub artifact_root: PathBuf,
     pub materializer: Arc<dyn ArtifactMaterializer>,
     pub control_socket_root: PathBuf,
@@ -725,7 +726,6 @@ pub struct VerifiedOciLaunchPolicy {
     pub trusted_signers: BTreeMap<String, VerifyingKey>,
     pub control_secret: Arc<dyn ControlSecretSource>,
     pub database_credentials: Option<Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>,
-    pub container_db_host: String,
     /// The shared-lib store whose blobs a container reads its declared libs from (design 17
     /// §4.4). Without it, a module that declares a lib does not deploy.
     pub shared_libs: Option<Arc<shared_lib::SharedLibStore>>,
@@ -794,10 +794,11 @@ impl OciLaunchResolver for VerifiedOciLaunchPolicy {
         }
         let shared_lib_directory = shared_lib_directory(self.shared_libs.as_deref(), record)?;
         let artifact_directory = self.materializer.materialize(&digest, &signed)?;
+        let spawn = self.spawn.values();
         let database_credential_file = match &self.database_credentials {
             Some(credentials) => Some(
                 credentials
-                    .ensure_container_record_scope_with_host(record, &self.container_db_host)?
+                    .ensure_container_record_scope_with_host(record, &spawn.container_db_host)?
                     .path,
             ),
             None => None,
@@ -806,7 +807,7 @@ impl OciLaunchResolver for VerifiedOciLaunchPolicy {
             launch: OciWorkerLaunch {
                 module_id: record.module_id.clone(),
                 revision: record.revision.clone(),
-                image_digest: self.worker_image_digest.clone(),
+                image_digest: spawn.image_digest,
                 control_socket: self.control_socket_root.join(format!(
                     "{}-{}.sock",
                     record.module_id.as_str(),
@@ -937,8 +938,20 @@ impl DockerOciBootstrap {
             artifacts: artifacts.clone(),
             trusted_signers: trusted_signers.clone(),
         };
+        let spawn = Arc::new(protrus_runtime_oci::OciSpawnSettings::new(
+            protrus_runtime_oci::OciSpawnValues {
+                image_digest: config.worker_image_digest,
+                container_db_host: config
+                    .database_provisioning
+                    .as_ref()
+                    .map(|database| database.container_db_host.clone())
+                    .unwrap_or_else(default_container_db_host),
+                ..Default::default()
+            },
+        ));
         let base_engine = DockerCliEngine {
             command: config.worker_command,
+            spawn: spawn.clone(),
             ..Default::default()
         };
         let engine = docker_engine_with_verified_gateway(
@@ -948,7 +961,7 @@ impl DockerOciBootstrap {
             config.gateway_command,
         )?;
         let resolver = VerifiedOciLaunchPolicy {
-            worker_image_digest: config.worker_image_digest,
+            spawn,
             artifact_root: config.artifact_root.clone(),
             materializer: Arc::new(FsArtifactMaterializer::new(config.artifact_root)),
             control_socket_root: config.control_socket_root,
@@ -966,11 +979,6 @@ impl DockerOciBootstrap {
             trusted_signers: trusted_signers.clone(),
             control_secret,
             database_credentials,
-            container_db_host: config
-                .database_provisioning
-                .as_ref()
-                .map(|database| database.container_db_host.clone())
-                .unwrap_or_else(default_container_db_host),
             shared_libs: None,
         };
         Ok(Self {
@@ -1051,6 +1059,7 @@ impl DockerOciDeployment {
             "gate.approval.required",
             approval_cell(self.service.clone()),
         )?;
+        bind_spawn_settings(&self.engine.spawn, registry)?;
         bind_scope_seed(self.database_credentials.as_ref(), registry)
     }
     /// Registers an already-activated pair for crash recovery. Intentional
@@ -1120,6 +1129,75 @@ pub struct DatabaseProvisioningBootstrapConfig {
 
 fn default_container_db_host() -> String {
     "host.docker.internal".into()
+}
+
+/// Binds Protean's container spawn keys (FUTURE) to the settings each spawn reads. The image
+/// and DB host also have bootstrap fields: a key left at its default takes the bootstrap value,
+/// and a key set to a different value than an explicit bootstrap field is a startup error.
+fn bind_spawn_settings(
+    spawn: &Arc<protrus_runtime_oci::OciSpawnSettings>,
+    registry: &mut protrus_config::ConfigRegistry,
+) -> Result<(), String> {
+    use serde_json::{Value, json};
+    let current = |registry: &protrus_config::ConfigRegistry, key: &str| {
+        registry
+            .get(key)
+            .and_then(|entry| entry.value().as_str().map(str::to_owned))
+            .unwrap_or_default()
+    };
+    let bootstrap = spawn.values();
+    let image = current(registry, "worker.container.image");
+    if image.is_empty() {
+        registry.initialize("worker.container.image", &json!(bootstrap.image_digest))?;
+    } else if image != bootstrap.image_digest {
+        return Err(format!(
+            "worker.container.image {image} conflicts with bootstrap worker_image_digest {}",
+            bootstrap.image_digest
+        ));
+    }
+    let db_host = current(registry, "worker.container.db-host");
+    if db_host == default_container_db_host() {
+        registry.initialize("worker.container.db-host", &json!(bootstrap.container_db_host))?;
+    } else if bootstrap.container_db_host != default_container_db_host()
+        && db_host != bootstrap.container_db_host
+    {
+        return Err(format!(
+            "worker.container.db-host {db_host} conflicts with bootstrap container_db_host {}",
+            bootstrap.container_db_host
+        ));
+    }
+    type Values = protrus_runtime_oci::OciSpawnValues;
+    type SpawnCell = (&'static str, fn(&Values) -> Value, fn(&mut Values, &Value));
+    let cells: [SpawnCell; 5] = [
+        ("worker.container.image", |values| json!(values.image_digest), |values, value| {
+            values.image_digest = value.as_str().unwrap_or_default().to_owned()
+        }),
+        ("worker.container.memory", |values| json!(values.memory), |values, value| {
+            values.memory = value.as_str().unwrap_or_default().to_owned()
+        }),
+        ("worker.container.pids-limit", |values| json!(values.pids_limit), |values, value| {
+            values.pids_limit = value.as_u64().unwrap_or(1024)
+        }),
+        ("worker.container.seccomp", |values| {
+            json!(values.seccomp_profile.as_ref().map(|path| path.display().to_string()).unwrap_or_default())
+        }, |values, value| {
+            values.seccomp_profile = value.as_str().filter(|path| !path.is_empty()).map(Into::into)
+        }),
+        ("worker.container.db-host", |values| json!(values.container_db_host), |values, value| {
+            values.container_db_host = value.as_str().unwrap_or_default().to_owned()
+        }),
+    ];
+    for (key, get, set) in cells {
+        let (reader, writer) = (spawn.clone(), spawn.clone());
+        registry.bind(
+            key,
+            Arc::new(protrus_config::FnCell {
+                get: move || get(&reader.values()),
+                set: move |value: &Value| writer.update(|values| set(values, value)),
+            }),
+        )?;
+    }
+    Ok(())
 }
 
 fn validate_database_provisioning(
@@ -3093,7 +3171,12 @@ mod tests {
         allowed_capabilities: BTreeSet<String>,
     ) -> VerifiedOciLaunchPolicy {
         VerifiedOciLaunchPolicy {
-            worker_image_digest: "sha256:worker".into(),
+            spawn: Arc::new(protrus_runtime_oci::OciSpawnSettings::new(
+                protrus_runtime_oci::OciSpawnValues {
+                    image_digest: "sha256:worker".into(),
+                    ..Default::default()
+                },
+            )),
             artifact_root: "/private/artifacts".into(),
             materializer: Arc::new(FixtureMaterializer),
             control_socket_root: "/private/control".into(),
@@ -3111,9 +3194,69 @@ mod tests {
             trusted_signers,
             control_secret: Arc::new(|| Ok(b"host-secret".to_vec())),
             database_credentials: None,
-            container_db_host: "host.docker.internal".into(),
             shared_libs: None,
         }
+    }
+
+    fn spawn_settings(image: &str, db_host: &str) -> Arc<protrus_runtime_oci::OciSpawnSettings> {
+        Arc::new(protrus_runtime_oci::OciSpawnSettings::new(
+            protrus_runtime_oci::OciSpawnValues {
+                image_digest: image.into(),
+                container_db_host: db_host.into(),
+                ..Default::default()
+            },
+        ))
+    }
+
+    #[test]
+    fn container_spawn_keys_seed_from_bootstrap_and_apply_to_the_next_spawn() {
+        let spawn = spawn_settings("sha256:boot", "host.docker.internal");
+        let mut registry = config_registry(&serde_json::Map::new()).unwrap();
+        bind_spawn_settings(&spawn, &mut registry).unwrap();
+        let entry = registry.get("worker.container.image").unwrap();
+        assert_eq!(entry.value(), serde_json::json!("sha256:boot"));
+        assert!(entry.live_applicable());
+
+        let service = protrus_config::ConfigService::new(registry);
+        let result = service.apply(
+            &serde_json::from_value(serde_json::json!({
+                "worker.container.image": "sha256:next",
+                "worker.container.memory": "1g",
+                "worker.container.pids-limit": 64,
+                "worker.container.seccomp": "/etc/protrus/seccomp.json"
+            }))
+            .unwrap(),
+            "test",
+        );
+        assert!(result.applied);
+        assert!(result
+            .outcomes
+            .iter()
+            .all(|outcome| outcome.outcome == protrus_config::Outcome::AppliedFuture));
+        let values = spawn.values();
+        assert_eq!(values.image_digest, "sha256:next");
+        assert_eq!(values.memory, "1g");
+        assert_eq!(values.pids_limit, 64);
+        assert_eq!(values.seccomp_profile, Some("/etc/protrus/seccomp.json".into()));
+    }
+
+    #[test]
+    fn a_config_map_image_that_differs_from_the_bootstrap_digest_is_a_startup_error() {
+        let spawn = spawn_settings("sha256:boot", "pg");
+        let initial = serde_json::from_value(serde_json::json!({"worker.container.image": "sha256:other"})).unwrap();
+        let mut registry = config_registry(&initial).unwrap();
+        let error = bind_spawn_settings(&spawn, &mut registry).unwrap_err();
+        assert!(error.contains("conflicts with bootstrap worker_image_digest"));
+
+        let initial = serde_json::from_value(serde_json::json!({"worker.container.db-host": "db"})).unwrap();
+        let mut registry = config_registry(&initial).unwrap();
+        let error = bind_spawn_settings(&spawn, &mut registry).unwrap_err();
+        assert!(error.contains("conflicts with bootstrap container_db_host"));
+
+        let defaulted = spawn_settings("sha256:boot", "host.docker.internal");
+        let mut registry = config_registry(&initial).unwrap();
+        bind_spawn_settings(&defaulted, &mut registry).unwrap();
+        assert_eq!(defaulted.values().container_db_host, "db");
     }
 
     #[test]

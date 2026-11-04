@@ -41,6 +41,10 @@ pub enum ConfigKind {
     Enum(&'static [&'static str]),
     StringList,
     StringMap,
+    /// A pinned image, `sha256:<digest>` (Protrus pins worker images; design 30).
+    Digest,
+    /// Docker's memory size: digits with an optional `b`, `k`, `m` or `g` unit.
+    MemorySize,
 }
 
 impl ConfigKind {
@@ -86,6 +90,21 @@ impl ConfigKind {
                 .filter(|entries| entries.values().all(Value::is_string))
                 .map(|entries| Value::Object(entries.clone()))
                 .ok_or_else(|| "expected an object of string->string".into()),
+            Self::Digest => value
+                .as_str()
+                .filter(|text| text.strip_prefix("sha256:").is_some_and(|digest| !digest.is_empty()))
+                .map(|text| json!(text))
+                .ok_or_else(|| "expected a pinned image digest (sha256:...)".into()),
+            Self::MemorySize => value
+                .as_str()
+                .filter(|text| {
+                    let digits = text.trim_end_matches(['b', 'k', 'm', 'g', 'B', 'K', 'M', 'G']);
+                    !digits.is_empty()
+                        && text.len() - digits.len() <= 1
+                        && digits.bytes().all(|byte| byte.is_ascii_digit())
+                })
+                .map(|text| json!(text))
+                .ok_or_else(|| "expected a memory size such as 512m".into()),
         }
     }
 }
@@ -188,6 +207,8 @@ pub struct ConfigRegistry {
 }
 
 const JVM_ONLY: &str = "JVM-only in Protean; Protrus has no equivalent (design 30)";
+const SCOPED_DATABASE: &str =
+    "Protrus workers reach a database only through a signed, provisioned scope (design 30, design 29)";
 const SOCKET_BRIDGE: &str =
     "Protrus bridges over a private socket, which meets this key's purpose (design 30 D5)";
 
@@ -234,10 +255,10 @@ impl ConfigRegistry {
             ("worker.modules-per-worker", Future, Int { min: 1 }, json!(128), false, pending),
             ("worker.min-warm", Future, Int { min: 0 }, json!(0), false, pending),
             ("worker.jvm-args", Future, StringList, json!([]), false, jvm),
-            ("worker.datasource.url", Future, Str, json!(""), false, pending),
-            ("worker.container.image", Future, Str, json!(""), false, pending),
+            ("worker.datasource.url", Future, Str, json!(""), false, Support::Unsupported(SCOPED_DATABASE)),
+            ("worker.container.image", Future, Digest, json!(""), false, pending),
             ("worker.container.jar", Future, Str, json!(""), false, jvm),
-            ("worker.container.memory", Future, Str, json!("512m"), false, pending),
+            ("worker.container.memory", Future, MemorySize, json!("512m"), false, pending),
             ("worker.container.pids-limit", Future, Long { min: 1 }, json!(1024), false, pending),
             ("worker.container.network", Future, Str, json!(""), false, pending),
             ("worker.container.seccomp", Future, Str, json!(""), false, pending),
@@ -550,6 +571,20 @@ mod tests {
             )
             .unwrap();
         flag
+    }
+
+    #[test]
+    fn container_image_and_memory_are_validated_like_a_spawn_needs_them() {
+        let registry = ConfigRegistry::protean();
+        assert!(registry.initialize("worker.container.image", &json!("sha256:abc")).is_ok());
+        assert!(registry.initialize("worker.container.image", &json!("eclipse-temurin:21-jdk")).is_err());
+        assert!(registry.initialize("worker.container.image", &json!("sha256:")).is_err());
+        for valid in ["512m", "1g", "1024", "64K"] {
+            assert!(registry.initialize("worker.container.memory", &json!(valid)).is_ok(), "{valid}");
+        }
+        for invalid in ["", "m", "1.5g", "512mb", "lots"] {
+            assert!(registry.initialize("worker.container.memory", &json!(invalid)).is_err(), "{invalid}");
+        }
     }
 
     #[test]

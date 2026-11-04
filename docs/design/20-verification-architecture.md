@@ -134,7 +134,7 @@ developer command. Shell scripts can wrap the command but do not become the only
 | `SCENARIO-worker-mcp.md` | `worker-mcp.json` | S1·S4·S5·S6·S7(기본 off: 자가 복구 없음, update로 복구, 죽은 worker의 module도 uninstall된다)·S7 opt-in(`worker.auto-restart`를 MCP로 켜면 같은 revision으로 스스로 복구)·cleanup 통과 | S2 isolation 혼재·worker packing은 P\*라 module마다 worker 하나다 |
 
 | `SCENARIO-configuration.md` | `configuration-mcp.json` | C3(approval)·C4(request-timeout, key가 live인지와 그 아래 요청 처리)·C5(metrics)·C6(strict-schema)·C7(mcp.session.enabled)·C8(debug gate)·C11(mcp.enabled)·C12·C13·C14(trace)·C33(서명 필수)·C34(protected-resource metadata) 통과 | C4의 timeout 발화는 component에 clock·sleep이 없어 단위 테스트로 대신한다. C1·C2·C9는 test/review gate 미이식, C17–C32는 P\*·JVM 전용·Docker |
-| `SCENARIO-config-reload.md` | `config-reload-mcp.json` | S1–S9·S11–S13·S15 통과(REST와 MCP가 같은 64개 key, LIVE 적용, restart key 보고, 원자 abort, trace·metrics live 전환) | **gap**: `worker.container.memory` 등 spawn key가 P인데 pending이라 `APPLIED_FUTURE` 대신 `REQUIRES_RESTART`(S14). trace가 꺼진 동안 metrics도 세지 않는 것은 Java `RequestTraceFilter`와 같다 |
+| `SCENARIO-config-reload.md` | `config-reload-mcp.json` | S1–S9·S11–S13·S15 통과(REST와 MCP가 같은 64개 key, LIVE 적용, restart key 보고, 원자 abort, trace·metrics live 전환) | **gap**: spawn key는 컨테이너를 띄우는 OCI host에서만 bound라(설계 30 D6), 이 시나리오의 async-wasm host에서는 `APPLIED_FUTURE` 대신 `REQUIRES_RESTART`다(S14). `worker.datasource.url`은 X다. trace가 꺼진 동안 metrics도 세지 않는 것은 Java `RequestTraceFilter`와 같다 |
 
 configuration처럼 launch 설정이 다른 항목은 manifest `runs`로 host를 run마다 따로 띄운다(각 run의 `config`가 bootstrap
 `config`에 더해진다).

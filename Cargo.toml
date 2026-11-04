@@ -37,3 +37,12 @@ thiserror = "2.0"
 axum = "0.8.9"
 wasmtime = "50.0.1"
 wat = "1.243.0"
+
+# macOS keeps every debug build's object files next to the binary (split-debuginfo
+# "unpacked"), and each new build hash adds another set: target/debug reached 60 GB.
+# Line tables keep file:line in panic backtraces; dependencies carry no debug info.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

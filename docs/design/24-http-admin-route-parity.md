@@ -64,6 +64,38 @@ threshold is not yet preserved.
 4. Every newly exposed route gets an HTTP contract test with its exact method, path, query, and
    response/error mapping.
 
+## Module error bodies
+
+Source: `web/ProteanAdminErrorAdvice.java`, `error/ProblemDetail.java`, `error/ErrorCode.java`,
+`ModuleAdminController.java`, `ModulePlatform.java`; tests `ModuleAdminControllerTest` (422 gate),
+`VersionRollbackTest` (409), `ModuleManifestTest` (400).
+
+Every `/platform/modules` error is an RFC 9457 `application/problem+json` body with Java's members:
+`type` (`urn:protean:error:<code-kebab>`), `title` (the `ErrorCode` title), `status`, `detail`, `code`,
+and the code's extension members. The status comes from the code, as `ProteanAdminErrorAdvice` does.
+
+| Failure | Java | Rust |
+| --- | --- | --- |
+| Unknown module on `GET /{id}`, `PUT`, `PATCH`, `reload-resources`, `versions`, `routes`, `DELETE` | 404 `MODULE_NOT_FOUND`, detail `module not found: <id>`, `moduleId` extension | same |
+| Invalid input (path/body id mismatch, bad deploy envelope or manifest, bad patch, blank approver) | 400 `INVALID_ARGUMENT` (`IllegalArgumentException` or explicit throw) | same |
+| A gate rejects the candidate | 422 `GATE_FAILED` with the `gate` extension | same, from `ControlError::Problem` |
+| A domain failure without a stable code (no pending module to approve, unknown rollback target, superseded deploy) | 409 `STATE_CONFLICT` (`IllegalStateException`) | same |
+| A store read fails | Spring's default 500 | 500 `INTERNAL_ERROR` problem |
+
+Previously Rust answered these with `{code, message}` bodies and its own lowercase codes (`module_not_found`,
+`deploy_rejected`, `status_unavailable`, ...). Clients that read `code` or `message` move to `code` with Java's
+names and to `detail`. Statuses are unchanged except two: `DELETE` of an unknown module was 409 and is now 404,
+as in Java; an authorization denial was 409 and is now 403.
+
+Non-parity:
+
+| Java | Rust | User impact | Verification |
+| --- | --- | --- | --- |
+| REST module changes are not authorized by the controller | Denial is a 403 `FORBIDDEN` problem, as for config, scopes, and shared libs (design 17 §4.4, 29) | Same shape as the other authorized REST routes | `rest_module_errors_are_java_problems` |
+| An id is looked up as given | A malformed id is a 400 `INVALID_ARGUMENT` before any lookup | A malformed id is a 400, not a 404 | same |
+| `traceId` from the `X-Request-Id` MDC is added to every problem | Not added: the REST router has no correlation filter yet | Correlate by time and module until the filter exists | follow-up |
+| A missing manifest field adds `missingFields` | Not added: the Rust manifest is a signed envelope that serde rejects as a whole | `detail` names the field | — |
+
 ## Module status non-parity
 
 Rust has no Java controller FQCN, Spring shared-bean wiring, or Java RPC bridge. `ModuleStatus`
@@ -106,5 +138,5 @@ worker, warm and retiring ones included. The platform then fills `moduleIds` by 
 | `main` hosts in-process modules | `main` is listed on every topology; on worker and OCI hosts it runs no modules | Same list shape on every host | worker integration (`signed_worker_deployment_composes_ready_endpoint_into_host_route_and_drains`) |
 | `worker:<uuid>` | The worker's handshake id, `worker-<pid>-<nonce>`; containers are `container:<name>` as in Java | `runtimeId` stays opaque and joins to module status | same |
 | `scope` is null without auto-provision | `scope` is the module record's scope | A scoped module on a host without provisioning shows its scope | — |
-| A runtime list cannot fail | A store read failure is a 500 `status_unavailable` body, as `GET /platform/modules` | — | — |
+| A runtime list cannot fail | A store read failure is a 500 `INTERNAL_ERROR` problem, as `GET /platform/modules` | — | — |
 

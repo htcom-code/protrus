@@ -332,17 +332,21 @@ impl ControlCommand {
     }
 }
 
-fn dispatch_control_command(
+/// REST's command entry: a denial is a 403 `FORBIDDEN` problem and a domain failure keeps its
+/// code (design 24 §Module error bodies).
+fn dispatch_rest_command(
     source: &dyn ControlPlaneSource,
     authorizer: &dyn ControlAuthorizer,
     principal: Option<&AuthenticatedPrincipal>,
     command: ControlCommand,
-) -> Result<ControlCommandResult, String> {
-    authorizer.authorize(principal, command.action(), Some(command.module_id().as_str()))?;
-    execute_control_command(source, command).map_err(|error| error.to_string())
+) -> Result<ControlCommandResult, RestProblem> {
+    authorizer
+        .authorize(principal, command.action(), Some(command.module_id().as_str()))
+        .map_err(RestProblem::forbidden)?;
+    execute_control_command(source, command).map_err(RestProblem::from)
 }
 
-/// The command half of `dispatch_control_command`, for callers (MCP) that must report an
+/// The command half of `dispatch_rest_command`, for callers (MCP) that must report an
 /// authorization denial differently from a domain failure.
 fn execute_control_command(
     source: &dyn ControlPlaneSource,
@@ -3431,35 +3435,19 @@ fn module_status(source: &dyn ModuleStatusSource, record: ModuleRecord) -> Modul
 
 async fn modules(
     State(WebState { source, .. }): State<WebState>,
-) -> Result<Json<Vec<ModuleStatus>>, (StatusCode, Json<ErrorBody>)> {
+) -> Result<Json<Vec<ModuleStatus>>, RestProblem> {
     source
         .active_modules()
         .map(|records| Json(records.into_iter().map(|record| module_status(source.as_ref(), record)).collect()))
-        .map_err(|message| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorBody {
-                    code: "status_unavailable",
-                    message,
-                }),
-            )
-        })
+        .map_err(RestProblem::internal)
 }
 
 /// Protean `RuntimeAdminController.list`: every live runtime, warm and retiring ones included, in
 /// the order the platform reports them. Read-only and, like the other reads, not authorized.
 async fn runtimes(
     State(WebState { source, .. }): State<WebState>,
-) -> Result<Json<Vec<protrus_core::RuntimeInfo>>, (StatusCode, Json<ErrorBody>)> {
-    source.runtimes().map(Json).map_err(|message| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorBody {
-                code: "status_unavailable",
-                message,
-            }),
-        )
-    })
+) -> Result<Json<Vec<protrus_core::RuntimeInfo>>, RestProblem> {
+    source.runtimes().map(Json).map_err(RestProblem::internal)
 }
 
 /// Protean-compatible REST fallback for the Console live trace view.
@@ -3524,17 +3512,9 @@ async fn deploy(
     }): State<WebState>,
     principal: Option<axum::Extension<AuthenticatedPrincipal>>,
     Json(input): Json<DeployInput>,
-) -> Result<(StatusCode, HeaderMap, Json<ModuleStatus>), (StatusCode, Json<ErrorBody>)> {
-    let request = input.try_into().map_err(|message| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorBody {
-                code: "invalid_deploy",
-                message,
-            }),
-        )
-    })?;
-    dispatch_control_command(
+) -> Result<(StatusCode, HeaderMap, Json<ModuleStatus>), RestProblem> {
+    let request = input.try_into().map_err(RestProblem::invalid_argument)?;
+    dispatch_rest_command(
         &*source,
         &*authorizer,
         principal.as_ref().map(|principal| &principal.0),
@@ -3542,8 +3522,8 @@ async fn deploy(
     )
     .and_then(|result| match result {
         ControlCommandResult::Module(record) => Ok(record),
-        ControlCommandResult::Uninstalled => Err("unexpected uninstall result".into()),
-        ControlCommandResult::Rejected => Err("unexpected rejection result".into()),
+        ControlCommandResult::Uninstalled => Err(RestProblem::internal("unexpected uninstall result")),
+        ControlCommandResult::Rejected => Err(RestProblem::internal("unexpected rejection result")),
     })
     .map(|record| {
         let mut headers = HeaderMap::new();
@@ -3558,15 +3538,6 @@ async fn deploy(
             Json(module_status(source.as_ref(), record)),
         )
     })
-    .map_err(|message| {
-        (
-            StatusCode::CONFLICT,
-            Json(ErrorBody {
-                code: "deploy_rejected",
-                message,
-            }),
-        )
-    })
 }
 
 /// Rust's manifest endpoint accepts a YAML representation of the same complete signed deployment
@@ -3575,15 +3546,9 @@ async fn deploy_from_manifest(
     State(state): State<WebState>,
     principal: Option<axum::Extension<AuthenticatedPrincipal>>,
     body: String,
-) -> Result<(StatusCode, HeaderMap, Json<ModuleStatus>), (StatusCode, Json<ErrorBody>)> {
+) -> Result<(StatusCode, HeaderMap, Json<ModuleStatus>), RestProblem> {
     let input = serde_yaml::from_str::<DeployInput>(&body).map_err(|error| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorBody {
-                code: "invalid_manifest",
-                message: error.to_string(),
-            }),
-        )
+        RestProblem::invalid_argument(error.to_string())
     })?;
     deploy(State(state), principal, Json(input)).await
 }
@@ -3594,26 +3559,20 @@ async fn replace_module(
     principal: Option<axum::Extension<AuthenticatedPrincipal>>,
     Path(raw): Path<String>,
     Json(input): Json<DeployInput>,
-) -> Result<Json<ModuleStatus>, (StatusCode, Json<ErrorBody>)> {
+) -> Result<Json<ModuleStatus>, RestProblem> {
     let id = ModuleId::parse(raw).map_err(invalid_module_id)?;
     if input.record.module_id != id {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorBody {
-                code: "invalid_deploy",
-                message: format!(
+        return Err(RestProblem::invalid_argument(format!(
                     "path module id ({id}) does not match body module id ({})",
                     input.record.module_id
-                ),
-            }),
-        ));
+                )));
     }
     let exists = state.source.module(&id).map_err(status_unavailable)?;
     if exists.is_none() {
         return Err(module_not_found(&id));
     }
     let request = input.try_into().map_err(invalid_deploy)?;
-    dispatch_control_command(
+    dispatch_rest_command(
         &*state.source,
         &*state.authorizer,
         principal.as_ref().map(|principal| &principal.0),
@@ -3621,20 +3580,11 @@ async fn replace_module(
     )
     .and_then(|result| match result {
         ControlCommandResult::Module(record) => Ok(record),
-        ControlCommandResult::Uninstalled => Err("unexpected uninstall result".into()),
-        ControlCommandResult::Rejected => Err("unexpected rejection result".into()),
+        ControlCommandResult::Uninstalled => Err(RestProblem::internal("unexpected uninstall result")),
+        ControlCommandResult::Rejected => Err(RestProblem::internal("unexpected rejection result")),
     })
     .map(|record| module_status(state.source.as_ref(), record))
     .map(Json)
-    .map_err(|message| {
-        (
-            StatusCode::CONFLICT,
-            Json(ErrorBody {
-                code: "update_rejected",
-                message,
-            }),
-        )
-    })
 }
 
 /// A file delta plus the complete signed artifact produced from that delta. The server verifies
@@ -3725,7 +3675,7 @@ async fn patch_module(
     principal: Option<axum::Extension<AuthenticatedPrincipal>>,
     Path(raw): Path<String>,
     Json(input): Json<ArtifactPatchInput>,
-) -> Result<Json<ModuleStatus>, (StatusCode, Json<ErrorBody>)> {
+) -> Result<Json<ModuleStatus>, RestProblem> {
     apply_patch(state, principal, raw, input, false)
 }
 
@@ -3737,7 +3687,7 @@ async fn reload_resources(
     principal: Option<axum::Extension<AuthenticatedPrincipal>>,
     Path(raw): Path<String>,
     Json(input): Json<ArtifactPatchInput>,
-) -> Result<Json<ModuleStatus>, (StatusCode, Json<ErrorBody>)> {
+) -> Result<Json<ModuleStatus>, RestProblem> {
     apply_patch(state, principal, raw, input, true)
 }
 
@@ -3748,38 +3698,29 @@ fn apply_patch(
     raw: String,
     input: ArtifactPatchInput,
     resources_only: bool,
-) -> Result<Json<ModuleStatus>, (StatusCode, Json<ErrorBody>)> {
+) -> Result<Json<ModuleStatus>, RestProblem> {
     let id = ModuleId::parse(raw).map_err(invalid_module_id)?;
-    let error = |status, code, message| (status, Json(ErrorBody { code, message }));
     let request = prepare_patch(&*state.source, &id, input, resources_only).map_err(|failure| {
         match failure {
-            PatchFailure::NotResources => error(
-                StatusCode::BAD_REQUEST,
-                "invalid_resource_patch",
-                "reload-resources only accepts paths under resources/".into(),
+            PatchFailure::NotResources => RestProblem::invalid_argument(
+                "reload-resources only accepts paths under resources/",
             ),
-            PatchFailure::IdMismatch => error(
-                StatusCode::BAD_REQUEST,
-                "invalid_patch",
-                "path module id must match the record and signed artifact manifest".into(),
+            PatchFailure::IdMismatch => RestProblem::invalid_argument(
+                "path module id must match the record and signed artifact manifest",
             ),
             PatchFailure::ModuleNotFound => module_not_found(&id),
             PatchFailure::BaseNotFound(digest) => {
-                error(StatusCode::CONFLICT, "patch_base_not_found", digest)
+                RestProblem::new("STATE_CONFLICT", format!("patch base not found: {digest}"))
             }
-            PatchFailure::InvalidPatch(message) => {
-                error(StatusCode::BAD_REQUEST, "invalid_patch", message)
-            }
-            PatchFailure::CandidateMismatch => error(
-                StatusCode::BAD_REQUEST,
-                "patch_candidate_mismatch",
-                "signed artifact does not equal the requested patch result".into(),
+            PatchFailure::InvalidPatch(message) => RestProblem::invalid_argument(message),
+            PatchFailure::CandidateMismatch => RestProblem::invalid_argument(
+                "signed artifact does not equal the requested patch result",
             ),
             PatchFailure::InvalidRoute(message) => invalid_deploy(message),
             PatchFailure::Unavailable(message) => status_unavailable(message),
         }
     })?;
-    dispatch_control_command(
+    dispatch_rest_command(
         &*state.source,
         &*state.authorizer,
         principal.as_ref().map(|principal| &principal.0),
@@ -3787,11 +3728,10 @@ fn apply_patch(
     )
     .and_then(|result| match result {
         ControlCommandResult::Module(record) => Ok(record),
-        _ => Err("unexpected control command result".into()),
+        _ => Err(RestProblem::internal("unexpected control command result")),
     })
     .map(|record| module_status(state.source.as_ref(), record))
     .map(Json)
-    .map_err(|message| error(StatusCode::CONFLICT, "patch_rejected", message))
 }
 #[derive(Deserialize)]
 struct ApproverParams {
@@ -3802,26 +3742,12 @@ async fn approve_module(
     principal: Option<axum::Extension<AuthenticatedPrincipal>>,
     Path(raw): Path<String>,
     Query(params): Query<ApproverParams>,
-) -> Result<Json<ModuleStatus>, (StatusCode, Json<ErrorBody>)> {
-    let id = ModuleId::parse(raw).map_err(|error| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorBody {
-                code: "invalid_module_id",
-                message: error.to_string(),
-            }),
-        )
-    })?;
+) -> Result<Json<ModuleStatus>, RestProblem> {
+    let id = ModuleId::parse(raw).map_err(invalid_module_id)?;
     if params.approver.trim().is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorBody {
-                code: "invalid_approver",
-                message: "approver is required".into(),
-            }),
-        ));
+        return Err(RestProblem::invalid_argument("approver is required"));
     }
-    dispatch_control_command(
+    dispatch_rest_command(
         &*source,
         &*authorizer,
         principal.as_ref().map(|principal| &principal.0),
@@ -3829,45 +3755,22 @@ async fn approve_module(
     )
         .and_then(|result| match result {
             ControlCommandResult::Module(record) => Ok(record),
-            _ => Err("unexpected control command result".into()),
+            _ => Err(RestProblem::internal("unexpected control command result")),
         })
         .map(|record| module_status(source.as_ref(), record))
         .map(Json)
-        .map_err(|message| {
-            (
-                StatusCode::CONFLICT,
-                Json(ErrorBody {
-                    code: "approval_rejected",
-                    message,
-                }),
-            )
-        })
 }
 async fn reject_module(
     State(WebState { source, authorizer, .. }): State<WebState>,
     principal: Option<axum::Extension<AuthenticatedPrincipal>>,
     Path(raw): Path<String>,
     Query(params): Query<ApproverParams>,
-) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    let id = ModuleId::parse(raw).map_err(|error| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorBody {
-                code: "invalid_module_id",
-                message: error.to_string(),
-            }),
-        )
-    })?;
+) -> Result<StatusCode, RestProblem> {
+    let id = ModuleId::parse(raw).map_err(invalid_module_id)?;
     if params.approver.trim().is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorBody {
-                code: "invalid_approver",
-                message: "approver is required".into(),
-            }),
-        ));
+        return Err(RestProblem::invalid_argument("approver is required"));
     }
-    dispatch_control_command(
+    dispatch_rest_command(
         &*source,
         &*authorizer,
         principal.as_ref().map(|principal| &principal.0),
@@ -3875,18 +3778,9 @@ async fn reject_module(
     )
         .and_then(|result| match result {
             ControlCommandResult::Rejected => Ok(()),
-            _ => Err("unexpected control command result".into()),
+            _ => Err(RestProblem::internal("unexpected control command result")),
         })
         .map(|_| StatusCode::NO_CONTENT)
-        .map_err(|message| {
-            (
-                StatusCode::CONFLICT,
-                Json(ErrorBody {
-                    code: "rejection_rejected",
-                    message,
-                }),
-            )
-        })
 }
 #[derive(Deserialize)]
 struct RollbackParams {
@@ -3897,17 +3791,9 @@ async fn rollback_module(
     principal: Option<axum::Extension<AuthenticatedPrincipal>>,
     Path(raw): Path<String>,
     Query(params): Query<RollbackParams>,
-) -> Result<Json<ModuleStatus>, (StatusCode, Json<ErrorBody>)> {
-    let id = ModuleId::parse(raw).map_err(|error| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorBody {
-                code: "invalid_module_id",
-                message: error.to_string(),
-            }),
-        )
-    })?;
-    dispatch_control_command(
+) -> Result<Json<ModuleStatus>, RestProblem> {
+    let id = ModuleId::parse(raw).map_err(invalid_module_id)?;
+    dispatch_rest_command(
         &*source,
         &*authorizer,
         principal.as_ref().map(|principal| &principal.0),
@@ -3915,141 +3801,59 @@ async fn rollback_module(
     )
         .and_then(|result| match result {
             ControlCommandResult::Module(record) => Ok(record),
-            _ => Err("unexpected control command result".into()),
+            _ => Err(RestProblem::internal("unexpected control command result")),
         })
         .map(|record| module_status(source.as_ref(), record))
         .map(Json)
-        .map_err(|message| {
-            (
-                StatusCode::CONFLICT,
-                Json(ErrorBody {
-                    code: "rollback_rejected",
-                    message,
-                }),
-            )
-        })
 }
 async fn module_routes(
     State(WebState { source, .. }): State<WebState>,
     Path(raw): Path<String>,
-) -> Result<Json<Vec<RouteInfo>>, (StatusCode, Json<ErrorBody>)> {
-    let id = ModuleId::parse(raw).map_err(|error| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorBody {
-                code: "invalid_module_id",
-                message: error.to_string(),
-            }),
-        )
-    })?;
+) -> Result<Json<Vec<RouteInfo>>, RestProblem> {
+    let id = ModuleId::parse(raw).map_err(invalid_module_id)?;
     if source
         .module(&id)
-        .map_err(|message| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorBody {
-                    code: "status_unavailable",
-                    message,
-                }),
-            )
-        })?
+        .map_err(RestProblem::internal)?
         .is_none()
     {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(ErrorBody {
-                code: "module_not_found",
-                message: id.to_string(),
-            }),
-        ));
+        return Err(module_not_found(&id));
     }
-    source.routes(&id).map(Json).map_err(|message| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorBody {
-                code: "routes_unavailable",
-                message,
-            }),
-        )
-    })
+    source.routes(&id).map(Json).map_err(RestProblem::internal)
 }
 async fn module_versions(
     State(WebState { source, .. }): State<WebState>,
     Path(raw): Path<String>,
-) -> Result<Json<Vec<ModuleStatus>>, (StatusCode, Json<ErrorBody>)> {
-    let id = ModuleId::parse(raw).map_err(|error| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorBody {
-                code: "invalid_module_id",
-                message: error.to_string(),
-            }),
-        )
-    })?;
+) -> Result<Json<Vec<ModuleStatus>>, RestProblem> {
+    let id = ModuleId::parse(raw).map_err(invalid_module_id)?;
     if source
         .module(&id)
-        .map_err(|message| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorBody {
-                    code: "status_unavailable",
-                    message,
-                }),
-            )
-        })?
+        .map_err(RestProblem::internal)?
         .is_none()
     {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(ErrorBody {
-                code: "module_not_found",
-                message: id.to_string(),
-            }),
-        ));
+        return Err(module_not_found(&id));
     }
     source
         .history(&id)
         .map(|records| Json(records.into_iter().map(|record| module_status(source.as_ref(), record)).collect()))
-        .map_err(|message| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorBody {
-                    code: "history_unavailable",
-                    message,
-                }),
-            )
-        })
+        .map_err(RestProblem::internal)
 }
 async fn uninstall(
     State(state): State<WebState>,
     principal: Option<axum::Extension<AuthenticatedPrincipal>>,
     Path(raw): Path<String>,
-) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    let id = ModuleId::parse(raw).map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorBody {
-                code: "invalid_module_id",
-                message: e.to_string(),
-            }),
-        )
-    })?;
-    dispatch_control_command(
+) -> Result<StatusCode, RestProblem> {
+    let id = ModuleId::parse(raw).map_err(invalid_module_id)?;
+    // Java's controller answers an unknown module before the platform call.
+    if state.source.module(&id).map_err(status_unavailable)?.is_none() {
+        return Err(module_not_found(&id));
+    }
+    dispatch_rest_command(
         &*state.source,
         &*state.authorizer,
         principal.as_ref().map(|principal| &principal.0),
         ControlCommand::Uninstall(id),
     )
     .map(|_| StatusCode::NO_CONTENT)
-    .map_err(|message| {
-        (
-            StatusCode::CONFLICT,
-            Json(ErrorBody {
-                code: "uninstall_rejected",
-                message,
-            }),
-        )
-    })
 }
 
 #[derive(Clone)]
@@ -4618,7 +4422,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(rest.status(), StatusCode::CONFLICT);
+        assert_eq!(rest.status(), StatusCode::FORBIDDEN);
 
         let mcp = router_with_mcp_and_authorizer(Arc::new(Source), true, authorizer.clone())
             .layer(axum::Extension(principal))
@@ -4662,7 +4466,7 @@ mod tests {
                 .oneshot(Request::post(path).body(Body::empty()).unwrap())
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
             assert_eq!(
                 authorizer.0.lock().unwrap().last(),
                 Some(&(Some("operator-7".into()), expected, Some("hello".into())))
@@ -4858,12 +4662,86 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()["content-type"], "application/problem+json");
         let body = http_body_util::BodyExt::collect(response.into_body())
             .await
             .unwrap()
             .to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["code"], "module_not_found");
+        assert_eq!(
+            json,
+            json!({
+                "type": "urn:protean:error:module-not-found",
+                "title": "Module not found",
+                "status": 404,
+                "detail": "module not found: missing",
+                "code": "MODULE_NOT_FOUND",
+                "moduleId": "missing"
+            })
+        );
+    }
+    #[tokio::test]
+    async fn rest_module_errors_are_java_problems() {
+        let body = |problem: RestProblem| (problem.status(), problem.body());
+        // GateFailedException: 422 with the failed gate.
+        let (status, gate) = body(RestProblem::from(ControlError::gate_failed(
+            "policy",
+            "capability net is not allowed",
+        )));
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            gate,
+            json!({
+                "type": "urn:protean:error:gate-failed",
+                "title": "Promotion gate failed",
+                "status": 422,
+                "detail": "promotion gate policy failed: capability net is not allowed",
+                "code": "GATE_FAILED",
+                "gate": "policy"
+            })
+        );
+        // A failure without a stable code is Java's IllegalStateException.
+        let (status, conflict) = body(RestProblem::from(ControlError::Message(
+            "no version to roll back to".into(),
+        )));
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(conflict["code"], "STATE_CONFLICT");
+        assert_eq!(conflict["title"], "State conflict");
+        assert_eq!(conflict["type"], "urn:protean:error:state-conflict");
+        // Invalid input, a denial, and a store failure.
+        assert_eq!(body(RestProblem::invalid_argument("x")).1["status"], 400);
+        assert_eq!(body(RestProblem::forbidden("x")).1["title"], "Forbidden");
+        assert_eq!(body(RestProblem::internal("x")).1["status"], 500);
+        assert_eq!(body(RestProblem::internal("x")).1["title"], "Internal error");
+
+        // Java's controller answers DELETE of an unknown module with 404, not a conflict.
+        let response = router(Arc::new(Source))
+            .oneshot(
+                Request::delete("/platform/modules/missing")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(json["code"], "MODULE_NOT_FOUND");
+        assert_eq!(json["moduleId"], "missing");
+
+        // A malformed id is rejected before any lookup.
+        let response = router(Arc::new(Source))
+            .oneshot(
+                Request::get("/platform/modules/Not%20An%20Id")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.headers()["content-type"], "application/problem+json");
     }
     #[tokio::test]
     async fn modules_route_returns_console_status_projection() {
@@ -4917,8 +4795,8 @@ mod tests {
         )
         .await
         .expect_err("invalid YAML must fail");
-        assert_eq!(error.0, StatusCode::BAD_REQUEST);
-        assert_eq!(error.1.0.code, "invalid_manifest");
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(error.code, "INVALID_ARGUMENT");
     }
     #[tokio::test]
     async fn manifest_route_deploys_the_signed_envelope_yaml() {
@@ -5018,8 +4896,8 @@ mod tests {
         )
         .await
         .expect_err("mismatched path and body IDs must fail");
-        assert_eq!(error.0, StatusCode::BAD_REQUEST);
-        assert_eq!(error.1.0.code, "invalid_deploy");
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(error.code, "INVALID_ARGUMENT");
     }
     #[tokio::test]
     async fn patch_requires_a_signed_candidate_matching_the_delta() {
@@ -5089,8 +4967,8 @@ mod tests {
         )
         .await
         .expect_err("non-resource delta must fail");
-        assert_eq!(error.0, StatusCode::BAD_REQUEST);
-        assert_eq!(error.1.0.code, "invalid_resource_patch");
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(error.code, "INVALID_ARGUMENT");
     }
     #[tokio::test]
     async fn reload_resources_accepts_a_matching_signed_resource_candidate() {
@@ -7930,13 +7808,13 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::CONFLICT, "{uri}");
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
             let body: Value = serde_json::from_slice(
                 &axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap(),
             )
             .unwrap();
-            assert_eq!(body["code"], "patch_rejected");
-            assert_eq!(body["message"], "denied by fixture");
+            assert_eq!(body["code"], "FORBIDDEN");
+            assert_eq!(body["detail"], "denied by fixture");
             assert_eq!(
                 authorizer.0.lock().unwrap().last(),
                 Some(&(None, ControlAction::Update, Some("hello".into())))
@@ -8252,85 +8130,134 @@ mod tests {
     }
 }
 
-#[derive(Debug, Serialize)]
-struct ErrorBody {
+/// A `/platform/modules` failure, rendered as Java's `ProteanAdminErrorAdvice` renders a
+/// `ProteanException`: an RFC 9457 problem whose status comes from its code (design 24
+/// §Module error bodies).
+#[derive(Debug)]
+struct RestProblem {
     code: &'static str,
-    message: String,
+    detail: String,
+    extensions: serde_json::Map<String, Value>,
 }
 
-fn invalid_module_id(error: impl std::fmt::Display) -> (StatusCode, Json<ErrorBody>) {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(ErrorBody {
-            code: "invalid_module_id",
-            message: error.to_string(),
-        }),
-    )
+impl RestProblem {
+    fn new(code: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: detail.into(),
+            extensions: serde_json::Map::new(),
+        }
+    }
+
+    /// Java's `IllegalArgumentException` mapping.
+    fn invalid_argument(detail: impl Into<String>) -> Self {
+        Self::new("INVALID_ARGUMENT", detail)
+    }
+
+    /// A failure Spring would answer with its default 500.
+    fn internal(detail: impl Into<String>) -> Self {
+        Self::new("INTERNAL_ERROR", detail)
+    }
+
+    /// `new ProteanException(MODULE_NOT_FOUND, id).with("moduleId", id)`.
+    fn module_not_found(id: &ModuleId) -> Self {
+        let mut problem = Self::new("MODULE_NOT_FOUND", format!("module not found: {id}"));
+        problem
+            .extensions
+            .insert("moduleId".into(), json!(id.as_str()));
+        problem
+    }
+
+    /// An authorizer denial, as on the other authorized REST routes (`forbidden_problem`).
+    fn forbidden(detail: impl Into<String>) -> Self {
+        Self::new("FORBIDDEN", detail)
+    }
+
+    /// `ErrorCode.httpStatus()`, with Rust's `FORBIDDEN` and Spring's 500 for the rest.
+    fn status(&self) -> StatusCode {
+        match self.code {
+            "INVALID_ARGUMENT" | "MALFORMED_REQUEST" | "UNSUPPORTED_PROTOCOL_VERSION" => {
+                StatusCode::BAD_REQUEST
+            }
+            "MODULE_NOT_FOUND" | "SHARED_LIB_NOT_FOUND" | "UNKNOWN_SESSION" => {
+                StatusCode::NOT_FOUND
+            }
+            "GATE_FAILED" | "COMPILATION_FAILED" => StatusCode::UNPROCESSABLE_ENTITY,
+            "PERMISSION_DENIED" | "DEBUG_DISABLED" | "FORBIDDEN" => StatusCode::FORBIDDEN,
+            "STATE_CONFLICT" => StatusCode::CONFLICT,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    fn body(&self) -> Value {
+        let title = match self.code {
+            "FORBIDDEN" => "Forbidden",
+            "COMPILATION_FAILED" => "Compilation failed",
+            code => mcp_error_code(code).1,
+        };
+        let mut body = json!({
+            "type": format!("urn:protean:error:{}", self.code.to_ascii_lowercase().replace('_', "-")),
+            "title": title,
+            "status": self.status().as_u16(),
+            "detail": self.detail,
+            "code": self.code
+        });
+        if let Some(body) = body.as_object_mut() {
+            body.extend(self.extensions.clone());
+        }
+        body
+    }
 }
 
-fn invalid_deploy(message: String) -> (StatusCode, Json<ErrorBody>) {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(ErrorBody {
-            code: "invalid_deploy",
-            message,
-        }),
-    )
+/// A coded failure keeps its code; one without a code is Java's `IllegalStateException` (409).
+impl From<ControlError> for RestProblem {
+    fn from(error: ControlError) -> Self {
+        match error {
+            ControlError::Problem {
+                code,
+                detail,
+                extensions,
+            } => Self {
+                code,
+                detail,
+                extensions,
+            },
+            ControlError::Message(message) => Self::new("STATE_CONFLICT", message),
+        }
+    }
 }
 
-fn status_unavailable(message: String) -> (StatusCode, Json<ErrorBody>) {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(ErrorBody {
-            code: "status_unavailable",
-            message,
-        }),
-    )
+impl IntoResponse for RestProblem {
+    fn into_response(self) -> Response {
+        problem_response(self.status(), self.body())
+    }
 }
 
-fn module_not_found(id: &ModuleId) -> (StatusCode, Json<ErrorBody>) {
-    (
-        StatusCode::NOT_FOUND,
-        Json(ErrorBody {
-            code: "module_not_found",
-            message: id.to_string(),
-        }),
-    )
+fn invalid_module_id(error: impl std::fmt::Display) -> RestProblem {
+    RestProblem::invalid_argument(error.to_string())
+}
+
+fn invalid_deploy(message: String) -> RestProblem {
+    RestProblem::invalid_argument(message)
+}
+
+fn status_unavailable(message: String) -> RestProblem {
+    RestProblem::internal(message)
+}
+
+fn module_not_found(id: &ModuleId) -> RestProblem {
+    RestProblem::module_not_found(id)
 }
 
 async fn module(
     State(WebState { source, .. }): State<WebState>,
     Path(raw): Path<String>,
-) -> Result<Json<ModuleStatus>, (StatusCode, Json<ErrorBody>)> {
-    let id = ModuleId::parse(raw).map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorBody {
-                code: "invalid_module_id",
-                message: e.to_string(),
-            }),
-        )
-    })?;
+) -> Result<Json<ModuleStatus>, RestProblem> {
+    let id = ModuleId::parse(raw).map_err(invalid_module_id)?;
     source
         .module(&id)
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorBody {
-                    code: "status_unavailable",
-                    message: e,
-                }),
-            )
-        })?
+        .map_err(RestProblem::internal)?
         .map(|record| module_status(source.as_ref(), record))
         .map(Json)
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(ErrorBody {
-                    code: "module_not_found",
-                    message: id.to_string(),
-                }),
-            )
-        })
+        .ok_or_else(|| module_not_found(&id))
 }

@@ -45,7 +45,7 @@ pub fn record_invocation_trace(
             match error.phase {
                 "deadline" => 504,
                 "http" => 400,
-                "fuel" | "queue" | "drain" | "cancelled" => 503,
+                "fuel" | "queue" | "drain" | "cancelled" | "timeout" => 503,
                 _ => 500,
             },
             Some(error.phase.to_owned()),

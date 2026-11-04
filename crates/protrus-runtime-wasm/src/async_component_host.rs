@@ -332,6 +332,33 @@ pub struct AsyncDatabaseCapability {
     policy: DbPolicy,
 }
 
+/// The error an invocation reports when Protean's request watchdog (`module.request-timeout-ms`)
+/// fires; the web adapter answers it as Protean's `ModuleTimeoutFilter` does.
+pub const MODULE_EXECUTION_TIMEOUT: &str = "module execution timeout";
+
+/// Protean's `module.request-timeout-ms`, read on every request so a change applies to the next
+/// one (LIVE). Zero means no watchdog; the invocation's own deadline still applies (design 30 D2).
+#[derive(Debug, Default)]
+pub struct RequestTimeout(std::sync::atomic::AtomicU64);
+
+impl RequestTimeout {
+    pub fn millis(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub fn set_millis(&self, millis: u64) {
+        self.0.store(millis, Ordering::Release);
+    }
+
+    /// The watchdog deadline for a request, if one applies. Like Protean's `DebugRouteRegistry`
+    /// exemption, a request under a debug session gets none: a breakpoint holds it indefinitely.
+    fn watchdog(&self, debugging: bool) -> Option<Duration> {
+        Some(self.millis())
+            .filter(|millis| *millis > 0 && !debugging)
+            .map(Duration::from_millis)
+    }
+}
+
 /// Immutable async target pinned to one deployment revision. It has a separate registry from
 /// synchronous targets so a host chooses the execution model at composition time, never through
 /// an artifact field or a request parameter.
@@ -347,6 +374,7 @@ pub struct AsyncComponentInvocation {
     shared_libs: Vec<LinkedSharedLib>,
     traces: Arc<TraceStore>,
     debug: Option<Arc<DebugSessions>>,
+    request_timeout: Option<Arc<RequestTimeout>>,
 }
 
 impl AsyncComponentInvocation {
@@ -370,7 +398,14 @@ impl AsyncComponentInvocation {
             shared_libs: Vec::new(),
             traces,
             debug: None,
+            request_timeout: None,
         }
+    }
+
+    /// Requests run under `timeout`'s watchdog when it is set (Protean `ModuleTimeoutFilter`).
+    pub fn with_request_timeout(mut self, timeout: Arc<RequestTimeout>) -> Self {
+        self.request_timeout = Some(timeout);
+        self
     }
 
     /// A debug session opened on this module applies to its requests from then on.
@@ -437,6 +472,11 @@ impl AsyncComponentInvocation {
                     idle_timeout: sessions.idle_timeout(),
                 })
         });
+        let watchdog = self
+            .request_timeout
+            .as_ref()
+            .and_then(|timeout| timeout.watchdog(debug.is_some()));
+        let deadline = watchdog.unwrap_or(self.deadline);
         let result = match self.component_abi_version {
             1 => {
                 invoke_component_http_async_observed(
@@ -445,7 +485,7 @@ impl AsyncComponentInvocation {
                     request,
                     self.limits,
                     self.fuel,
-                    Some(self.deadline),
+                    Some(deadline),
                     cancellation,
                     self.database.as_ref(),
                     None,
@@ -457,7 +497,7 @@ impl AsyncComponentInvocation {
             2 => {
                 let host = self.stream_bridges.invocation_host(
                     cancellation,
-                    std::time::Instant::now() + self.deadline,
+                    std::time::Instant::now() + deadline,
                     crate::stream::DEFAULT_STREAM_TOTAL_BYTES,
                 )?;
                 invoke_component_http_stream_async_observed(
@@ -474,12 +514,14 @@ impl AsyncComponentInvocation {
             }
             _ => Err("unsupported component ABI version".into()),
         };
+        let result = result.map_err(|error| watchdog_error(error, watchdog.is_some()));
         let trace_result = result
             .as_ref()
             .map(|response| response.status)
             .map_err(|message| RuntimeError {
                 phase: match message.as_str() {
                     "deadline exceeded" => "deadline",
+                    MODULE_EXECUTION_TIMEOUT => "timeout",
                     "invocation cancelled" => "cancelled",
                     "request body exceeds host limit"
                     | "response body exceeds host limit"
@@ -506,9 +548,24 @@ impl AsyncComponentInvocation {
 pub struct AsyncComponentInvocationRegistry {
     entries: ArcSwap<BTreeMap<(ModuleId, Revision), Arc<AsyncComponentInvocation>>>,
     debug: Arc<DebugSessions>,
+    request_timeout: Arc<RequestTimeout>,
+}
+
+/// The deadline the watchdog set is reported as Protean's timeout, not as the internal deadline.
+fn watchdog_error(error: String, watchdog: bool) -> String {
+    if watchdog && error == "deadline exceeded" {
+        MODULE_EXECUTION_TIMEOUT.to_owned()
+    } else {
+        error
+    }
 }
 
 impl AsyncComponentInvocationRegistry {
+    /// The `module.request-timeout-ms` watchdog every invocation installed here reads.
+    pub fn request_timeout(&self) -> &Arc<RequestTimeout> {
+        &self.request_timeout
+    }
+
     /// The debug sessions every invocation installed here consults (design 17 §5.3).
     pub fn debug_sessions(&self) -> &Arc<DebugSessions> {
         &self.debug
@@ -599,7 +656,8 @@ impl AsyncComponentInvocationRegistry {
             AsyncComponentInvocation::new(record, bytes, limits, fuel, deadline, traces)
                 .with_component_abi(abi, stream_bridges)
                 .with_shared_libs(shared_libs)
-                .with_debug_sessions(self.debug.clone());
+                .with_debug_sessions(self.debug.clone())
+                .with_request_timeout(self.request_timeout.clone());
         if let Some(database) = database {
             invocation = invocation.with_database(database);
         }
@@ -1680,6 +1738,22 @@ mod tests {
     use std::sync::Mutex;
     use wasmtime::Store;
     use wasmtime::component::Component;
+
+    #[test]
+    fn request_timeout_is_off_at_zero_and_under_a_debug_session() {
+        let timeout = RequestTimeout::default();
+        assert_eq!(timeout.watchdog(false), None);
+        timeout.set_millis(2000);
+        assert_eq!(timeout.watchdog(false), Some(Duration::from_millis(2000)));
+        assert_eq!(timeout.watchdog(true), None);
+    }
+
+    #[test]
+    fn only_a_watchdog_deadline_is_reported_as_module_execution_timeout() {
+        assert_eq!(watchdog_error("deadline exceeded".into(), true), MODULE_EXECUTION_TIMEOUT);
+        assert_eq!(watchdog_error("deadline exceeded".into(), false), "deadline exceeded");
+        assert_eq!(watchdog_error("fuel exhausted".into(), true), "fuel exhausted");
+    }
 
     #[test]
     fn async_component_engine_enables_component_execution() {

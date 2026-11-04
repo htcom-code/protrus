@@ -2947,6 +2947,13 @@ async fn dispatch_to_target(
             response
         }
         Err(error) if error == "deadline exceeded" => StatusCode::GATEWAY_TIMEOUT.into_response(),
+        // Protean `ModuleTimeoutFilter.handleTimeout`.
+        Err(error) if error == protrus_runtime_wasm::async_component_host::MODULE_EXECUTION_TIMEOUT => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(axum::http::header::CONTENT_TYPE, "text/plain;charset=UTF-8")],
+            error,
+        )
+            .into_response(),
         Err(error)
             if matches!(
                 error.as_str(),

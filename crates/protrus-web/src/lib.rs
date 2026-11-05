@@ -44,7 +44,10 @@ pub use mcp_features::{
 pub use protected_resource::{
     ProtectedResourceList, ProtectedResourceMetadata, with_protected_resource_metadata,
 };
-pub use debug::{DebugSurface, with_debug_surface};
+pub use debug::{
+    DebugBackend, DebugFuture, DebugSessionSummary, DebugSurface, debug_session_already_open,
+    no_debug_session, with_debug_surface,
+};
 pub use scope::{ScopeAdminSource, ScopeError, ScopeState, ScopeView, scope_router, with_scopes};
 pub use shared_lib::{
     IncomingLib, SharedLibError, SharedLibSource, SharedLibsView, StoredLib, java_base64_decode,
@@ -2956,13 +2959,22 @@ async fn dispatch_to_target(
         // The private worker target may be a blocking loopback HTTP/1.1
         // connection. Keep it off Axum's async executor so a slow or failed
         // isolated module cannot stall unrelated control-plane requests.
+        let watchdog = worker_proxy.watchdog(&target.module_id);
         let worker_proxy = worker_proxy.clone();
         let module_id = target.module_id.clone();
         let revision = target.revision.clone();
-        let result = tokio::task::spawn_blocking(move || {
+        let forward = tokio::task::spawn_blocking(move || {
             worker_proxy.forward(&module_id, &revision, request)
-        })
-        .await;
+        });
+        // Protean's `ModuleTimeoutFilter` wraps the reverse proxy on the main leg: past the
+        // deadline the client gets the timeout answer while the worker finishes on its own.
+        let result = match watchdog {
+            Some(deadline) => match tokio::time::timeout(deadline, forward).await {
+                Ok(result) => result,
+                Err(_) => return module_execution_timeout(),
+            },
+            None => forward.await,
+        };
         return match result {
             Ok(Ok(worker)) => worker_http_response(worker.status, worker.headers, worker.body),
             Ok(Err(WorkerHttpError::Unavailable | WorkerHttpError::Target(_))) | Err(_) => {
@@ -3057,13 +3069,9 @@ async fn dispatch_to_target(
             response
         }
         Err(error) if error == "deadline exceeded" => StatusCode::GATEWAY_TIMEOUT.into_response(),
-        // Protean `ModuleTimeoutFilter.handleTimeout`.
-        Err(error) if error == protrus_runtime_wasm::async_component_host::MODULE_EXECUTION_TIMEOUT => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(axum::http::header::CONTENT_TYPE, "text/plain;charset=UTF-8")],
-            error,
-        )
-            .into_response(),
+        Err(error) if error == protrus_runtime_wasm::async_component_host::MODULE_EXECUTION_TIMEOUT => {
+            module_execution_timeout()
+        }
         Err(error)
             if matches!(
                 error.as_str(),
@@ -3084,6 +3092,16 @@ async fn dispatch_to_target(
     };
     response.extensions_mut().insert(InvocationTraced);
     response
+}
+
+/// Protean `ModuleTimeoutFilter.handleTimeout`.
+fn module_execution_timeout() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(axum::http::header::CONTENT_TYPE, "text/plain;charset=UTF-8")],
+        protrus_runtime_wasm::async_component_host::MODULE_EXECUTION_TIMEOUT,
+    )
+        .into_response()
 }
 
 /// Response marker: the component invocation already recorded this request's trace.
@@ -5397,6 +5415,96 @@ mod tests {
         assert_eq!(trace.module_id.as_deref(), Some("hello"), "proxied routes are attributed");
         assert_eq!(trace.pattern.as_deref(), Some("/worker/echo"));
         assert_eq!((trace.uri.as_str(), trace.status), ("/worker/echo", 201));
+    }
+    #[tokio::test]
+    async fn the_request_timeout_wraps_the_worker_proxy_except_under_a_debug_session() {
+        struct SlowWorker(Arc<std::sync::Mutex<Vec<Option<Duration>>>>);
+        impl protrus_runtime_worker::WorkerHttpTarget for SlowWorker {
+            fn call(
+                &self,
+                request: WorkerHttpRequest,
+            ) -> Result<protrus_runtime_worker::WorkerHttpResponse, WorkerHttpError> {
+                self.call_with_read_timeout(request, Some(Duration::from_secs(30)))
+            }
+            fn call_with_read_timeout(
+                &self,
+                _request: WorkerHttpRequest,
+                read_timeout: Option<Duration>,
+            ) -> Result<protrus_runtime_worker::WorkerHttpResponse, WorkerHttpError> {
+                self.0.lock().unwrap().push(read_timeout);
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(protrus_runtime_worker::WorkerHttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: b"late".to_vec(),
+                })
+            }
+        }
+        let routes = Arc::new(protrus_router::RouteRegistry::default());
+        let record = Source
+            .module(&ModuleId::parse("hello").unwrap())
+            .unwrap()
+            .unwrap();
+        routes
+            .install_or_replace(
+                record.module_id.clone(),
+                record.revision.clone(),
+                [protrus_router::RouteKey::parse("GET", "/worker/slow").unwrap()],
+            )
+            .unwrap();
+        let read_timeouts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let workers = Arc::new(WorkerHttpProxy::default());
+        workers.register(
+            record.module_id.clone(),
+            record.revision.clone(),
+            Arc::new(SlowWorker(read_timeouts.clone())),
+        );
+        let router = component_dispatch_router_with_worker(
+            routes,
+            Arc::new(ComponentInvocationRegistry::default()),
+            workers.clone(),
+        );
+        let call = || async {
+            let response = router
+                .clone()
+                .oneshot(Request::get("/worker/slow").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let content_type = response
+                .headers()
+                .get("content-type")
+                .map(|value| value.to_str().unwrap().to_owned());
+            let body = http_body_util::BodyExt::collect(response.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            (status, content_type, String::from_utf8(body.to_vec()).unwrap())
+        };
+
+        assert_eq!(call().await.0, StatusCode::OK, "zero is no watchdog");
+        workers.set_request_timeout_millis(50);
+        assert_eq!(
+            call().await,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("text/plain;charset=UTF-8".into()),
+                "module execution timeout".into()
+            ),
+            "Protean ModuleTimeoutFilter.handleTimeout"
+        );
+        workers.set_debugging(&record.module_id, true);
+        assert_eq!(call().await.0, StatusCode::OK, "a debug session's paths skip the watchdog");
+        workers.set_debugging(&record.module_id, false);
+        assert_eq!(call().await.0, StatusCode::SERVICE_UNAVAILABLE);
+        let read_timeouts = read_timeouts.lock().unwrap().clone();
+        assert_eq!(read_timeouts[2], None, "a breakpoint may hold the worker's reply");
+        assert!(
+            read_timeouts
+                .iter()
+                .enumerate()
+                .all(|(index, timeout)| index == 2 || timeout.is_some())
+        );
     }
     #[tokio::test]
     async fn component_fallback_selects_host_registered_async_target() {

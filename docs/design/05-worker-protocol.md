@@ -279,6 +279,11 @@ push하려 했던 값이 아닌, worker가 실제로 load한 artifact·dependenc
 guest trap은 명령이 아니라 data plane으로 돌아온다: worker는 trap으로 끝난 요청의 500 응답에 private 헤더
 `x-protrus-guest-trap`을 싣고, host proxy가 그 헤더를 떼어 debug surface의 `TrapStore`에 기록한다(설계 17 §5.1).
 
+대화형 debug session은 lifecycle 명령과 섞지 않고 worker HTTP listener의 `POST /__admin/debug`로 따로 보낸다(설계 17
+§5.4). mutation endpoint와 같은 HMAC 헤더·timestamp window·replay nonce cache로 검증한다. OCI는 mounted control secret을,
+process mode는 host가 spawn마다 control socket 옆에 쓰는 owner-only `<socket>.debug-secret` 파일
+(`PROTRUS_WORKER_CONTROL_SECRET_FILE`)을 쓴다. process mode의 lifecycle은 계속 Unix socket이고, HTTP mutation은 열지 않는다.
+
 모든 mutation reply는 `(operation_id, outcome, observed_state, retryable)`를 포함한다. timeout 뒤
 host가 재시도해도 worker가 같은 operation을 두 번 실행하지 않도록 최근 결과를 bounded journal에
 보관한다.

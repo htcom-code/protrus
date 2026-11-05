@@ -15,9 +15,10 @@ use protrus_core::{GenerationId, ModuleId, ObservedBinding, ObservedState, Revis
 use protrus_runtime_wasm::{
     async_component_host::{
         AsyncDatabaseCapability, AsyncStreamBridgeRegistry, AsyncStreamBridgeService,
-        StreamProducerFuture, invoke_component_http_async_reporting,
+        DebugAttach, StreamProducerFuture, invoke_component_http_async_reporting,
         invoke_component_http_stream_async_reporting,
     },
+    debug_session::{DebugSessions, WorkerDebugCommand, serve_worker_debug},
     shared_lib::LinkedSharedLib,
     component_host::{BridgeFailure, HttpLimits, HttpRequest},
     request_db::DbPolicy,
@@ -240,6 +241,8 @@ struct WorkerDatabaseCredentials {
 
 #[derive(Clone)]
 struct WorkerHttpState {
+    module_id: ModuleId,
+    revision: Revision,
     component: Arc<[u8]>,
     shared_libs: Arc<[LinkedSharedLib]>,
     component_abi_version: u32,
@@ -247,18 +250,27 @@ struct WorkerHttpState {
     database: Option<AsyncDatabaseCapability>,
     stream_bridges: AsyncStreamBridgeRegistry,
     admin: Option<Arc<WorkerAdminState>>,
+    /// The debug channel's signer; set whenever the host gave the worker a control secret.
+    admin_auth: Option<Arc<AdminAuth>>,
+    /// This worker's interactive debug sessions (design 17 §5.4).
+    debug: Arc<DebugSessions>,
+}
+
+/// Verifies an admin request's `X-Protean-Bridge-*` signature with the control secret.
+struct AdminAuth {
+    secret: Vec<u8>,
+    nonces: std::sync::Mutex<BTreeMap<String, u64>>,
 }
 
 struct WorkerAdminState {
-    secret: Vec<u8>,
+    auth: Arc<AdminAuth>,
     module_id: ModuleId,
     revision: Revision,
     lifecycle: Arc<AtomicU8>,
     active: Arc<AtomicBool>,
-    nonces: std::sync::Mutex<BTreeMap<String, u64>>,
 }
 
-impl WorkerAdminState {
+impl AdminAuth {
     fn verify(&self, headers: &HeaderMap, body: &[u8]) -> bool {
         let Some(timestamp) = headers
             .get("X-Protean-Bridge-Ts")
@@ -306,7 +318,9 @@ impl WorkerAdminState {
         nonces.insert(nonce.to_owned(), now.saturating_add(30_000));
         true
     }
+}
 
+impl WorkerAdminState {
     fn mutate(&self, command: MutationCommand) -> MutationReply {
         let (observed_state, outcome) =
             if command.module_id != self.module_id || command.revision != self.revision {
@@ -370,7 +384,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .map(|value| value.parse::<u16>())
         .transpose()?;
-    let admin_secret = match std::fs::read("/etc/protrus/control-secret") {
+    // A container reads the mounted control secret; a process worker, the debug secret file the
+    // host wrote for this spawn (design 17 §5.4).
+    let secret_file = env::var_os("PROTRUS_WORKER_CONTROL_SECRET_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/etc/protrus/control-secret"));
+    let admin_secret = match std::fs::read(&secret_file) {
         Ok(secret) if !secret.is_empty() => Some(secret),
         Ok(_) => return Err("worker control secret file is empty".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && http_port.is_none() => None,
@@ -516,14 +535,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let worker_lifecycle = lifecycle.clone();
     let worker_active = Arc::new(AtomicBool::new(false));
     let control_active = worker_active.clone();
-    let admin = admin_secret.map(|secret| {
-        Arc::new(WorkerAdminState {
+    let admin_auth = admin_secret.map(|secret| {
+        Arc::new(AdminAuth {
             secret,
+            nonces: std::sync::Mutex::new(BTreeMap::new()),
+        })
+    });
+    // HTTP mutation is a container's control channel only; a process worker is controlled over
+    // its socket and opens just the debug channel.
+    let admin = admin_auth.as_ref().filter(|_| http_port.is_some()).map(|auth| {
+        Arc::new(WorkerAdminState {
+            auth: auth.clone(),
             module_id: module_id.clone(),
             revision: revision.clone(),
             lifecycle: lifecycle.clone(),
             active: worker_active.clone(),
-            nonces: std::sync::Mutex::new(BTreeMap::new()),
         })
     });
     let worker_module_id = module_id.clone();
@@ -591,8 +617,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = Router::new()
         .route("/__admin/health", get(handle_admin_health))
         .route("/__admin/mutation", post(handle_admin_mutation))
+        .route(protrus_runtime_worker::WORKER_DEBUG_PATH, post(handle_admin_debug))
         .fallback(any(handle_http))
         .with_state(WorkerHttpState {
+            module_id: module_id.clone(),
+            revision: revision.clone(),
             component,
             shared_libs,
             component_abi_version,
@@ -600,6 +629,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             database,
             stream_bridges,
             admin,
+            admin_auth,
+            debug: Arc::new(DebugSessions::default()),
         });
     let bound = tokio::net::TcpListener::from_std(http_listener)?;
     let server = axum::serve(bound, app);
@@ -649,6 +680,7 @@ async fn handle_http(State(state): State<WorkerHttpState>, request: Request<Body
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
             Some(encode_guest_trap(&trap, &frames));
     };
+    let debug = DebugAttach::for_request(&state.debug, &state.module_id, &state.revision);
     let result = if state.component_abi_version == 2 {
         let host = match state.stream_bridges.invocation_host(
             protrus_runtime_wasm::component_host::CancellationToken::default(),
@@ -669,6 +701,7 @@ async fn handle_http(State(state): State<WorkerHttpState>, request: Request<Body
             10_000_000,
             host,
             &on_trap,
+            debug,
         )
         .await
     } else {
@@ -686,6 +719,7 @@ async fn handle_http(State(state): State<WorkerHttpState>, request: Request<Body
             state.database.as_ref(),
             None,
             &on_trap,
+            debug,
         )
         .await
     };
@@ -733,7 +767,7 @@ async fn handle_admin_mutation(
         Ok(body) => body,
         Err(_) => return response(StatusCode::PAYLOAD_TOO_LARGE, Vec::new(), Vec::new()),
     };
-    if !admin.verify(&parts.headers, &body) {
+    if !admin.auth.verify(&parts.headers, &body) {
         return response(StatusCode::UNAUTHORIZED, Vec::new(), Vec::new());
     }
     let command: MutationCommand = match serde_json::from_slice(&body) {
@@ -751,6 +785,41 @@ async fn handle_admin_mutation(
         .header("content-length", encoded.len())
         .body(Body::from(encoded))
         .expect("serialized mutation response is valid")
+}
+
+/// The host's debug commands for this worker's sessions (design 17 §5.4), signed with the
+/// control secret like a mutation.
+async fn handle_admin_debug(State(state): State<WorkerHttpState>, request: Request<Body>) -> Response {
+    let Some(auth) = state.admin_auth else {
+        return response(StatusCode::NOT_FOUND, Vec::new(), Vec::new());
+    };
+    let (parts, body) = request.into_parts();
+    let body = match to_bytes(body, MAX_ADMIN_BODY).await {
+        Ok(body) => body,
+        Err(_) => return response(StatusCode::PAYLOAD_TOO_LARGE, Vec::new(), Vec::new()),
+    };
+    if !auth.verify(&parts.headers, &body) {
+        return response(StatusCode::UNAUTHORIZED, Vec::new(), Vec::new());
+    }
+    let command: WorkerDebugCommand = match serde_json::from_slice(&body) {
+        Ok(command) => command,
+        Err(_) => return response(StatusCode::BAD_REQUEST, Vec::new(), Vec::new()),
+    };
+    // A session belongs to the one module this worker serves.
+    if let WorkerDebugCommand::Launch { module_id, .. } = &command
+        && module_id != state.module_id.as_str()
+    {
+        return response(StatusCode::BAD_REQUEST, Vec::new(), Vec::new());
+    }
+    let reply = serve_worker_debug(&state.debug, command).await;
+    match serde_json::to_vec(&reply) {
+        Ok(encoded) => response(
+            StatusCode::OK,
+            vec![("content-type".into(), "application/json".into())],
+            encoded,
+        ),
+        Err(_) => response(StatusCode::INTERNAL_SERVER_ERROR, Vec::new(), Vec::new()),
+    }
 }
 
 fn response(status: StatusCode, headers: Vec<(String, String)>, body: Vec<u8>) -> Response {

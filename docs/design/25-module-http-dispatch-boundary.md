@@ -37,7 +37,7 @@ non-parity다.
 | --- | --- | --- |
 | route miss | 404 | none (request layer records it unattributed, §5) |
 | invocation deadline | 504 | `deadline` |
-| `module.request-timeout-ms` watchdog(설계 30 D2) | 503, `text/plain;charset=UTF-8`, 본문 `module execution timeout` | `timeout` |
+| `module.request-timeout-ms` watchdog(설계 30 D2) | 503, `text/plain;charset=UTF-8`, 본문 `module execution timeout` | `timeout`(worker·OCI는 host proxy 구간의 watchdog이라 request layer가 503으로 기록) |
 | cancellation, queue, drain, fuel | 503 | corresponding stable phase |
 | component trap / ABI error | 500 | `invoke` |
 | request body/header policy error | 400 | `http` |

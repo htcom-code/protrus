@@ -437,8 +437,8 @@ Protean의 `debug.*` tools는 JDI로 JVM에 붙어 breakpoint·evaluate·redefin
 ### 5.3 2단계: 대화형 debug session (사용자 결정 2026-11-02)
 
 wasmtime 50의 guest debug(`Config::guest_debug`, store별 breakpoint·single-step, 멈춘 frame의 local 읽기,
-`DebugHandler`)를 쓴다. 범위는 in-process async component(ABI 1과 ABI 2 stream)다. worker·OCI는 후속(worker 안에서
-멈추므로 protocol이 필요). ABI 2 stream host는 deadline을 절대 시각으로 받으므로, 멈춘 시간만큼 그 시각을 뒤로 민다
+`DebugHandler`)를 쓴다. 범위는 in-process async component(ABI 1과 ABI 2 stream)다. worker·OCI는 §5.4의
+debug channel로 같은 session을 worker 안에서 연다. ABI 2 stream host는 deadline을 절대 시각으로 받으므로, 멈춘 시간만큼 그 시각을 뒤로 민다
 (`a_debug_session_stops_an_abi_2_stream_component_without_spending_its_stream_deadline`).
 
 - **session**: `debug.launch{id}`가 배포된 module 하나에 session을 연다(module당 하나).
@@ -482,7 +482,8 @@ wasmtime 50의 guest debug(`Config::guest_debug`, store별 breakpoint·single-st
 protocol `INVALID_ARGUMENT`이고, 없는 session(`no debug session: <id>`)과 멈춰 있지 않은 session에 대한
 continue·step·frames·get_variables(`thread is not in a stopped state`)는 Java `IllegalStateException`처럼 code 없는
 도구 오류(`isError`)다. 이미 session이 있는 module의 launch는 `module <id> already has debug session <sessionId>`,
-session이 없는 topology(worker·OCI)는 `interactive debug sessions are not available in this execution mode`다.
+session backend를 붙이지 않은 surface(host 바이너리 밖의 embedder)는 `interactive debug sessions are not available in this execution mode`다.
+host 바이너리는 세 topology 모두 붙인다(worker·OCI는 §5.4).
 
 **non-parity**
 
@@ -494,6 +495,45 @@ session이 없는 topology(worker·OCI)는 `interactive debug sessions are not a
 | 없는 줄은 `line has no executable location` 오류 | breakpoint를 받아 두고 요청마다 맞춰 본다(맞는 줄이 없으면 걸리지 않음) | 잘못된 줄은 오류 대신 멈추지 않는 것으로 드러난다 | `the_line_table_maps_pcs_to_lines_and_lines_to_their_first_pcs` |
 | variable은 이름→값 | `local<N>`→값 | 값만 보고 이름은 소스로 맞춘다 | 같은 테스트 |
 | 한 session에 여러 VM thread가 멈출 수 있고 `threadId`로 구분 | 멈춘 요청은 순서대로 쌓이고 가장 먼저 멈춘 것이 현재 stop | 동시에 멈춘 요청은 하나씩 다룬다 | `a_session_reports_each_stop_once_and_resumes_the_oldest_first` |
+
+### 5.4 worker·OCI의 대화형 session (사용자 지시 2026-11-05)
+
+Java `debug.launch`는 JDWP를 켠 **전용 worker JVM**을 띄워 module을 재배포하고 그 경로를 넘겨받는다
+(`WorkerProcessIsolation.launchDebugWorker`: pool 밖, `ReverseProxy.repoint`, `priorPorts` 보관, 종료 때 복원).
+JDWP는 JVM을 띄울 때만 켤 수 있어서다. container 모드에는 debug-launch가 없다(`SCENARIO-container-mcp.md`의
+"no debug-launch across the container boundary"). Protrus worker는 §5.3처럼 요청마다 store를 새로 만들므로 module의
+**지금 worker**가 session을 연다. 재배포·경로 넘겨받기가 없다.
+
+- **channel**: worker HTTP listener의 `POST /__admin/debug`. `/__admin/mutation`과 같은 `X-Protean-Bridge-Ts`·
+  `-Nonce`·`-Sig`(HMAC-SHA256, ±30s, nonce 재사용 거부)로 서명한다. OCI는 기존 control secret
+  (`/etc/protrus/control-secret`)을 쓰고 gateway를 거친다. process worker는 host가 spawn마다 32 byte secret을 새로 만들어
+  control socket 옆 owner-only 파일(`<socket>.debug-secret`, 0600)에 두고 `PROTRUS_WORKER_CONTROL_SECRET_FILE`로
+  알린다. 파일은 socket과 함께 지운다. process worker는 이 secret으로 debug channel만 열고 HTTP mutation은 열지 않는다
+  (lifecycle은 계속 socket).
+- **명령**(JSON `op`): `launch{moduleId, idleTimeoutMs}`·`set_breakpoint{sessionId, breakpoint}`·
+  `resume{sessionId, resume: continue|over|into|out}`·`await_stop{sessionId, timeoutMs}`·`current`·`status`·`terminate`.
+  worker는 자기 `DebugSessions`로 실행하고(`serve_worker_debug`), stop은 frame과 local을 함께 돌려준다. worker가 모르는
+  session은 `missing`이다. 다른 module의 launch는 400이다.
+- **host relay**(`WorkerDebugRelay`): session id는 host가 `worker-<n>`으로 정하고 (module, revision, worker session)을
+  기억한다. launch는 module의 지금 revision worker로 보낸다(배포되지 않았거나 worker가 없으면
+  `module <id> has no running worker`). worker가 사라졌거나(재배포·uninstall·crash) session을 모르면 session은 끝난다:
+  `debug session <id> ended: the worker of module <id> is gone`, 그 뒤로는 `no debug session: <id>`.
+  `await_stop`은 `timeoutMs`+10s, 나머지 명령은 10s를 기다린다.
+- **debug 중인 module**(Java `DebugRouteRegistry`): launch가 proxy에 module을 표시하고 terminate·종료가 지운다. 표시된
+  module의 요청은 `module.request-timeout-ms` watchdog을 건너뛰고, proxy는 worker 응답을 시간 제한 없이 기다린다
+  (breakpoint가 요청을 붙잡으므로). worker 안의 요청 deadline(30s)은 §5.3처럼 멈춘 시간을 빼고, 멈춘 채
+  `mcp.debug.session-idle-timeout`(launch가 worker에 전달)을 넘으면 스스로 continue한다.
+
+**non-parity**
+
+| Java | Rust | 사용자 영향 | 검증 |
+| --- | --- | --- | --- |
+| worker debug-launch는 deploy 입력으로 전용 JDWP worker를 띄우고 경로를 넘겨받는다(결과에 `workerPort`·`jdwpPort`·`paths`) | 배포된 module의 지금 worker가 session을 연다. 결과는 §5.3과 같은 `{sessionId, vmName, moduleId}` | 재배포 없이 바로 멈춘다. debug 중에도 같은 worker가 다른 요청을 받는다(멈춘 요청만 붙잡힌다) | `a_worker_debug_session_stops_a_request_in_the_worker_and_skips_the_request_timeout` |
+| container 모드에는 debug-launch가 없다 | OCI worker도 같은 channel로 session을 연다(gateway 경유) | container module도 debug할 수 있다(강화) | 같은 channel 테스트: `a_debug_command_is_signed_with_the_control_secret_and_needs_one` |
+| debug worker는 session 동안 유지되고 종료 때 원래 port로 복원 | session은 그 worker의 수명을 따른다. 재배포·crash면 session이 끝난다 | 새 revision을 debug하려면 다시 launch한다 | 위 worker 테스트의 uninstall 단계 |
+
+migration note: Java의 `debug.launch{files|manifest, id, version, isolationMode}`는 먼저 `protean.deploy_module`로
+배포한 뒤 `debug.launch{id}`로 옮긴다(§5.3과 같다).
 
 ## 6. acceptance tests
 

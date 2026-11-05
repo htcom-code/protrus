@@ -463,15 +463,12 @@ impl AsyncComponentInvocation {
         let on_trap = |error: &wasmtime::Error| {
             crate::trap::record_trap(&self.traces, &self.record, epoch_millis, error)
         };
-        let debug = self.debug.as_ref().and_then(|sessions| {
-            sessions
-                .for_module(self.record.module_id.as_str())
-                .map(|session| DebugAttach {
-                    session,
-                    record: self.record.clone(),
-                    idle_timeout: sessions.idle_timeout(),
-                })
-        });
+        let debug = self
+            .debug
+            .as_ref()
+            .and_then(|sessions| {
+                DebugAttach::for_request(sessions, &self.record.module_id, &self.record.revision)
+            });
         let watchdog = self
             .request_timeout
             .as_ref()
@@ -763,10 +760,28 @@ pub async fn invoke_component_http_async_linked(
 }
 
 /// A request of a module under a debug session.
-pub(crate) struct DebugAttach {
+pub struct DebugAttach {
     session: Arc<DebugSession>,
-    record: ModuleRecord,
+    module_id: ModuleId,
+    revision: Revision,
     idle_timeout: Duration,
+}
+
+impl DebugAttach {
+    /// The attachment of a request of `module_id` at `revision`, if `sessions` has a session open
+    /// on the module: a worker serving one module consults its own sessions as the host does.
+    pub fn for_request(
+        sessions: &DebugSessions,
+        module_id: &ModuleId,
+        revision: &Revision,
+    ) -> Option<Self> {
+        sessions.for_module(module_id.as_str()).map(|session| Self {
+            session,
+            module_id: module_id.clone(),
+            revision: revision.clone(),
+            idle_timeout: sessions.idle_timeout(),
+        })
+    }
 }
 
 /// Told the error of a failed instantiation or call before it is flattened to text, so a guest
@@ -787,7 +802,8 @@ fn guest_trap_observer<'a>(
     }
 }
 
-/// [`invoke_component_http_async_linked`] that tells `on_trap` a guest trap.
+/// [`invoke_component_http_async_linked`] that tells `on_trap` a guest trap and runs under
+/// `debug`'s session when one is given.
 #[allow(clippy::too_many_arguments)] // Keeps the explicit capability/deadline boundary visible.
 pub async fn invoke_component_http_async_reporting(
     bytes: &[u8],
@@ -800,6 +816,7 @@ pub async fn invoke_component_http_async_reporting(
     database: Option<&AsyncDatabaseCapability>,
     bridge: Option<&AsyncBridgeCapability>,
     on_trap: GuestTrapObserver<'_>,
+    debug: Option<DebugAttach>,
 ) -> Result<HttpResponse, String> {
     let observe = guest_trap_observer(on_trap);
     invoke_component_http_async_observed(
@@ -813,7 +830,7 @@ pub async fn invoke_component_http_async_reporting(
         database,
         bridge,
         Some(&observe),
-        None,
+        debug,
     )
     .await
 }
@@ -923,7 +940,8 @@ async fn invoke_component_http_async_observed(
     if let Some(debug) = debug {
         let handler = SessionHandler::new(
             debug.session,
-            &debug.record,
+            &debug.module_id,
+            &debug.revision,
             debug.idle_timeout,
             clock.clone(),
         );
@@ -1032,7 +1050,9 @@ pub async fn invoke_component_http_stream_async_linked(
     .await
 }
 
-/// [`invoke_component_http_stream_async_linked`] that tells `on_trap` a guest trap.
+/// [`invoke_component_http_stream_async_linked`] that tells `on_trap` a guest trap and runs
+/// under `debug`'s session when one is given.
+#[allow(clippy::too_many_arguments)] // Keeps the explicit capability/debug boundary visible.
 pub async fn invoke_component_http_stream_async_reporting(
     bytes: &[u8],
     shared_libs: &[LinkedSharedLib],
@@ -1041,6 +1061,7 @@ pub async fn invoke_component_http_stream_async_reporting(
     fuel: u64,
     host: AsyncStreamingHost,
     on_trap: GuestTrapObserver<'_>,
+    debug: Option<DebugAttach>,
 ) -> Result<HttpResponse, String> {
     let observe = guest_trap_observer(on_trap);
     invoke_component_http_stream_async_inner(
@@ -1051,7 +1072,7 @@ pub async fn invoke_component_http_stream_async_reporting(
         fuel,
         host,
         Some(&observe),
-        None,
+        debug,
     )
     .await
 }
@@ -1102,7 +1123,13 @@ async fn invoke_component_http_stream_async_inner(
                 error.to_string()
             })?;
     if let Some(debug) = debug {
-        let handler = SessionHandler::new(debug.session, &debug.record, debug.idle_timeout, clock);
+        let handler = SessionHandler::new(
+            debug.session,
+            &debug.module_id,
+            &debug.revision,
+            debug.idle_timeout,
+            clock,
+        );
         // A breakpoint that fails to patch only does not stop; the request still runs.
         let _ = handler.apply_breakpoints(store.as_context_mut());
         store.set_debug_handler(handler);

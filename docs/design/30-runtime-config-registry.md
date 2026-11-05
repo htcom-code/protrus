@@ -61,7 +61,7 @@
 | gate.approval.required | LIVE | false | P | `DeploymentService::set_approval_required` (#10). 세 토폴로지 모두 bound |
 | mcp.capture-test-output | LIVE | false | P\* | test gate |
 | mcp.strict-schema | LIVE | false | P | MCP input/output schema 검증(설계 17 §4.6). MCP가 켜진 세 토폴로지에서 bound |
-| module.request-timeout-ms | LIVE | 0 (없음) | P (D2) | >0이면 요청 deadline. 0이어도 fuel 한도는 남는다. async-wasm host에서 bound(`AsyncComponentInvocationRegistry::request_timeout`, 매 요청 읽음). worker·OCI는 아직 pending(worker protocol에 deadline field가 없다) |
+| module.request-timeout-ms | LIVE | 0 (없음) | P (D2) | >0이면 요청 deadline. 0이어도 fuel 한도는 남는다. async-wasm host에서 bound(`AsyncComponentInvocationRegistry::request_timeout`, 매 요청 읽음). worker·OCI는 host proxy 구간에 bound(`WorkerHttpProxy::set_request_timeout_millis`, Java main의 `ModuleTimeoutFilter`가 reverse proxy를 감싸는 것과 같다) |
 | trace.enabled | LIVE | true | P | `TraceStore::set_enabled`. 요청 기록 layer와 component 호출 기록이 함께 따른다. 세 토폴로지 모두 bound |
 | trace.capacity | LIVE | 200 | P | `TraceStore::set_capacity`(줄이면 즉시 trim). 세 토폴로지 모두 bound |
 | trace.summary-window-ms | LIVE | 60 000 | P | `ConsoleStreamHub::set_summary_window_ms`. tick과 연결마다 읽는다 |
@@ -136,6 +136,13 @@
   30초를 넘는 요청은 key를 그보다 크게 두어야 한다(key가 내부 상한을 대신한다). 검증: 단위 테스트
   `request_timeout_is_off_at_zero_and_under_a_debug_session`,
   `only_a_watchdog_deadline_is_reported_as_module_execution_timeout`, configuration 시나리오 C4.
+  worker·OCI(2026-11-05): Java는 main의 `ModuleTimeoutFilter`가 worker로 가는 reverse proxy 호출도 감싸므로, Protrus도
+  worker protocol에 deadline field를 더하지 않고 host의 proxy 구간에 watchdog을 둔다. 값이 0보다 크면 web dispatch가
+  worker 응답을 그 시간만 기다리고, 넘기면 같은 503 `module execution timeout`을 낸다. worker 안의 호출은 Java의
+  cooperative interrupt처럼 끝까지 돌고 그 응답은 버린다(worker 내부 30초 deadline이 상한). 설계 17 §5.4의 debug
+  session이 붙은 module은 watchdog을 건너뛴다(Java `DebugRouteRegistry`). trace는 host의 요청 기록 layer가 503으로
+  남긴다. 검증: `the_request_timeout_wraps_the_worker_proxy_except_under_a_debug_session`,
+  `a_worker_debug_session_stops_a_request_in_the_worker_and_skips_the_request_timeout`.
 - **D3 부트스트랩.** Protean key map으로 받는다(§2-3).
 - **D6 container spawn key (2026-11-04, 사용자).** `worker.container.image`는 실행 중 바꿀 수 있지만 `sha256:`
   digest만 받는다. non-parity 사유: Protrus는 worker image를 digest로 고정한다(bootstrap 검증과 같은 원칙). 사용자
@@ -177,7 +184,7 @@
    - bound key: `gate.approval.required`(세 토폴로지), `worker.auto-restart`(worker), `worker.container.auto-restart`(OCI),
      `worker.db.allow-destroy`(DB provisioning이 있는 worker·OCI), `gate.signature.shared-lib-required`(세 토폴로지), `module.shared-lib.eager-invalidation`(세 토폴로지),
      `mcp.strict-schema`(MCP가 켜졌을 때), `mcp.authorization.*` 세 목록(`mcp.authorization.resource`가 있을 때),
-     `module.request-timeout-ms`(async-wasm), `worker.container.image`·`memory`·`pids-limit`·`seccomp`·`db-host`·`network`(OCI).
+     `module.request-timeout-ms`(세 토폴로지), `worker.container.image`·`memory`·`pids-limit`·`seccomp`·`db-host`·`network`(OCI).
      기동 시 읽는 restart key: `mcp.enabled`, `mcp.stdio`, `module.shared-lib-store-dir`, `mcp.authorization.resource`.
    - audit: 적용된 batch마다 stderr에 `{"event":"protrus_config_changed","actor":…,"keys":[…]}`를 쓴다. actor는
      REST가 `rest`, MCP가 `mcp:<principal|anonymous>`다.

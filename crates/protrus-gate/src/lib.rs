@@ -1294,7 +1294,35 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
         revision: &Revision,
         attempt: &str,
     ) -> Result<DeploymentOutcome, DeploymentError> {
-        let record = self
+        self.restart_crashed(module_id, revision, attempt, true)?
+            .ok_or_else(|| {
+                DeploymentError::InvalidState(format!(
+                    "{module_id} revision {} is no longer the active revision",
+                    revision.0
+                ))
+            })
+    }
+    /// `redeploy_after_crash` for a runtime its owner has already reaped, as the OCI pair watcher
+    /// drops the dead pair before it asks for recovery: there is nothing left to stop. Only this
+    /// module is brought back; the other modules' runtimes are untouched, as Protean's container
+    /// watcher restarts only the container that exited. `None` when the revision is no longer the
+    /// active one (uninstalled or replaced since), so there is nothing to restore.
+    pub fn redeploy_reaped_after_crash(
+        &self,
+        module_id: &ModuleId,
+        revision: &Revision,
+        attempt: &str,
+    ) -> Result<Option<DeploymentOutcome>, DeploymentError> {
+        self.restart_crashed(module_id, revision, attempt, false)
+    }
+    fn restart_crashed(
+        &self,
+        module_id: &ModuleId,
+        revision: &Revision,
+        attempt: &str,
+        stop: bool,
+    ) -> Result<Option<DeploymentOutcome>, DeploymentError> {
+        let Some(record) = self
             .store
             .load(module_id)
             .map_err(Self::store_error)?
@@ -1303,15 +1331,14 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
                     && record.observed_state == ObservedState::Active
                     && &record.revision == revision
             })
-            .ok_or_else(|| {
-                DeploymentError::InvalidState(format!(
-                    "{module_id} revision {} is no longer the active revision",
-                    revision.0
-                ))
-            })?;
-        self.backend
-            .drain_and_stop(&record)
-            .map_err(|error| DeploymentError::Runtime(error.to_string()))?;
+        else {
+            return Ok(None);
+        };
+        if stop {
+            self.backend
+                .drain_and_stop(&record)
+                .map_err(|error| DeploymentError::Runtime(error.to_string()))?;
+        }
         self.deactivate_data_plane(&record);
         let result = self.deploy(self.stored_request(
             &record,
@@ -1329,7 +1356,7 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
                 Err(error) => format!("failed: {error}"),
             },
         );
-        result
+        result.map(Some)
     }
 
     /// The deploy request that brings a stored record back: its own revision, routes, and signed
@@ -2717,6 +2744,48 @@ mod tests {
             Err(DeploymentError::InvalidState(_))
         ));
         assert_eq!(*stops.lock().unwrap(), 2);
+    }
+    #[test]
+    fn a_reaped_crash_brings_back_only_that_module() {
+        let stops = Arc::new(Mutex::new(0));
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            CountingBackend {
+                stops: stops.clone(),
+            },
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        );
+        service.deploy(request("crashed", 1, "/crashed")).unwrap();
+        let mut neighbour = request("neighbour", 1, "/neighbour");
+        neighbour.record.module_id = ModuleId::parse("neighbour").unwrap();
+        service.deploy(neighbour).unwrap();
+        let crashed = ModuleId::parse("hello").unwrap();
+
+        let outcome = service
+            .redeploy_reaped_after_crash(&crashed, &Revision(1), "pair-a")
+            .unwrap()
+            .expect("the active revision is brought back");
+        assert_eq!(outcome.record.observed_state, ObservedState::Active);
+        assert_eq!(*stops.lock().unwrap(), 0, "the reaped runtime is not stopped again");
+        let neighbour = service
+            .store
+            .load(&ModuleId::parse("neighbour").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (neighbour.observed_state, neighbour.sticky_reason),
+            (ObservedState::Active, None),
+            "the other module is not redeployed"
+        );
+
+        // Nothing to restore once the revision is no longer the active one.
+        assert!(
+            service
+                .redeploy_reaped_after_crash(&crashed, &Revision(7), "pair-b")
+                .unwrap()
+                .is_none()
+        );
     }
     #[test]
     fn successful_replacement_stops_the_previous_active_target() {

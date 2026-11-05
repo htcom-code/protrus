@@ -103,7 +103,10 @@ pub trait ModuleHistorySource: Send + Sync {
     fn history(&self, id: &ModuleId) -> Result<Vec<ModuleRecord>, String>;
 }
 pub trait ApprovalSource: Send + Sync {
-    fn approve_pending(&self, id: &ModuleId, approver: &str) -> Result<ModuleRecord, String>;
+    /// Promotes a pending module. A gate rejection is Protean's `GateFailedException`, so it comes
+    /// back as [`ControlError::gate_failed`] (`GATE_FAILED`) rather than a codeless conflict.
+    fn approve_pending(&self, id: &ModuleId, approver: &str)
+    -> Result<ModuleRecord, ControlError>;
     fn reject_pending(&self, id: &ModuleId, approver: &str) -> Result<(), String>;
 }
 pub trait RollbackSource: Send + Sync {
@@ -371,8 +374,7 @@ fn execute_control_command_with_progress(
         }
         ControlCommand::Approve { id, approver } => source
             .approve_pending(&id, &approver)
-            .map(ControlCommandResult::Module)
-            .map_err(ControlError::from),
+            .map(ControlCommandResult::Module),
         ControlCommand::Reject { id, approver } => {
             source.reject_pending(&id, &approver)?;
             Ok(ControlCommandResult::Rejected)
@@ -462,10 +464,14 @@ where
     S: protrus_core::ModuleStore,
     B: protrus_core::RuntimeBackend,
 {
-    fn approve_pending(&self, id: &ModuleId, approver: &str) -> Result<ModuleRecord, String> {
+    fn approve_pending(
+        &self,
+        id: &ModuleId,
+        approver: &str,
+    ) -> Result<ModuleRecord, ControlError> {
         self.approve_pending(id, approver)
             .map(|outcome| outcome.record)
-            .map_err(|error| error.to_string())
+            .map_err(ControlError::from)
     }
     fn reject_pending(&self, id: &ModuleId, approver: &str) -> Result<(), String> {
         self.reject_pending(id, approver)
@@ -4106,8 +4112,15 @@ mod tests {
         }
     }
     impl ApprovalSource for Source {
-        fn approve_pending(&self, id: &ModuleId, _: &str) -> Result<ModuleRecord, String> {
-            self.module(id)?.ok_or_else(|| "missing".into())
+        fn approve_pending(&self, id: &ModuleId, _: &str) -> Result<ModuleRecord, ControlError> {
+            if id.as_str() == "gated" {
+                return Err(protrus_gate::DeploymentError::Gate(protrus_gate::GateRejection {
+                    gate: "signature",
+                    reason: "artifact signature is required".into(),
+                })
+                .into());
+            }
+            Ok(self.module(id)?.ok_or_else(|| "missing".to_string())?)
         }
         fn reject_pending(&self, _: &ModuleId, _: &str) -> Result<(), String> {
             Ok(())
@@ -6783,6 +6796,48 @@ mod tests {
             json!({"content": [{"type": "text", "text": "deployment was superseded by a newer module record"}],
                    "isError": true})
         );
+    }
+
+    #[tokio::test]
+    async fn an_approval_rejected_by_a_gate_is_gate_failed_over_rest_and_mcp() {
+        // Protean's approve propagates GateFailedException: REST 422 and MCP GATE_FAILED with the gate.
+        let response = router(Arc::new(Source))
+            .oneshot(
+                Request::post("/platform/modules/gated/approve?approver=reviewer")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let problem: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            (&problem["code"], &problem["gate"], &problem["detail"]),
+            (
+                &json!("GATE_FAILED"),
+                &json!("signature"),
+                &json!("promotion gate signature failed: artifact signature is required")
+            )
+        );
+
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "protean.approve_module", "arguments": {"id": "gated", "approver": "reviewer"}
+        }});
+        let response = router_with_mcp(Arc::new(Source), true)
+            .oneshot(
+                Request::post("/platform/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(call.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let result = &serde_json::from_slice::<Value>(&body).unwrap()["result"];
+        assert_eq!(result["isError"], true);
+        let problem = &result["_meta"][MCP_PROBLEM_META_KEY];
+        assert_eq!((&problem["code"], &problem["gate"]), (&json!("GATE_FAILED"), &json!("signature")));
     }
 
     #[tokio::test]

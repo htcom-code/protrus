@@ -131,6 +131,7 @@ developer command. Shell scripts can wrap the command but do not become the only
 | runbook | manifest | 결과 | 남은 차이 |
 | --- | --- | --- | --- |
 | `SCENARIO-inprocess-mcp.md` | `inprocess-mcp.json` | S1·S2·S4·S5·S8·cleanup 통과 | S1 입력은 query 대신 body(설계 25 §2 non-parity), S3 unit-test gate 미이식(설계 30 P\*) |
+| `SCENARIO-container-mcp.md` | `container-mcp.json` | S1·S2(`docker inspect`: read-only rootfs, `CapDrop=[ALL]`, `no-new-privileges`, pids·memory 상한)·S4(gate 거부 시 container 없음)·S5·S6·S7(기본 off: 자가 복구 없음, update로 복구)·S7 opt-in(`worker.container.auto-restart`로 그 module만 새 container, 이웃 module은 그대로)·cleanup(container 제거) 통과 | S3 unit-test gate 미이식(설계 30 P\*). packing(`worker.modules-per-worker`, P\*)이 없어 module마다 worker/gateway pair 하나라 kill은 그 module만 내린다(Java `modules-per-worker=1`과 같다). Docker가 필요해 `#[ignore]`다 |
 | `SCENARIO-worker-mcp.md` | `worker-mcp.json` | S1·S4·S5·S6·S7(기본 off: 자가 복구 없음, update로 복구, 죽은 worker의 module도 uninstall된다)·S7 opt-in(`worker.auto-restart`를 MCP로 켜면 같은 revision으로 스스로 복구)·cleanup 통과 | S2 isolation 혼재·worker packing은 P\*라 module마다 worker 하나다 |
 
 | `SCENARIO-configuration.md` | `configuration-mcp.json` | C3(approval)·C4(request-timeout, key가 live인지와 그 아래 요청 처리)·C5(metrics)·C6(strict-schema)·C7(mcp.session.enabled)·C8(debug gate)·C11(mcp.enabled)·C12·C13·C14(trace)·C33(서명 필수)·C34(protected-resource metadata) 통과 | C4의 timeout 발화는 component에 clock·sleep이 없어 단위 테스트로 대신한다. C1·C2·C9는 test/review gate 미이식, C17–C32는 P\*·JVM 전용·Docker |
@@ -138,6 +139,12 @@ developer command. Shell scripts can wrap the command but do not become the only
 
 configuration처럼 launch 설정이 다른 항목은 manifest `runs`로 host를 run마다 따로 띄운다(각 run의 `config`가 bootstrap
 `config`에 더해진다).
+
+container manifest는 runner가 operator처럼 미리 준비한 값을 쓴다: worker·gateway image(`PROTRUS_OCI_WORKER_IMAGE`가
+있으면 그 worker image, 없으면 `poc/worker-container-fixture/Dockerfile.runtime`으로 빌드), `--internal` network,
+container 사용자(65532)가 읽는 control secret, host artifact store에 게시한 서명된 gateway profile. `container` step은
+module의 최신 running container를 `docker inspect`하고(없으면 404), `kill_container`는 그것을 `docker kill`한다.
+실행: `PROTRUS_OCI_WORKER_IMAGE=<image> cargo test -p protrus-host --test mcp_scenarios java_mcp_container_scenario -- --ignored`.
 
 worker manifest는 `${sockets}`(macOS Unix socket 경로 길이 때문에 `/tmp` 아래 짧은 경로)와 `${worker_program}`
 (`protrus-worker` 바이너리)를 runner가 채운다. `kill_worker` step은 module의 control socket

@@ -875,7 +875,9 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
         progress
             .checkpoint("gates (signature/capability)")
             .map_err(DeploymentError::Cancelled)?;
-        if let Err(error) = self.gates.check(&request) {
+        // Protean's approve promotes the pending descriptor without re-running the promotion
+        // gates: the deploy that parked it already passed them.
+        if !approved && let Err(error) = self.gates.check(&request) {
             self.audit_event(
                 "deploy",
                 &request.record,
@@ -2169,6 +2171,45 @@ mod tests {
                 .revision,
             Revision(1)
         );
+    }
+    #[test]
+    fn approval_promotes_without_rerunning_the_promotion_gates() {
+        // Passes the deploy, then rejects everything, as a gate setting changed while pending.
+        struct Closing(std::sync::atomic::AtomicBool);
+        impl Gate for Closing {
+            fn name(&self) -> &'static str {
+                "policy"
+            }
+            fn check(&self, _: &DeployRequest) -> Result<(), GateRejection> {
+                if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(GateRejection { gate: "policy", reason: "closed".into() });
+                }
+                Ok(())
+            }
+        }
+        let gate = Arc::new(Closing(std::sync::atomic::AtomicBool::new(false)));
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            Backend::default(),
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::new(vec![gate.clone()]),
+        );
+        service.set_approval_required(true);
+        let pending = request("deploy-gated", 1, "/gated");
+        service.deploy(pending.clone()).unwrap();
+        gate.0.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let mut approval = pending;
+        approval.idempotency_key = "approve-gated".into();
+        assert_eq!(
+            service.approve(approval).unwrap().disposition,
+            DeploymentDisposition::Activated
+        );
+        // A deploy still meets the gate.
+        assert!(matches!(
+            service.deploy(request("deploy-closed", 2, "/gated")),
+            Err(DeploymentError::Gate(_))
+        ));
     }
     #[test]
     fn approval_policy_not_the_caller_decides_whether_an_install_waits() {

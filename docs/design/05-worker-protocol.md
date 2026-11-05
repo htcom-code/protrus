@@ -123,7 +123,12 @@ drain/stop 전에 `mark_retiring()`을 호출하면 exit를 무시하고, pair c
 전달한다. host는 이 callback을 `DeploymentService::reconcile_stored()`에 연결할 수 있지만, OCI crate는 runtime
 factory나 deployment store를 소유하지 않으므로 직접 container를 재생성하지 않는다. `protrus-host`의
 `watch_oci_factory_pair`는 crash를 관측하면 먼저 factory의 exact revision entry와 proxy target을 best-effort로
-reap한 뒤 stored reconciliation을 호출한다. 따라서 stale local runtime entry가 replacement Prepare를 막지 않는다.
+reap한 뒤, 그 module 하나만 persisted signed record에서 다시 배포한다
+(`DeploymentService::redeploy_reaped_after_crash`, 그 revision이 아직 ACTIVE일 때만). 따라서 stale local runtime
+entry가 replacement Prepare를 막지 않는다. Java container watcher도 종료된 container만 다시 띄운다.
+2026-11-05 이전 build는 여기서 `reconcile_stored()` 전체를 호출해, 살아 있는 다른 module의 pair까지 다시
+Prepare하다 `runtime already exists`로 DEGRADED·sticky로 만들고 그 module의 uninstall을 실패시켰다
+(container 시나리오 S7 opt-in에서 발견, `a_reaped_crash_brings_back_only_that_module`).
 실행 binary의 scheduler/event-loop wiring은 host application이 소유한다. `OciHttpWorkerRuntime::container()`은
 그 launcher가 watcher를 구성할 수 있게 immutable worker+gateway pair identity만 제공하며, OCI engine operation은 노출하지 않는다.
 Java `worker.container.auto-restart`와 같이 auto-restart flag는 exit가 관측된 순간에 샘플한다. disabled 상태의

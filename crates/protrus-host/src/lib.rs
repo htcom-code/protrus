@@ -55,7 +55,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -2215,8 +2215,8 @@ where
 
 /// Crash callback for the production OCI runtime factory. It first drops the
 /// dead pair's local lifecycle and proxy state, then asks the deployment owner
-/// to reconcile only persisted signed records. The watcher never launches a
-/// replacement directly.
+/// to bring that module back from its persisted signed record. The watcher
+/// never launches a replacement directly.
 pub struct ReapingDeploymentReconcileTrigger<S, E, R>
 where
     S: ModuleStore,
@@ -2253,16 +2253,17 @@ where
     E: OciEngine + Clone,
     R: OciLaunchResolver,
 {
+    /// Brings back only the crashed module from its persisted signed record. Reconciling every
+    /// stored record here would prepare the live pairs of the other modules again, which fails
+    /// with "runtime already exists" and leaves them degraded.
     fn reconcile_stored(&self) -> Result<(), String> {
+        static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
         self.factory.reap_crashed(&self.record)?;
-        let outcomes = self
-            .service
-            .reconcile_stored()
-            .map_err(|error| error.to_string())?;
-        if let Some(error) = outcomes.into_iter().find_map(Result::err) {
-            return Err(error.to_string());
-        }
-        Ok(())
+        let attempt = format!("pair-{}", ATTEMPTS.fetch_add(1, Ordering::Relaxed));
+        self.service
+            .redeploy_reaped_after_crash(&self.record.module_id, &self.record.revision, &attempt)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 }
 

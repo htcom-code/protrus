@@ -2,7 +2,7 @@
 //! `examples/scenarios`, run against the production `protrus-host` binary over HTTP. The runner only
 //! speaks MCP and HTTP; it builds signed deploy inputs the way a client would.
 use ed25519_dalek::SigningKey;
-use protrus_artifact::{ArtifactBundle, ManifestV1, SignedArtifact};
+use protrus_artifact::{ArtifactBundle, ArtifactRepository, ManifestV1, SignedArtifact};
 use protrus_core::{DesiredState, ModuleId, ModuleRecord, ObservedState, Revision};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -188,6 +188,188 @@ fn kill_worker(sockets: &Path, module: &str) {
         .status()
         .unwrap();
     assert!(status.success(), "kill -9 {}", pids[0]);
+}
+
+/// Docker resources an OCI scenario creates: the internal worker network and every container
+/// named for one of its modules (`protrus-<module>-<revision>` and its `-gateway`).
+struct OciCleanup {
+    network: String,
+    modules: Vec<String>,
+}
+
+impl Drop for OciCleanup {
+    fn drop(&mut self) {
+        for module in &self.modules {
+            for name in containers(module, true) {
+                let _ = Command::new("docker").args(["rm", "-f", &name]).output();
+            }
+        }
+        let _ = Command::new("docker")
+            .args(["network", "rm", &self.network])
+            .output();
+    }
+}
+
+/// Names of the containers that serve `module` (`protrus-<module>-<revision>`), newest revision
+/// last; with `all`, stopped containers and gateways too.
+fn containers(module: &str, all: bool) -> Vec<String> {
+    let mut args = vec!["ps", "--format", "{{.Names}}"];
+    if all {
+        args.push("-a");
+    }
+    let output = Command::new("docker").args(args).output().expect("run docker ps");
+    let prefix = format!("protrus-{module}-");
+    let mut names: Vec<(u64, String)> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|name| {
+            let rest = name.strip_prefix(&prefix)?;
+            let revision = rest.parse().ok().or_else(|| {
+                all.then(|| rest.strip_suffix("-gateway")?.parse().ok()).flatten()
+            })?;
+            Some((revision, name.to_owned()))
+        })
+        .collect();
+    names.sort();
+    names.into_iter().map(|(_, name)| name).collect()
+}
+
+/// A Docker image id for `tag`, building it from `dockerfile` first unless `prebuilt` names one.
+fn docker_image(tag: &str, dockerfile: &Path, context: &Path, prebuilt: Option<String>) -> String {
+    let tag = match prebuilt {
+        Some(prebuilt) => prebuilt,
+        None => {
+            let status = Command::new("docker")
+                .args(["build", "-q", "-t", tag, "-f"])
+                .arg(dockerfile)
+                .arg(context)
+                .status()
+                .expect("run docker build");
+            assert!(status.success(), "docker build {tag}");
+            tag.to_owned()
+        }
+    };
+    let output = Command::new("docker")
+        .args(["image", "inspect", &tag, "--format", "{{.Id}}"])
+        .output()
+        .expect("run docker image inspect");
+    assert!(output.status.success(), "docker image inspect {tag}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// The OCI images, built once per test process. `PROTRUS_OCI_WORKER_IMAGE` names a prebuilt
+/// worker image (the production one compiles the workspace in Docker).
+fn oci_images() -> &'static (String, String) {
+    static IMAGES: OnceLock<(String, String)> = OnceLock::new();
+    IMAGES.get_or_init(|| {
+        let root = repository_root();
+        let fixture = root.join("poc/worker-container-fixture");
+        let worker = docker_image(
+            &format!("protrus-runtime-worker:scenario-{}", std::process::id()),
+            &fixture.join("Dockerfile.runtime"),
+            &root,
+            std::env::var("PROTRUS_OCI_WORKER_IMAGE").ok(),
+        );
+        let gateway = docker_image(
+            &format!("protrus-runtime-gateway:scenario-{}", std::process::id()),
+            &fixture.join("Dockerfile"),
+            &fixture,
+            None,
+        );
+        (worker, gateway)
+    })
+}
+
+/// Prepares what an OCI host needs before it starts, as an operator would: the images, an
+/// internal worker network, a control secret the worker user can read, and the signed gateway
+/// profile published to the host's artifact store. Returns the placeholder values.
+fn oci_setup(
+    directory: &Path,
+    sockets: &Path,
+    key: &SigningKey,
+    modules: Vec<String>,
+) -> (Vec<(&'static str, String)>, OciCleanup) {
+    use std::os::unix::fs::PermissionsExt;
+    let (worker_image, gateway_image) = oci_images().clone();
+    let network = format!("protrus-scenario-{}", sockets.file_name().unwrap().to_str().unwrap());
+    let status = Command::new("docker")
+        .args(["network", "create", "--internal", &network])
+        .status()
+        .expect("run docker network create");
+    assert!(status.success(), "docker network create {network}");
+    let cleanup = OciCleanup {
+        network: network.clone(),
+        modules,
+    };
+    // The worker container runs as 65532 and opens its control socket under this directory.
+    std::fs::create_dir_all(sockets).unwrap();
+    std::fs::set_permissions(sockets, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let secret = sockets.join("secret");
+    std::fs::write(&secret, "scenario-control-secret").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let profile = SignedArtifact::sign(
+        ArtifactBundle {
+            manifest: ManifestV1 {
+                api_version: "protrus/v1".into(),
+                kind: "gateway-profile".into(),
+                id: ModuleId::parse("gateway-profile").unwrap(),
+                version: "1".into(),
+                component_abi_version: 1,
+                scope: None,
+                routes: vec![],
+                capabilities: vec![],
+                dependencies: Vec::new(),
+            },
+            files: BTreeMap::from([(
+                "gateway-image.digest".into(),
+                gateway_image.as_bytes().to_vec(),
+            )]),
+        },
+        SIGNER,
+        key,
+    )
+    .unwrap();
+    let profile = protrus_artifact::FsArtifactRepository::new(directory.join("state"))
+        .publish(&profile)
+        .expect("publish the gateway profile");
+    (
+        vec![
+            ("${worker_image}", worker_image),
+            ("${gateway_image}", gateway_image),
+            ("${gateway_profile}", profile.0),
+            ("${control_secret}", secret.to_str().unwrap().to_owned()),
+            ("${network}", network),
+        ],
+        cleanup,
+    )
+}
+
+/// The newest running container of `module`: 200 with its `docker inspect` object, or 404.
+fn inspect_container(module: &str) -> Observed {
+    let Some(name) = containers(module, false).pop() else {
+        return Observed {
+            status: 404,
+            ..Observed::default()
+        };
+    };
+    let output = Command::new("docker")
+        .args(["inspect", &name])
+        .output()
+        .expect("run docker inspect");
+    let inspected: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    Observed {
+        status: 200,
+        body: inspected[0].to_string(),
+        ..Observed::default()
+    }
+}
+
+/// `docker kill` of the newest running container of `module`, as the runbook's crash.
+fn kill_container(module: &str) {
+    let name = containers(module, false)
+        .pop()
+        .unwrap_or_else(|| panic!("no running container for {module}"));
+    let status = Command::new("docker").args(["kill", &name]).status().unwrap();
+    assert!(status.success(), "docker kill {name}");
 }
 
 struct ChildGuard(Child);
@@ -539,10 +721,22 @@ fn run(manifest: &str) {
             NEXT_SOCKETS.fetch_add(1, Ordering::Relaxed)
         ));
         let _sockets = SocketDirectory(sockets.clone());
-        let host = serde_json::to_string(&scenario.host)
+        let mut host = serde_json::to_string(&scenario.host)
             .unwrap()
             .replace("${sockets}", sockets.to_str().unwrap())
             .replace("${worker_program}", env!("CARGO_BIN_EXE_protrus-worker"));
+        let _oci = (scenario.host["execution_mode"] == "oci").then(|| {
+            let modules = scenario
+                .artifacts
+                .values()
+                .map(|spec| spec.module.clone())
+                .collect();
+            let (values, cleanup) = oci_setup(&directory.0, &sockets, &key, modules);
+            for (placeholder, value) in values {
+                host = host.replace(placeholder, &value);
+            }
+            cleanup
+        });
         let mut config: Value = serde_json::from_str(&host).unwrap();
         let object = config.as_object_mut().expect("host is an object");
         object.insert("state_root".into(), json!(directory.0.join("state")));
@@ -621,6 +815,11 @@ fn run(manifest: &str) {
                     observed
                 } else if let Some(module) = action["kill_worker"].as_str() {
                     kill_worker(&sockets, module);
+                    Observed::default()
+                } else if let Some(module) = action["container"].as_str() {
+                    inspect_container(module)
+                } else if let Some(module) = action["kill_container"].as_str() {
+                    kill_container(module);
                     Observed::default()
                 } else if let Some(millis) = action["wait_ms"].as_u64() {
                     thread::sleep(Duration::from_millis(millis));
@@ -744,4 +943,10 @@ fn java_mcp_configuration_scenario() {
 #[test]
 fn java_mcp_config_reload_scenario() {
     run("config-reload-mcp.json");
+}
+
+#[test]
+#[ignore = "builds the production Linux worker image and runs signed OCI pairs in Docker"]
+fn java_mcp_container_scenario() {
+    run("container-mcp.json");
 }

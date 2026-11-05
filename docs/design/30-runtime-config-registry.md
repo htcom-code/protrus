@@ -85,7 +85,7 @@
 | worker.container.jar | FUTURE | "" | X | JVM jar |
 | worker.container.memory | FUTURE | 512m | P | OCI host에서 bound. Docker `--memory` 값 그대로(숫자 + `b`/`k`/`m`/`g`). worker와 gateway 컨테이너 모두 |
 | worker.container.pids-limit | FUTURE | 1024 | P | OCI host에서 bound(`--pids-limit`) |
-| worker.container.network | FUTURE | "" | P | `worker_network`. gateway 쌍 검증(provenance)과 묶여 있어 아직 pending |
+| worker.container.network | FUTURE | "" | P (D6) | OCI host에서 bound(다음 spawn부터 worker가 gateway 뒤에서 붙는 내부 network). 기본값("")이면 bootstrap `worker_network`를 쓴다. Docker network 이름만 받는다 |
 | worker.container.seccomp | FUTURE | "" | P | OCI host에서 bound. ""이면 Docker 기본 profile |
 | worker.container.db-host | FUTURE | host.docker.internal | P | OCI host에서 bound. 기본값이면 bootstrap `database_provisioning.container_db_host`를 쓴다 |
 | worker.db.dialect | FUTURE | "" | P | postgres 지원, mysql 미지원은 값 검증으로 거부 |
@@ -141,11 +141,17 @@
   digest만 받는다. non-parity 사유: Protrus는 worker image를 digest로 고정한다(bootstrap 검증과 같은 원칙). 사용자
   영향: Java처럼 `eclipse-temurin:21-jdk` 같은 tag는 `REJECTED_INVALID`다. bootstrap `worker_image_digest`가 초기값이고,
   config map에 다른 digest를 함께 주면 기동 오류다(`container_db_host`도 같은 규칙). 바뀐 값은 다음 컨테이너부터
-  적용되고 실행 중인 컨테이너는 그대로다. `worker.datasource.url`은 X다. non-parity 사유: Protrus worker는 서명된
+  적용되고 실행 중인 컨테이너는 그대로다. `worker.container.network`도 같은 규칙이다(bootstrap `worker_network`가
+  초기값, config map의 다른 값은 기동 오류, 바뀐 값은 다음 spawn부터). gateway 서명(provenance)은 image digest만
+  증명하고 network는 host 설정이므로 이 key를 바꿔도 검증이 깨지지 않는다. non-parity 사유: Protrus worker는 늘
+  gateway 뒤 내부 network에 있으므로 Java의 ""(Docker 기본 network, egress 허용)를 값으로 받지 않는다. 사용자 영향:
+  `config.set`에 ""나 Docker network 이름이 아닌 값은 `REJECTED_INVALID`다. 바꾼 network는 운영자가 미리 `--internal`로
+  만들어 둬야 하며, 없으면 그 spawn이 실패해 module이 배포되지 않는다. `worker.datasource.url`은 X다. non-parity 사유: Protrus worker는 서명된
   scope와 provisioning으로만 DB에 닿고(설계 29), auto-provision이 꺼진 worker에 공용 DB URL을 넘기는 경로가 없다.
   사용자 영향: 이 key를 bootstrap `config`에 넣으면 기동 오류이고, `config.set`은 `REQUIRES_RESTART`(사유 포함)다.
   migration: AP-off worker의 공용 datasource가 필요하면 scope를 provisioning한다. 검증: 단위 테스트
   `container_spawn_keys_seed_from_bootstrap_and_apply_to_the_next_spawn`,
+  `a_spawn_joins_the_worker_network_current_at_that_spawn`,
   `a_config_map_image_that_differs_from_the_bootstrap_digest_is_a_startup_error`,
   `a_spawn_reads_the_limits_current_at_that_spawn`, `container_image_and_memory_are_validated_like_a_spawn_needs_them`.
 - **D5 bridge.** private socket과 파일 권한이 token/HMAC의 목적(인증되지 않은 호출 차단)을 네트워크 노출 없이
@@ -171,7 +177,7 @@
    - bound key: `gate.approval.required`(세 토폴로지), `worker.auto-restart`(worker), `worker.container.auto-restart`(OCI),
      `worker.db.allow-destroy`(DB provisioning이 있는 worker·OCI), `gate.signature.shared-lib-required`(세 토폴로지), `module.shared-lib.eager-invalidation`(세 토폴로지),
      `mcp.strict-schema`(MCP가 켜졌을 때), `mcp.authorization.*` 세 목록(`mcp.authorization.resource`가 있을 때),
-     `module.request-timeout-ms`(async-wasm), `worker.container.image`·`memory`·`pids-limit`·`seccomp`·`db-host`(OCI).
+     `module.request-timeout-ms`(async-wasm), `worker.container.image`·`memory`·`pids-limit`·`seccomp`·`db-host`·`network`(OCI).
      기동 시 읽는 restart key: `mcp.enabled`, `mcp.stdio`, `module.shared-lib-store-dir`, `mcp.authorization.resource`.
    - audit: 적용된 batch마다 stderr에 `{"event":"protrus_config_changed","actor":…,"keys":[…]}`를 쓴다. actor는
      REST가 `rest`, MCP가 `mcp:<principal|anonymous>`다.

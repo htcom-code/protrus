@@ -68,6 +68,9 @@ struct ArtifactSpec {
     #[serde(default)]
     capabilities: Vec<String>,
     routes: Vec<Value>,
+    /// Shared libs the signed manifest declares, by store name (design 17 §4.4).
+    #[serde(default)]
+    dependencies: Vec<String>,
     /// Sends the envelope without its signed artifact, as an unsigned deploy.
     #[serde(default)]
     unsigned: bool,
@@ -400,6 +403,21 @@ fn component(name: &str) -> Vec<u8> {
         .unwrap_or_else(|error| panic!("read component {name}: {error}"))
 }
 
+/// Replaces each `${component_base64:<name>}` in the tool arguments with that component's bytes in
+/// Base64, as a client sends a shared lib to `deploy_shared_lib`.
+fn with_components(arguments: &Value) -> Value {
+    use base64::Engine as _;
+    const PLACEHOLDER: &str = "${component_base64:";
+    let mut text = arguments.to_string();
+    while let Some(start) = text.find(PLACEHOLDER) {
+        let end = start + text[start..].find('}').expect("a closed component placeholder");
+        let name = text[start + PLACEHOLDER.len()..end].to_owned();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(component(&name));
+        text.replace_range(start..=end, &encoded);
+    }
+    serde_json::from_str(&text).unwrap()
+}
+
 fn spawn_host(config_path: &Path) -> (ChildGuard, SocketAddr) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_protrus-host"))
         .arg(config_path)
@@ -558,7 +576,11 @@ fn deploy_arguments(spec: &ArtifactSpec, key: &SigningKey, idempotency_key: &str
                     .map(|route| serde_json::from_value(route.clone()).unwrap())
                     .collect(),
                 capabilities: spec.capabilities.clone(),
-                dependencies: Vec::new(),
+                dependencies: spec
+                    .dependencies
+                    .iter()
+                    .map(|name| protrus_artifact::ManifestDependency { name: name.clone() })
+                    .collect(),
             },
             files: BTreeMap::from([("component.wasm".into(), component(&spec.component))]),
         },
@@ -767,7 +789,7 @@ fn run(manifest: &str) {
         }
         let config_path = directory.0.join("bootstrap.json");
         std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
-        let (_host, address) = spawn_host(&config_path);
+        let (mut host, mut address) = spawn_host(&config_path);
 
         let mut session: Option<String> = None;
         for (index, step) in steps.iter().enumerate() {
@@ -780,7 +802,7 @@ fn run(manifest: &str) {
                             &key,
                             &format!("{}-{index}", scenario.scenario),
                         ),
-                        None => action["arguments"].clone(),
+                        None => with_components(&action["arguments"]),
                     };
                     let call = json!({"jsonrpc": "2.0", "id": index + 1, "method": "tools/call",
                               "params": {"name": tool, "arguments": arguments}});
@@ -813,6 +835,13 @@ fn run(manifest: &str) {
                     );
                     session = observed.headers.get("mcp-session-id").cloned();
                     observed
+                } else if action["restart_host"].as_bool() == Some(true) {
+                    // A crash restart (Java: kill, then relaunch on the same store): the new
+                    // process reconciles the durable state; later steps wait with `until_ms`.
+                    let _ = host.0.kill();
+                    let _ = host.0.wait();
+                    (host, address) = spawn_host(&config_path);
+                    Observed::default()
                 } else if let Some(module) = action["kill_worker"].as_str() {
                     kill_worker(&sockets, module);
                     Observed::default()
@@ -949,4 +978,9 @@ fn java_mcp_config_reload_scenario() {
 #[ignore = "builds the production Linux worker image and runs signed OCI pairs in Docker"]
 fn java_mcp_container_scenario() {
     run("container-mcp.json");
+}
+
+#[test]
+fn java_mcp_shared_lib_scenario() {
+    run("shared-lib-mcp.json");
 }

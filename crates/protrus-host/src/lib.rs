@@ -1885,6 +1885,9 @@ impl ModuleStatusSource for DockerOciControlPlane {
     fn runtime_id(&self, record: &ModuleRecord) -> Option<String> {
         ModuleStatusSource::runtime_id(self.service.as_ref(), record)
     }
+    fn bound_generation(&self, record: &ModuleRecord) -> Option<u64> {
+        ModuleStatusSource::bound_generation(self.service.as_ref(), record)
+    }
     fn isolation_mode(&self) -> &'static str {
         ModuleStatusSource::isolation_mode(self.service.as_ref())
     }

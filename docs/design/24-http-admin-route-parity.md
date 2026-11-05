@@ -107,6 +107,15 @@ therefore sets `controllerFqcn=null`, `needsSharedBeans=false`, and `bridgedInte
 is the durable numeric revision rather than Java's author-supplied version string; Rust-specific
 `observedState`, `artifactDigest`, `dependencyGenerations`, and `stickyReason` are additive fields.
 
+Java's generation and sharing fields are reported with Java's names and types (user decision 2026-11-05:
+same as Java). `boundGeneration` is the shared-lib store generation the serving revision was activated
+against, as `RuntimeCompiler.boundGeneration` records the parent-tier generation a module compiled
+against: `0` before any lib is published (Java gen0), unchanged by a rebind that went sticky (Plan B),
+re-learned by reconcile after a restart (the store republishes as generation 1, Java `load`), and `null`
+when the module is not serving or the host links no shared libs. `scope` echoes the record's scope.
+LIBRARY modules are not ported (design 30 P*), so `kind` is always `NORMAL`, `exports`, `uses` and
+`boundLibraryGenerations` are empty, and `libraryGeneration` is `null`.
+
 ## Runtime admin surface
 
 ### Source evidence

@@ -371,6 +371,9 @@ impl SharedLibCatalog for SharedLibStore {
             .find(|lib| lib.name == name)
             .map(|lib| GenerationId::shared_lib(&lib.name, &lib.sha256))
     }
+    fn generation(&self) -> u64 {
+        self.lock().generation
+    }
 }
 
 fn lib_file(directory: &Path, name: &str) -> PathBuf {

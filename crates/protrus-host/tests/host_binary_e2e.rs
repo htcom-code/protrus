@@ -345,6 +345,19 @@ fn trace_surface_records_host_requests_under_the_registry() {
         response.contains(r#""value":5"#) && response.contains(r#""liveApplicable":true"#),
         "{response}"
     );
+
+    // Java's CorrelationIdFilter: a generated id is echoed and named by the problem and the trace.
+    let response = get_path(address, "/platform/modules/missing");
+    let trace_id = response
+        .lines()
+        .find_map(|line| line.strip_prefix("x-request-id: "))
+        .unwrap_or_else(|| panic!("the response echoes X-Request-Id: {response}"))
+        .trim()
+        .to_owned();
+    assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+    assert!(response.contains(&format!(r#""traceId":"{trace_id}""#)), "{response}");
+    let traces = get_path(address, "/platform/traces");
+    assert!(traces.contains(&format!(r#""traceId":"{trace_id}""#)), "{traces}");
 }
 
 #[test]

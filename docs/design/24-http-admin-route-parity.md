@@ -74,6 +74,8 @@ Every `/platform/modules` error is an RFC 9457 `application/problem+json` body w
 `type` (`urn:protean:error:<code-kebab>`), `title` (the `ErrorCode` title), `status`, `detail`, `code`,
 and the code's extension members. The status comes from the code, as `ProteanAdminErrorAdvice` does.
 
+요청이 `with_correlation_id` 안에서 처리되면 problem에 그 요청의 `traceId`도 붙는다(Java MDC `traceId`, 설계 25 §5).
+
 | Failure | Java | Rust |
 | --- | --- | --- |
 | Unknown module on `GET /{id}`, `PUT`, `PATCH`, `reload-resources`, `versions`, `routes`, `DELETE` | 404 `MODULE_NOT_FOUND`, detail `module not found: <id>`, `moduleId` extension | same |
@@ -93,7 +95,6 @@ Non-parity:
 | --- | --- | --- | --- |
 | REST module changes are not authorized by the controller | Denial is a 403 `FORBIDDEN` problem, as for config, scopes, and shared libs (design 17 §4.4, 29) | Same shape as the other authorized REST routes | `rest_module_errors_are_java_problems` |
 | An id is looked up as given | A malformed id is a 400 `INVALID_ARGUMENT` before any lookup | A malformed id is a 400, not a 404 | same |
-| `traceId` from the `X-Request-Id` MDC is added to every problem | Not added: the REST router has no correlation filter yet | Correlate by time and module until the filter exists | follow-up |
 | A missing manifest field adds `missingFields` | Not added: the Rust manifest is a signed envelope that serde rejects as a whole | `detail` names the field | — |
 
 ## Module status non-parity

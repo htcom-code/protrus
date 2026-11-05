@@ -23,6 +23,7 @@ serde_json.workspace = true
 serde_yaml = "0.9"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 jsonschema = { version = "0.60.2", default-features = false }
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 http-body-util = "0.1"

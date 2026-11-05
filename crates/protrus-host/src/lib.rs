@@ -1919,11 +1919,12 @@ impl DeploySource for DockerOciControlPlane {
     }
 }
 impl ApprovalSource for DockerOciControlPlane {
-    fn approve_pending(&self, id: &ModuleId, approver: &str) -> Result<ModuleRecord, String> {
-        let outcome = self
-            .service
-            .approve_pending(id, approver)
-            .map_err(|error| error.to_string())?;
+    fn approve_pending(
+        &self,
+        id: &ModuleId,
+        approver: &str,
+    ) -> Result<ModuleRecord, ControlError> {
+        let outcome = self.service.approve_pending(id, approver)?;
         self.finish(None, &outcome.record)?;
         Ok(outcome.record)
     }

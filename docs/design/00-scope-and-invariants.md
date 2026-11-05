@@ -46,6 +46,9 @@ dependency_pins, exports, uses, signature, signer_key_id
   아닌 module)에만 적용하고, active module의 update는 대기시키지 않는다. 값은 설정 레지스트리
   key `gate.approval.required`이며 부트스트랩 `config` map으로 초기화하고 `/platform/config`·`config.set`으로
   live 변경한다(설계 30).
+- 승인은 Protean `ModulePlatform.approve`와 같이 대기 record를 그대로 승격한다. 서명·capability 등 promotion
+  gate는 대기시킨 deploy에서 이미 통과했으므로 다시 돌지 않는다(대기 중 `gate.signature.required` 등이 바뀌어도
+  승인된다).
 - 환경 간 이동은 artifact export/import다. 실행 캐시, compiled blob, worker id, generation id를
   복사하여 승격하지 않는다. 대상 환경에서 다시 검증하고 의존성을 해석한다.
 

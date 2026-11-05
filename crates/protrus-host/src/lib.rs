@@ -501,7 +501,10 @@ impl AsyncWasmDeployment {
             Arc::new(DependencyRegistry::default()),
             Arc::new(FsArtifactRepository::new(config.artifact_root)),
         )
-        .with_data_plane_activation(activation);
+        .with_data_plane_activation(activation)
+        .with_candidate_probe(Arc::new(
+            protrus_web::DispatchCandidateProbe::for_async_components(invocations.clone()),
+        ));
         let service = Arc::new(match &shared_libs {
             Some(catalog) => service.with_shared_lib_catalog(catalog.clone()),
             None => service,
@@ -1015,7 +1018,10 @@ impl DockerOciBootstrap {
             gates,
             Arc::new(DependencyRegistry::default()),
             self.artifacts,
-        );
+        )
+        .with_candidate_probe(Arc::new(protrus_web::DispatchCandidateProbe::for_workers(
+            worker_proxy.clone(),
+        )));
         let service = Arc::new(match &shared_libs {
             Some(catalog) => service.with_shared_lib_catalog(catalog.clone()),
             None => service,
@@ -1622,7 +1628,10 @@ impl WorkerProcessDeployment {
             gates,
             Arc::new(DependencyRegistry::default()),
             artifacts,
-        );
+        )
+        .with_candidate_probe(Arc::new(protrus_web::DispatchCandidateProbe::for_workers(
+            worker_proxy.clone(),
+        )));
         let service = Arc::new(match &shared_libs {
             Some(catalog) => service.with_shared_lib_catalog(catalog.clone()),
             None => service,
@@ -3053,6 +3062,7 @@ mod tests {
         let artifact = SignedArtifact {
             bundle: ArtifactBundle {
                 manifest: ManifestV1 {
+                    verification: None,
                     api_version: "protrus/v1".into(),
                     kind: "component".into(),
                     id: ModuleId::parse("materializer-fixture").unwrap(),
@@ -3092,6 +3102,7 @@ mod tests {
         let profile = SignedArtifact::sign(
             ArtifactBundle {
                 manifest: ManifestV1 {
+                    verification: None,
                     api_version: "protrus/v1".into(),
                     kind: "gateway-profile".into(),
                     id: ModuleId::parse("gateway-profile").unwrap(),
@@ -3270,6 +3281,7 @@ mod tests {
         let artifact = SignedArtifact::sign(
             ArtifactBundle {
                 manifest: ManifestV1 {
+                    verification: None,
                     api_version: "protrus/v1".into(),
                     kind: "component".into(),
                     id: ModuleId::parse("policy-fixture").unwrap(),
@@ -3355,6 +3367,7 @@ mod tests {
         let artifact = SignedArtifact::sign(
             ArtifactBundle {
                 manifest: ManifestV1 {
+                    verification: None,
                     api_version: "protrus/v1".into(),
                     kind: "component".into(),
                     id: ModuleId::parse("policy-denied").unwrap(),
@@ -3405,6 +3418,7 @@ mod tests {
         let artifact = SignedArtifact::sign(
             ArtifactBundle {
                 manifest: ManifestV1 {
+                    verification: None,
                     api_version: "protrus/v1".into(),
                     kind: "gateway-profile".into(),
                     id: ModuleId::parse("gateway-profile").unwrap(),
@@ -3452,6 +3466,7 @@ mod tests {
         let artifact = SignedArtifact::sign(
             ArtifactBundle {
                 manifest: ManifestV1 {
+                    verification: None,
                     api_version: "protrus/v1".into(),
                     kind: "gateway-profile".into(),
                     id: ModuleId::parse("gateway-profile").unwrap(),

@@ -2669,6 +2669,99 @@ struct ComponentDispatchState {
     worker_proxy: Option<Arc<WorkerHttpProxy>>,
 }
 
+/// Promotion gate 3's way to a candidate (design 04 §3.1): the data plane's own dispatch, aimed at
+/// the candidate's `(module, revision)` rather than at whatever the route registry serves, so a
+/// revision is checked while it is reachable but not yet routed.
+pub struct DispatchCandidateProbe {
+    state: ComponentDispatchState,
+    runtime: Option<tokio::runtime::Handle>,
+}
+
+/// The largest candidate response body gate 3 reads.
+const CANDIDATE_PROBE_BODY_LIMIT: usize = 16 * 1024 * 1024;
+
+impl DispatchCandidateProbe {
+    /// Probes async components through the host's invocation registry.
+    pub fn for_async_components(invocations: Arc<AsyncComponentInvocationRegistry>) -> Self {
+        Self::new(ComponentDispatchState {
+            routes: Arc::default(),
+            invocations: Arc::default(),
+            async_invocations: Some(invocations),
+            worker_proxy: None,
+        })
+    }
+
+    /// Probes worker and OCI targets through the host's worker proxy.
+    pub fn for_workers(worker_proxy: Arc<WorkerHttpProxy>) -> Self {
+        Self::new(ComponentDispatchState {
+            routes: Arc::default(),
+            invocations: Arc::default(),
+            async_invocations: None,
+            worker_proxy: Some(worker_proxy),
+        })
+    }
+
+    fn new(state: ComponentDispatchState) -> Self {
+        Self {
+            state,
+            runtime: tokio::runtime::Handle::try_current().ok(),
+        }
+    }
+}
+
+impl protrus_gate::CandidateProbe for DispatchCandidateProbe {
+    fn send(
+        &self,
+        record: &ModuleRecord,
+        method: &str,
+        path: &str,
+    ) -> Result<protrus_gate::ProbeResponse, String> {
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .map_err(|error| error.to_string())?;
+        let (parts, body) = request.into_parts();
+        let target = protrus_router::RouteTarget {
+            module_id: record.module_id.clone(),
+            revision: record.revision.clone(),
+        };
+        let state = self.state.clone();
+        let exchange = async move {
+            let response = dispatch_to_target(state, parts, body, target).await;
+            let status = response.status().as_u16();
+            let body = to_bytes(response.into_body(), CANDIDATE_PROBE_BODY_LIMIT)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(protrus_gate::ProbeResponse {
+                status,
+                body: String::from_utf8_lossy(&body).into_owned(),
+            })
+        };
+        // The deploy runs synchronously, possibly on a runtime worker, so the exchange runs on its
+        // own thread: on the host's runtime when it is multi-threaded (its drivers keep running),
+        // otherwise on a private runtime.
+        let runtime = self.runtime.clone();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || match runtime {
+                    Some(handle)
+                        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+                    {
+                        handle.block_on(exchange)
+                    }
+                    _ => tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| error.to_string())?
+                        .block_on(exchange),
+                })
+                .join()
+                .map_err(|_| "candidate probe panicked".to_owned())?
+        })
+    }
+}
+
 struct CancelAsyncInvocationOnDrop(CancellationToken);
 
 impl Drop for CancelAsyncInvocationOnDrop {
@@ -4127,6 +4220,7 @@ mod tests {
             protrus_artifact::SignedArtifact {
                 bundle: protrus_artifact::ArtifactBundle {
                     manifest: protrus_artifact::ManifestV1 {
+                        verification: None,
                         api_version: "v1".into(),
                         kind: "wasm".into(),
                         id: ModuleId::parse("hello").unwrap(),
@@ -5118,6 +5212,7 @@ mod tests {
     fn component_data_plane_keeps_a_revision_pinned_until_drain() {
         let bundle = protrus_artifact::ArtifactBundle {
             manifest: protrus_artifact::ManifestV1 {
+                verification: None,
                 api_version: "v1".into(),
                 kind: "wasm".into(),
                 id: ModuleId::parse("hello").unwrap(),
@@ -5171,6 +5266,7 @@ mod tests {
             .expect("WASI-free async fixture is built before this test");
         let bundle = protrus_artifact::ArtifactBundle {
             manifest: protrus_artifact::ManifestV1 {
+                verification: None,
                 api_version: "v1".into(),
                 kind: "wasm".into(),
                 id: ModuleId::parse("hello").unwrap(),
@@ -5433,6 +5529,7 @@ mod tests {
         let artifact = |version: &str| protrus_artifact::SignedArtifact {
             bundle: protrus_artifact::ArtifactBundle {
                 manifest: protrus_artifact::ManifestV1 {
+                    verification: None,
                     api_version: "v1".into(),
                     kind: "wasm".into(),
                     id: ModuleId::parse("hello").unwrap(),
@@ -5626,6 +5723,7 @@ mod tests {
         );
         let bundle = protrus_artifact::ArtifactBundle {
             manifest: protrus_artifact::ManifestV1 {
+                verification: None,
                 api_version: "v1".into(),
                 kind: "wasm".into(),
                 id: ModuleId::parse("hello").unwrap(),
@@ -5669,6 +5767,7 @@ mod tests {
             .unwrap();
         let replacement_bundle = protrus_artifact::ArtifactBundle {
             manifest: protrus_artifact::ManifestV1 {
+                verification: None,
                 api_version: "v1".into(),
                 kind: "wasm".into(),
                 id: ModuleId::parse("hello").unwrap(),

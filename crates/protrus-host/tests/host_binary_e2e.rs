@@ -100,6 +100,7 @@ fn host_binary_defaults_to_oci_and_binds_its_listener_without_launching_a_worker
     let profile = SignedArtifact::sign(
         ArtifactBundle {
             manifest: ManifestV1 {
+                verification: None,
                 api_version: "protrus/v1".into(),
                 kind: "gateway-profile".into(),
                 id: ModuleId::parse("gateway-profile").unwrap(),

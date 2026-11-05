@@ -37,6 +37,40 @@ pub struct ManifestV1 {
     /// the names, not a digest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<ManifestDependency>,
+    /// Promotion gate 3: what the server checks against the candidate before it routes to it
+    /// (design 04 §3.1). Absent means no check, and keeps older artifact digests unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<VerificationPlan>,
+}
+
+/// Protean `VerificationPlan`, with its JSON names. Each omitted item skips that check.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VerificationPlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration: Option<Vec<VerificationProbe>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_per_thread: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_avg_latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_heap_growth_bytes: Option<u64>,
+}
+
+/// Protean `VerificationPlan.Probe`: one HTTP check of the candidate.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VerificationProbe {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    pub path: String,
+    pub expected_status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_contains: Option<String>,
 }
 
 /// One shared lib a module declares in its signed manifest.
@@ -328,9 +362,33 @@ mod tests {
         sync::{Arc, Barrier},
         thread,
     };
+    #[test]
+    fn verification_plan_round_trips_and_is_absent_from_old_digests() {
+        let plain = bundle();
+        let manifest = serde_json::to_value(&plain.manifest).unwrap();
+        assert!(manifest.get("verification").is_none(), "no plan, no field: digests stay");
+        // Protean's VerificationPlan JSON names.
+        let plan: VerificationPlan = serde_json::from_value(serde_json::json!({
+            "integration": [{"method": "GET", "path": "/verify/ping", "expectedStatus": 200,
+                             "bodyContains": "vok"}],
+            "loadPath": "/verify/ping", "concurrency": 8, "requestsPerThread": 20,
+            "maxAvgLatencyMs": 2000, "maxHeapGrowthBytes": 200000000u64
+        }))
+        .unwrap();
+        assert_eq!(plan.integration.as_ref().unwrap()[0].body_contains.as_deref(), Some("vok"));
+        let mut declaring = plain.clone();
+        declaring.manifest.verification = Some(plan.clone());
+        let json = serde_json::to_value(&declaring.manifest).unwrap();
+        assert_eq!(json["verification"]["loadPath"], "/verify/ping");
+        assert_eq!(json["verification"]["integration"][0]["expectedStatus"], 200);
+        let back: ManifestV1 = serde_json::from_value(json).unwrap();
+        assert_eq!(back.verification, Some(plan));
+        assert_ne!(declaring.digest().unwrap(), plain.digest().unwrap(), "the plan is signed");
+    }
     fn bundle() -> ArtifactBundle {
         ArtifactBundle {
             manifest: ManifestV1 {
+                verification: None,
                 api_version: "protrus.io/v1alpha1".into(),
                 kind: "Module".into(),
                 id: ModuleId::parse("hello").unwrap(),

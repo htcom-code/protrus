@@ -268,6 +268,9 @@ pub struct OciSpawnValues {
     pub seccomp_profile: Option<PathBuf>,
     /// The host a container reaches the database at.
     pub container_db_host: String,
+    /// The internal network the worker joins behind its gateway (`worker.container.network`).
+    /// Empty means the network the verified gateway was configured with.
+    pub network: String,
 }
 
 impl Default for OciSpawnValues {
@@ -278,6 +281,7 @@ impl Default for OciSpawnValues {
             pids_limit: 1024,
             seccomp_profile: None,
             container_db_host: "host.docker.internal".into(),
+            network: String::new(),
         }
     }
 }
@@ -404,6 +408,15 @@ impl DockerCliEngine {
         ];
         args.extend(gateway.command.iter().cloned());
         args
+    }
+
+    /// The network a spawn puts the worker on behind its gateway: `worker.container.network` as
+    /// it is at this spawn, else the verified gateway's network. `None` without a gateway.
+    fn worker_network(&self) -> Option<String> {
+        let gateway = self.gateway.as_ref()?;
+        let configured = self.spawn.values().network;
+        let network = if configured.is_empty() { gateway.worker_network.clone() } else { configured };
+        (!network.is_empty()).then_some(network)
     }
 
     fn container_name(&self, launch: &OciWorkerLaunch) -> String {
@@ -626,19 +639,17 @@ impl OciEngine for DockerCliEngine {
             stale.push(gateway_name.clone());
         }
         let _ = self.output(&stale);
-        let (publish, worker_network) = match &self.gateway {
-            Some(gateway)
-                if gateway.image_digest.starts_with("sha256:")
-                    && !gateway.worker_network.is_empty() =>
-            {
-                (false, Some(gateway.worker_network.as_str()))
+        let network = self.worker_network();
+        let (publish, worker_network) = match (&self.gateway, &network) {
+            (Some(gateway), Some(network)) if gateway.image_digest.starts_with("sha256:") => {
+                (false, Some(network.as_str()))
             }
-            Some(_) => {
+            (Some(_), _) => {
                 return Err(OciEngineError::Message(
                     "gateway requires a digest-pinned image and worker network".into(),
                 ));
             }
-            None => (true, None),
+            (None, _) => (true, None),
         };
         let output = self.output(&self.run_args(launch, &name, publish, worker_network))?;
         if !output.status.success() {
@@ -656,7 +667,7 @@ impl OciEngine for DockerCliEngine {
                     .output(&[
                         "network".into(),
                         "connect".into(),
-                        gateway.worker_network.clone(),
+                        worker_network.unwrap_or_default().to_owned(),
                         gateway_name.clone(),
                     ])?
                     .status
@@ -1528,6 +1539,22 @@ mod tests {
         assert!(args.windows(2).any(|args| args == ["--pids-limit", "64"]));
         assert!(args.windows(2).any(|args| args
             == ["--security-opt", "seccomp=/etc/protrus/seccomp.json"]));
+    }
+
+    #[test]
+    fn a_spawn_joins_the_worker_network_current_at_that_spawn() {
+        let engine = DockerCliEngine {
+            gateway: Some(DockerGateway {
+                image_digest: "sha256:gateway".into(),
+                worker_network: "protrus-internal".into(),
+                command: vec!["gateway".into()],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(engine.worker_network().as_deref(), Some("protrus-internal"));
+        engine.spawn.update(|values| values.network = "tenant-internal".into());
+        assert_eq!(engine.worker_network().as_deref(), Some("tenant-internal"));
+        assert_eq!(DockerCliEngine::default().worker_network(), None);
     }
 
     #[test]

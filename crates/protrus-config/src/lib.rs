@@ -45,6 +45,9 @@ pub enum ConfigKind {
     Digest,
     /// Docker's memory size: digits with an optional `b`, `k`, `m` or `g` unit.
     MemorySize,
+    /// A Docker network name. Protrus workers always sit on an internal network behind their
+    /// gateway, so Protean's empty "default network" is not a value (design 30 D6).
+    NetworkName,
 }
 
 impl ConfigKind {
@@ -105,6 +108,16 @@ impl ConfigKind {
                 })
                 .map(|text| json!(text))
                 .ok_or_else(|| "expected a memory size such as 512m".into()),
+            Self::NetworkName => value
+                .as_str()
+                .filter(|text| {
+                    text.bytes().next().is_some_and(|byte| byte.is_ascii_alphanumeric())
+                        && text
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+                })
+                .map(|text| json!(text))
+                .ok_or_else(|| "expected a Docker network name".into()),
         }
     }
 }
@@ -260,7 +273,7 @@ impl ConfigRegistry {
             ("worker.container.jar", Future, Str, json!(""), false, jvm),
             ("worker.container.memory", Future, MemorySize, json!("512m"), false, pending),
             ("worker.container.pids-limit", Future, Long { min: 1 }, json!(1024), false, pending),
-            ("worker.container.network", Future, Str, json!(""), false, pending),
+            ("worker.container.network", Future, NetworkName, json!(""), false, pending),
             ("worker.container.seccomp", Future, Str, json!(""), false, pending),
             ("worker.container.db-host", Future, Str, json!("host.docker.internal"), false, pending),
             ("worker.db.dialect", Future, Str, json!(""), false, pending),
@@ -584,6 +597,12 @@ mod tests {
         }
         for invalid in ["", "m", "1.5g", "512mb", "lots"] {
             assert!(registry.initialize("worker.container.memory", &json!(invalid)).is_err(), "{invalid}");
+        }
+        for valid in ["protrus-internal", "tenant_a.net", "n1"] {
+            assert!(registry.initialize("worker.container.network", &json!(valid)).is_ok(), "{valid}");
+        }
+        for invalid in ["", "-net", "a b", "net/1"] {
+            assert!(registry.initialize("worker.container.network", &json!(invalid)).is_err(), "{invalid}");
         }
     }
 

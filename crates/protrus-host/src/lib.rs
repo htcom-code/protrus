@@ -949,6 +949,7 @@ impl DockerOciBootstrap {
                     .as_ref()
                     .map(|database| database.container_db_host.clone())
                     .unwrap_or_else(default_container_db_host),
+                network: config.worker_network.clone(),
                 ..Default::default()
             },
         ));
@@ -1161,6 +1162,15 @@ fn bind_spawn_settings(
             bootstrap.image_digest
         ));
     }
+    let network = current(registry, "worker.container.network");
+    if network.is_empty() {
+        registry.initialize("worker.container.network", &json!(bootstrap.network))?;
+    } else if !bootstrap.network.is_empty() && network != bootstrap.network {
+        return Err(format!(
+            "worker.container.network {network} conflicts with bootstrap worker_network {}",
+            bootstrap.network
+        ));
+    }
     let db_host = current(registry, "worker.container.db-host");
     if db_host == default_container_db_host() {
         registry.initialize("worker.container.db-host", &json!(bootstrap.container_db_host))?;
@@ -1174,7 +1184,7 @@ fn bind_spawn_settings(
     }
     type Values = protrus_runtime_oci::OciSpawnValues;
     type SpawnCell = (&'static str, fn(&Values) -> Value, fn(&mut Values, &Value));
-    let cells: [SpawnCell; 5] = [
+    let cells: [SpawnCell; 6] = [
         ("worker.container.image", |values| json!(values.image_digest), |values, value| {
             values.image_digest = value.as_str().unwrap_or_default().to_owned()
         }),
@@ -1191,6 +1201,9 @@ fn bind_spawn_settings(
         }),
         ("worker.container.db-host", |values| json!(values.container_db_host), |values, value| {
             values.container_db_host = value.as_str().unwrap_or_default().to_owned()
+        }),
+        ("worker.container.network", |values| json!(values.network), |values, value| {
+            values.network = value.as_str().unwrap_or_default().to_owned()
         }),
     ];
     for (key, get, set) in cells {
@@ -3219,6 +3232,7 @@ mod tests {
             protrus_runtime_oci::OciSpawnValues {
                 image_digest: image.into(),
                 container_db_host: db_host.into(),
+                network: "boot-internal".into(),
                 ..Default::default()
             },
         ))
@@ -3232,6 +3246,9 @@ mod tests {
         let entry = registry.get("worker.container.image").unwrap();
         assert_eq!(entry.value(), serde_json::json!("sha256:boot"));
         assert!(entry.live_applicable());
+        let network = registry.get("worker.container.network").unwrap();
+        assert_eq!(network.value(), serde_json::json!("boot-internal"));
+        assert!(network.live_applicable());
 
         let service = protrus_config::ConfigService::new(registry);
         let result = service.apply(
@@ -3239,7 +3256,8 @@ mod tests {
                 "worker.container.image": "sha256:next",
                 "worker.container.memory": "1g",
                 "worker.container.pids-limit": 64,
-                "worker.container.seccomp": "/etc/protrus/seccomp.json"
+                "worker.container.seccomp": "/etc/protrus/seccomp.json",
+                "worker.container.network": "tenant-internal"
             }))
             .unwrap(),
             "test",
@@ -3254,6 +3272,7 @@ mod tests {
         assert_eq!(values.memory, "1g");
         assert_eq!(values.pids_limit, 64);
         assert_eq!(values.seccomp_profile, Some("/etc/protrus/seccomp.json".into()));
+        assert_eq!(values.network, "tenant-internal");
     }
 
     #[test]
@@ -3268,6 +3287,11 @@ mod tests {
         let mut registry = config_registry(&initial).unwrap();
         let error = bind_spawn_settings(&spawn, &mut registry).unwrap_err();
         assert!(error.contains("conflicts with bootstrap container_db_host"));
+
+        let other_network = serde_json::from_value(serde_json::json!({"worker.container.network": "other"})).unwrap();
+        let mut registry = config_registry(&other_network).unwrap();
+        let error = bind_spawn_settings(&spawn, &mut registry).unwrap_err();
+        assert!(error.contains("conflicts with bootstrap worker_network"), "{error}");
 
         let defaulted = spawn_settings("sha256:boot", "host.docker.internal");
         let mut registry = config_registry(&initial).unwrap();

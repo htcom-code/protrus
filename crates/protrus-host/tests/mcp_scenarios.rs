@@ -196,7 +196,7 @@ fn kill_worker(sockets: &Path, module: &str) {
 /// Docker resources an OCI scenario creates: the internal worker network and every container
 /// named for one of its modules (`protrus-<module>-<revision>` and its `-gateway`).
 struct OciCleanup {
-    network: String,
+    networks: Vec<String>,
     modules: Vec<String>,
 }
 
@@ -207,9 +207,9 @@ impl Drop for OciCleanup {
                 let _ = Command::new("docker").args(["rm", "-f", &name]).output();
             }
         }
-        let _ = Command::new("docker")
-            .args(["network", "rm", &self.network])
-            .output();
+        for network in &self.networks {
+            let _ = Command::new("docker").args(["network", "rm", network]).output();
+        }
     }
 }
 
@@ -294,13 +294,17 @@ fn oci_setup(
     use std::os::unix::fs::PermissionsExt;
     let (worker_image, gateway_image) = oci_images().clone();
     let network = format!("protrus-scenario-{}", sockets.file_name().unwrap().to_str().unwrap());
-    let status = Command::new("docker")
-        .args(["network", "create", "--internal", &network])
-        .status()
-        .expect("run docker network create");
-    assert!(status.success(), "docker network create {network}");
+    // A second internal network, for steps that move workers with `worker.container.network`.
+    let network_b = format!("{network}-b");
+    for network in [&network, &network_b] {
+        let status = Command::new("docker")
+            .args(["network", "create", "--internal", network])
+            .status()
+            .expect("run docker network create");
+        assert!(status.success(), "docker network create {network}");
+    }
     let cleanup = OciCleanup {
-        network: network.clone(),
+        networks: vec![network.clone(), network_b.clone()],
         modules,
     };
     // The worker container runs as 65532 and opens its control socket under this directory.
@@ -341,6 +345,7 @@ fn oci_setup(
             ("${gateway_image}", gateway_image),
             ("${gateway_profile}", profile.0),
             ("${control_secret}", secret.to_str().unwrap().to_owned()),
+            ("${network_b}", network_b),
             ("${network}", network),
         ],
         cleanup,
@@ -749,6 +754,7 @@ fn run(manifest: &str) {
             .unwrap()
             .replace("${sockets}", sockets.to_str().unwrap())
             .replace("${worker_program}", env!("CARGO_BIN_EXE_protrus-worker"));
+        let mut substitutions: Vec<(&'static str, String)> = Vec::new();
         let _oci = (scenario.host["execution_mode"] == "oci").then(|| {
             let modules = scenario
                 .artifacts
@@ -756,9 +762,10 @@ fn run(manifest: &str) {
                 .map(|spec| spec.module.clone())
                 .collect();
             let (values, cleanup) = oci_setup(&directory.0, &sockets, &key, modules);
-            for (placeholder, value) in values {
-                host = host.replace(placeholder, &value);
+            for (placeholder, value) in &values {
+                host = host.replace(placeholder, value);
             }
+            substitutions = values;
             cleanup
         });
         let mut config: Value = serde_json::from_str(&host).unwrap();
@@ -794,8 +801,17 @@ fn run(manifest: &str) {
         let (mut host, mut address) = spawn_host(&config_path);
 
         let mut session: Option<String> = None;
+        // The runner's placeholders also reach step actions and expectations (e.g. `${network_b}`).
+        let substitute = |value: &Value| -> Value {
+            let mut text = value.to_string();
+            for (placeholder, replacement) in &substitutions {
+                text = text.replace(placeholder, replacement);
+            }
+            serde_json::from_str(&text).unwrap()
+        };
         for (index, step) in steps.iter().enumerate() {
-            let action = &step.action;
+            let action = &substitute(&step.action);
+            let expect = substitute(&step.expect);
             let mut perform = || {
                 if let Some(tool) = action["mcp"].as_str() {
                     let arguments = match action["deploy"].as_str() {
@@ -897,7 +913,7 @@ fn run(manifest: &str) {
             }
             let (observed, failures) = loop {
                 let observed = perform();
-                let failures = check(&observed, &step.expect);
+                let failures = check(&observed, &expect);
                 if failures.is_empty() || std::time::Instant::now() >= deadline {
                     break (observed, failures);
                 }

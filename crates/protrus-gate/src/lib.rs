@@ -30,6 +30,150 @@ pub trait Gate: Send + Sync {
 /// Optional data-plane companion for a deployment. It is activated after the runtime candidate
 /// and before routes become visible; it is removed only after the generation has drained.
 /// Implementations must key their targets by module ID and revision.
+/// What a candidate revision answered one verification request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+/// Sends a verification request straight to a candidate revision that is activated but not yet
+/// routed (design 04 §3.1), through the same dispatch the data plane uses.
+pub trait CandidateProbe: Send + Sync {
+    fn send(&self, record: &ModuleRecord, method: &str, path: &str) -> Result<ProbeResponse, String>;
+}
+
+const VERIFICATION_GATE: &str = "verification";
+/// Protean's executor `awaitTermination(60, SECONDS)` for the multi-request load.
+const VERIFICATION_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Protean `VerificationGate.verify`: the integration probes, then the multi-request load with its
+/// latency and memory limits. Messages are Protean's.
+pub fn run_verification_plan(
+    probe: Option<&dyn CandidateProbe>,
+    record: &ModuleRecord,
+    plan: &protrus_artifact::VerificationPlan,
+) -> Result<(), GateRejection> {
+    let fail = |reason: String| GateRejection {
+        gate: VERIFICATION_GATE,
+        reason,
+    };
+    let Some(probe) = probe else {
+        return Err(fail(
+            "server port not resolved (verification needs a live server environment)".into(),
+        ));
+    };
+    for check in plan.integration.iter().flatten() {
+        let method = check.method.as_deref().unwrap_or("GET");
+        let response = probe
+            .send(record, method, &check.path)
+            .map_err(|error| fail(format!("request failed: {} - {error}", check.path)))?;
+        if response.status != check.expected_status {
+            return Err(fail(format!(
+                "integration failed: {method} {} expected {} actual {}",
+                check.path, check.expected_status, response.status
+            )));
+        }
+        if let Some(expected) = &check.body_contains
+            && !response.body.contains(expected.as_str())
+        {
+            return Err(fail(format!(
+                "integration failed: {} body does not contain '{expected}'",
+                check.path
+            )));
+        }
+    }
+    let (Some(threads), Some(path)) = (plan.concurrency, plan.load_path.as_deref()) else {
+        return Ok(());
+    };
+    let per_thread = plan.requests_per_thread.unwrap_or(10);
+    let heap_before = resident_bytes();
+    let deadline = std::time::Instant::now() + VERIFICATION_LOAD_TIMEOUT;
+    let errors = std::sync::atomic::AtomicU64::new(0);
+    let latency_ms = std::sync::atomic::AtomicU64::new(0);
+    let count = std::sync::atomic::AtomicU64::new(0);
+    let timed_out = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                for _ in 0..per_thread {
+                    if std::time::Instant::now() >= deadline {
+                        timed_out.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    let start = std::time::Instant::now();
+                    match probe.send(record, "GET", path) {
+                        Ok(response) if response.status / 100 == 2 => {}
+                        _ => {
+                            errors.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    latency_ms.fetch_add(start.elapsed().as_millis() as u64, Ordering::SeqCst);
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    if timed_out.load(Ordering::SeqCst) {
+        return Err(fail("multi-request load: timed out".into()));
+    }
+    let (errors, count) = (errors.into_inner(), count.into_inner());
+    if errors > 0 {
+        return Err(fail(format!(
+            "multi-request load failed: non-2xx responses {errors}/{count}"
+        )));
+    }
+    if let Some(limit) = plan.max_avg_latency_ms {
+        let average = latency_ms.into_inner().checked_div(count).unwrap_or(0);
+        if average > limit {
+            return Err(fail(format!("latency failed: avg {average}ms > {limit}ms")));
+        }
+    }
+    if let Some(limit) = plan.max_heap_growth_bytes {
+        let growth = match (heap_before, resident_bytes()) {
+            (Some(before), Some(after)) => after - before,
+            _ => 0,
+        };
+        if growth > limit as i64 {
+            return Err(fail(format!(
+                "memory failed: heap growth {growth}B > {limit}B"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The host process's resident memory, standing in for Protean's JVM heap (design 04 §3.1):
+/// the current RSS on Linux, the peak RSS elsewhere.
+fn resident_bytes() -> Option<i64> {
+    #[cfg(target_os = "linux")]
+    {
+        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let pages: i64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        // SAFETY: sysconf has no preconditions.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        Some(pages * page_size as i64)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: getrusage writes a full rusage into the pointer it is given.
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // SAFETY: getrusage succeeded and initialised it.
+        // `c_long` is i64 on the 64-bit targets this host supports.
+        #[allow(clippy::useless_conversion)]
+        let max_rss: i64 = unsafe { usage.assume_init() }.ru_maxrss.into();
+        // macOS reports bytes; the other BSDs report kilobytes.
+        Some(if cfg!(target_os = "macos") { max_rss } else { max_rss * 1024 })
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 pub trait DataPlaneActivation: Send + Sync {
     fn activate(&self, record: &ModuleRecord, artifact: &SignedArtifact) -> Result<(), String>;
     fn deactivate(&self, record: &ModuleRecord);
@@ -280,6 +424,7 @@ pub struct DeploymentService<S: ModuleStore, B: RuntimeBackend> {
     artifacts: Arc<dyn ArtifactRepository>,
     data_plane: Option<Arc<dyn DataPlaneActivation>>,
     shared_libs: Option<Arc<dyn SharedLibCatalog>>,
+    candidate_probe: Option<Arc<dyn CandidateProbe>>,
     active_leases: Mutex<BTreeMap<ModuleId, Vec<GenerationLease>>>,
     draining_leases: Mutex<BTreeMap<(ModuleId, protrus_core::Revision), Vec<GenerationLease>>>,
     draining_targets: Mutex<BTreeMap<(ModuleId, protrus_core::Revision), ModuleRecord>>,
@@ -360,6 +505,7 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
             artifacts,
             data_plane: None,
             shared_libs: None,
+            candidate_probe: None,
             active_leases: Mutex::new(BTreeMap::new()),
             draining_leases: Mutex::new(BTreeMap::new()),
             draining_targets: Mutex::new(BTreeMap::new()),
@@ -396,6 +542,12 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
     /// Binds the shared libs a signed manifest declares to `catalog`'s current generations.
     pub fn with_shared_lib_catalog(mut self, catalog: Arc<dyn SharedLibCatalog>) -> Self {
         self.shared_libs = Some(catalog);
+        self
+    }
+    /// How gate 3 reaches a candidate revision (design 04 §3.1). Without it, a module that
+    /// declares a verification plan does not deploy, as Protean's gate without a server port.
+    pub fn with_candidate_probe(mut self, probe: Arc<dyn CandidateProbe>) -> Self {
+        self.candidate_probe = Some(probe);
         self
     }
     /// Shared-lib generations are the server's to choose: whatever the caller put in the record
@@ -990,6 +1142,15 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
                 .activate(&preparing)
                 .map_err(|e| DeploymentError::Runtime(e.to_string()))?;
             self.activate_data_plane(&preparing, request.signed_artifact.as_ref())?;
+            // Gate 3 calls the candidate while it is reachable but not routed, so a failing
+            // revision never serves (design 04 §3.1).
+            if let Some(plan) = request
+                .signed_artifact
+                .as_ref()
+                .and_then(|signed| signed.bundle.manifest.verification.as_ref())
+            {
+                run_verification_plan(self.candidate_probe.as_deref(), &preparing, plan)?;
+            }
             self.router.install_or_replace(
                 preparing.module_id.clone(),
                 preparing.revision.clone(),
@@ -1836,6 +1997,7 @@ mod tests {
         let mut request = request(key, revision, path);
         let bundle = ArtifactBundle {
             manifest: ManifestV1 {
+                verification: None,
                 api_version: "protrus.io/v1alpha1".into(),
                 kind: "Module".into(),
                 id: request.record.module_id.clone(),
@@ -2197,6 +2359,187 @@ mod tests {
                 .revision,
             Revision(1)
         );
+    }
+    type ProbeAnswer = dyn Fn(&ModuleRecord, &str) -> Result<ProbeResponse, String> + Send + Sync;
+    /// Answers verification requests by revision and path, counting them.
+    struct ScriptedProbe {
+        answer: Box<ProbeAnswer>,
+        calls: std::sync::atomic::AtomicU64,
+    }
+    impl ScriptedProbe {
+        fn new(
+            answer: impl Fn(&ModuleRecord, &str) -> Result<ProbeResponse, String> + Send + Sync + 'static,
+        ) -> Self {
+            Self { answer: Box::new(answer), calls: Default::default() }
+        }
+    }
+    impl CandidateProbe for ScriptedProbe {
+        fn send(&self, record: &ModuleRecord, _: &str, path: &str) -> Result<ProbeResponse, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            (self.answer)(record, path)
+        }
+    }
+    fn ok(body: &str) -> Result<ProbeResponse, String> {
+        Ok(ProbeResponse { status: 200, body: body.into() })
+    }
+    fn plan(integration: &[(&str, u16, Option<&str>)]) -> protrus_artifact::VerificationPlan {
+        protrus_artifact::VerificationPlan {
+            integration: Some(
+                integration
+                    .iter()
+                    .map(|(path, status, body)| protrus_artifact::VerificationProbe {
+                        method: None,
+                        path: (*path).into(),
+                        expected_status: *status,
+                        body_contains: body.map(str::to_owned),
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        }
+    }
+    fn reason(result: Result<(), GateRejection>) -> String {
+        let rejection = result.unwrap_err();
+        assert_eq!(rejection.gate, "verification");
+        rejection.reason
+    }
+
+    #[test]
+    fn a_verification_plan_runs_protean_checks_with_protean_messages() {
+        let record = request("plan", 1, "/v").record;
+        let probe = ScriptedProbe::new(|_, path| match path {
+            "/v" => ok("vok"),
+            "/down" => Err("connection refused".into()),
+            "/slow" => {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                ok("slow")
+            }
+            _ => Ok(ProbeResponse { status: 404, body: String::new() }),
+        });
+        let mut passing = plan(&[("/v", 200, Some("vok"))]);
+        passing.load_path = Some("/v".into());
+        passing.concurrency = Some(2);
+        passing.requests_per_thread = Some(3);
+        passing.max_avg_latency_ms = Some(2_000);
+        passing.max_heap_growth_bytes = Some(200_000_000);
+        run_verification_plan(Some(&probe), &record, &passing).unwrap();
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1 + 2 * 3);
+
+        assert_eq!(
+            reason(run_verification_plan(None, &record, &passing)),
+            "server port not resolved (verification needs a live server environment)"
+        );
+        assert_eq!(
+            reason(run_verification_plan(Some(&probe), &record, &plan(&[("/missing", 200, None)]))),
+            "integration failed: GET /missing expected 200 actual 404"
+        );
+        assert_eq!(
+            reason(run_verification_plan(Some(&probe), &record, &plan(&[("/v", 200, Some("nope"))]))),
+            "integration failed: /v body does not contain 'nope'"
+        );
+        assert_eq!(
+            reason(run_verification_plan(Some(&probe), &record, &plan(&[("/down", 200, None)]))),
+            "request failed: /down - connection refused"
+        );
+        let load = |path: &str| protrus_artifact::VerificationPlan {
+            load_path: Some(path.into()),
+            concurrency: Some(2),
+            requests_per_thread: Some(3),
+            max_avg_latency_ms: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            reason(run_verification_plan(Some(&probe), &record, &load("/missing"))),
+            "multi-request load failed: non-2xx responses 6/6"
+        );
+        let latency = reason(run_verification_plan(Some(&probe), &record, &load("/slow")));
+        assert!(latency.starts_with("latency failed: avg ") && latency.ends_with("ms > 1ms"), "{latency}");
+        // Without a load path or concurrency there is no load, as in Protean.
+        let calls = probe.calls.load(Ordering::SeqCst);
+        let mut idle = load("/missing");
+        idle.concurrency = None;
+        run_verification_plan(Some(&probe), &record, &idle).unwrap();
+        assert_eq!(probe.calls.load(Ordering::SeqCst), calls);
+    }
+
+    #[test]
+    fn memory_growth_over_the_limit_fails_verification() {
+        let record = request("memory", 1, "/v").record;
+        // Each request keeps 8 MiB the process touched, so resident memory grows.
+        let probe = ScriptedProbe::new(|_, _| {
+            std::mem::forget(vec![1u8; 8 << 20]);
+            ok("")
+        });
+        let plan = protrus_artifact::VerificationPlan {
+            load_path: Some("/v".into()),
+            concurrency: Some(1),
+            requests_per_thread: Some(4),
+            max_heap_growth_bytes: Some(1),
+            ..Default::default()
+        };
+        let reason = reason(run_verification_plan(Some(&probe), &record, &plan));
+        assert!(reason.starts_with("memory failed: heap growth ") && reason.ends_with("B > 1B"), "{reason}");
+    }
+
+    #[test]
+    fn a_failing_verification_plan_keeps_the_old_revision_serving() {
+        let key = SigningKey::from_bytes(&[47; 32]);
+        let router = Arc::new(RouteRegistry::default());
+        let seen = router.clone();
+        // Revision 2 fails; while it is probed, the route still serves revision 1.
+        let probe = Arc::new(ScriptedProbe::new(move |record, _| {
+            let serving = seen.resolve(&RouteKey::parse("GET", "/v").unwrap()).map(|target| target.revision);
+            if record.revision == Revision(2) {
+                assert_eq!(serving, Some(Revision(1)), "the candidate is not routed while probed");
+                return Ok(ProbeResponse { status: 500, body: String::new() });
+            }
+            ok("vok")
+        }));
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            Backend::default(),
+            router.clone(),
+            GatePipeline::default(),
+        )
+        .with_candidate_probe(probe.clone());
+        let with_plan = |key_name: &str, revision: u64| {
+            let mut request = signed_request(key_name, revision, "/v", vec![], &key);
+            let mut bundle = request.signed_artifact.take().unwrap().bundle;
+            bundle.manifest.verification = Some(plan(&[("/v", 200, None)]));
+            let signed = SignedArtifact::sign(bundle, "release", &key).unwrap();
+            request.record.artifact_digest = signed.bundle.digest().unwrap().0;
+            request.signed_artifact = Some(signed);
+            request
+        };
+        service.deploy(with_plan("v1", 1)).unwrap();
+        let mut update = with_plan("v2", 2);
+        update.expected_revision = Some(Revision(1));
+        let error = service.deploy(update).unwrap_err();
+        assert_eq!(
+            error,
+            DeploymentError::Gate(GateRejection {
+                gate: "verification",
+                reason: "integration failed: GET /v expected 200 actual 500".into(),
+            })
+        );
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
+        let serving = router.resolve(&RouteKey::parse("GET", "/v").unwrap()).unwrap();
+        assert_eq!(serving.revision, Revision(1));
+        let record = service.module_record(&ModuleId::parse("hello").unwrap()).unwrap().unwrap();
+        assert_eq!(record.revision, Revision(1));
+        assert!(record.sticky_reason.unwrap().contains("verification"));
+
+        // Without a probe, a plan cannot run and the deploy is refused.
+        let unprobed = DeploymentService::new(
+            MemoryStore::default(),
+            Backend::default(),
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        );
+        assert!(matches!(
+            unprobed.deploy(with_plan("unprobed", 1)),
+            Err(DeploymentError::Gate(rejection)) if rejection.reason.starts_with("server port not resolved")
+        ));
     }
     #[test]
     fn approval_promotes_without_rerunning_the_promotion_gates() {

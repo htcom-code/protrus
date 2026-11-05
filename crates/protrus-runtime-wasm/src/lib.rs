@@ -688,6 +688,7 @@ mod tests {
         let signed = SignedArtifact {
             bundle: ArtifactBundle {
                 manifest: ManifestV1 {
+                    verification: None,
                     api_version: "protrus.io/v1alpha1".into(),
                     kind: "Module".into(),
                     id: ModuleId::parse("hello").unwrap(),

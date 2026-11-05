@@ -131,6 +131,7 @@ fn artifact(key: &SigningKey, version: &str, capabilities: &[&str]) -> SignedArt
     SignedArtifact::sign(
         ArtifactBundle {
             manifest: ManifestV1 {
+                verification: None,
                 api_version: "protrus/v1".into(),
                 kind: "module".into(),
                 id: ModuleId::parse("hello").unwrap(),
@@ -170,6 +171,7 @@ fn scoped_worker_artifact(key: &SigningKey, module_id: &ModuleId) -> SignedArtif
     SignedArtifact::sign(
         ArtifactBundle {
             manifest: ManifestV1 {
+                verification: None,
                 api_version: "protrus/v1".into(),
                 kind: "module".into(),
                 id: module_id.clone(),
@@ -195,6 +197,7 @@ fn dependency_worker_artifact(key: &SigningKey, version: &str) -> SignedArtifact
     SignedArtifact::sign(
         ArtifactBundle {
             manifest: ManifestV1 {
+                verification: None,
                 api_version: "protrus/v1".into(),
                 kind: "module".into(),
                 id: ModuleId::parse("library").unwrap(),
@@ -611,6 +614,114 @@ async fn signed_scope_is_inert_on_the_wasm_topology() {
     assert_ne!(get(deployment.router(), "/db").await.0, StatusCode::OK);
 }
 
+/// Re-signs `signed` declaring `plan` as its promotion gate 3 (design 04 §3.1).
+fn verifying(signed: SignedArtifact, key: &SigningKey, plan: serde_json::Value) -> SignedArtifact {
+    let mut bundle = signed.bundle;
+    bundle.manifest.verification = Some(serde_json::from_value(plan).unwrap());
+    SignedArtifact::sign(bundle, "host-test", key).unwrap()
+}
+
+#[tokio::test]
+async fn gate_three_checks_an_async_candidate_before_it_is_routed() {
+    let directory = TestDirectory::new();
+    let key = SigningKey::from_bytes(&[53; 32]);
+    let deployment = AsyncWasmDeployment::from_config(config(&directory, &key)).unwrap();
+    // Protean's plan shape: probes, then a load with latency and memory limits.
+    let passing = verifying(
+        artifact(&key, "1", &[]),
+        &key,
+        serde_json::json!({
+            "integration": [{"method": "GET", "path": "/hello", "expectedStatus": 200}],
+            "loadPath": "/hello", "concurrency": 2, "requestsPerThread": 3,
+            "maxAvgLatencyMs": 5000, "maxHeapGrowthBytes": 1_000_000_000u64
+        }),
+    );
+    deployment.deploy(deploy_request(passing, 1, None, "verified")).unwrap();
+    let (status, served) = get(deployment.router(), "/hello").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let failing = verifying(
+        artifact(&key, "2", &[]),
+        &key,
+        serde_json::json!({"integration": [
+            {"path": "/hello", "expectedStatus": 200, "bodyContains": "not in the body"}]}),
+    );
+    let error = deployment
+        .deploy(deploy_request(failing, 2, Some(1), "unverified"))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "gate verification rejected deployment: integration failed: /hello body does not contain 'not in the body'"
+    );
+    let id = ModuleId::parse("hello").unwrap();
+    assert!(deployment.invocations.resolve(&id, &Revision(2)).is_none(), "the failed candidate is gone");
+    assert_eq!(get(deployment.router(), "/hello").await, (StatusCode::OK, served));
+}
+
+#[tokio::test]
+async fn gate_three_checks_a_worker_candidate_before_it_is_routed() {
+    let directory = TestDirectory::new();
+    let sockets = SocketDirectory(std::env::temp_dir().join(format!(
+        "pv-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    )));
+    let key = SigningKey::from_bytes(&[59; 32]);
+    let deployment = WorkerProcessDeployment::from_config(WorkerProcessBootstrapConfig {
+        state_root: directory.0.join("state"),
+        artifact_root: directory.0.join("artifacts"),
+        control_socket_root: sockets.0.clone(),
+        worker_program: PathBuf::from(env!("CARGO_BIN_EXE_protrus-worker")),
+        worker_args: Vec::new(),
+        allowed_capabilities: BTreeSet::new(),
+        trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(&key))]),
+        database_provisioning: None,
+        config: Default::default(),
+        identity: None,
+    })
+    .unwrap();
+    let request = |signed, revision, expected, idempotency| {
+        let mut request = deploy_request(signed, revision, expected, idempotency);
+        request.routes = vec![RouteKey::parse("GET", "/hello").unwrap()];
+        request
+    };
+    let passing = verifying(
+        artifact(&key, "1", &[]),
+        &key,
+        serde_json::json!({"integration": [{"path": "/hello", "expectedStatus": 200}],
+                           "loadPath": "/hello", "concurrency": 2, "requestsPerThread": 2}),
+    );
+    deployment.service.deploy(request(passing, 1, None, "worker-verified")).unwrap();
+    let hello = || async {
+        deployment
+            .application()
+            .oneshot(Request::get("/hello").body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    };
+    assert_eq!(hello().await, StatusCode::OK);
+
+    let failing = verifying(
+        artifact(&key, "2", &[]),
+        &key,
+        serde_json::json!({"integration": [{"path": "/hello", "expectedStatus": 201}]}),
+    );
+    let error = deployment
+        .service
+        .deploy(request(failing, 2, Some(1), "worker-unverified"))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "gate verification rejected deployment: integration failed: GET /hello expected 201 actual 200"
+    );
+    let id = ModuleId::parse("hello").unwrap();
+    let record = deployment.service.module_record(&id).unwrap().unwrap();
+    assert_eq!(record.revision, Revision(1));
+    assert_eq!(hello().await, StatusCode::OK);
+    deployment.service.uninstall(&id).unwrap();
+}
+
 /// A shared lib exporting `acme:math/ops` (design 17 §4.4).
 const MATH_LIB: &str = r#"
     (component
@@ -840,6 +951,7 @@ async fn wasm_provider_update_rebinds_dependent_route(provisioning_on: bool) {
         SignedArtifact::sign(
             ArtifactBundle {
                 manifest: ManifestV1 {
+                    verification: None,
                     api_version: "protrus/v1".into(),
                     kind: "module".into(),
                     id: ModuleId::parse(id).unwrap(),
@@ -1147,6 +1259,7 @@ async fn signed_worker_dependency_update_keeps_old_route_on_failed_consumer() {
         SignedArtifact::sign(
             ArtifactBundle {
                 manifest: ManifestV1 {
+                    verification: None,
                     api_version: "protrus/v1".into(),
                     kind: "module".into(),
                     id: ModuleId::parse(id).unwrap(),
@@ -1482,6 +1595,7 @@ async fn signed_worker_stream_component_reads_registered_host_service() {
     let signed = SignedArtifact::sign(
         ArtifactBundle {
             manifest: ManifestV1 {
+                verification: None,
                 api_version: "protrus/v1".into(),
                 kind: "module".into(),
                 id: ModuleId::parse("hello").unwrap(),
@@ -2099,6 +2213,7 @@ fn oci_fixture(with_postgres: bool) -> OciFixture {
     let profile = SignedArtifact::sign(
         ArtifactBundle {
             manifest: ManifestV1 {
+                verification: None,
                 api_version: "protrus/v1".into(),
                 kind: "gateway-profile".into(),
                 id: ModuleId::parse("gateway-profile").unwrap(),

@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 ed25519-dalek.workspace = true
+libc = "0.2"
 protrus-artifact = { path = "../protrus-artifact" }
 protrus-core = { path = "../protrus-core" }
 protrus-router = { path = "../protrus-router" }

@@ -80,6 +80,41 @@ rollback은 history의 artifact digest를 새 input으로 삼는 일반 update�
 generation id를 복원하려 하지 않고, 현재 policy 아래에서 dependency를 다시 resolve하고 gate를 다시
 수행한다.
 
+### 3.1 promotion gate ③ verification (사용자 결정 2026-11-05)
+
+Protean `VerificationGate`를 이식한다. module이 plan을 선언하면 후보 revision을 실제로 호출해 integration·다중
+요청·지연·메모리를 검사하고, 실패하면 `GATE_FAILED`(`gate=verification`, REST 422)로 그 revision을 거부한다. plan이
+없으면 아무것도 하지 않는다(Java no-op).
+
+- **plan 위치**: 서명된 `ManifestV1.verification`. 형태는 Java `VerificationPlan` 그대로다 —
+  `integration[{method, path, expectedStatus, bodyContains}]`, `loadPath`, `concurrency`, `requestsPerThread`(기본 10),
+  `maxAvgLatencyMs`, `maxHeapGrowthBytes`. 빠진 항목은 그 검사를 건너뛴다. plan이 없으면 직렬화하지 않아 기존 artifact
+  digest가 바뀌지 않는다. 서명된 manifest에 있으므로 승인·rollback·shared-lib rebind·reconcile 모두 같은 plan으로 검사한다.
+- **시점**: backend activate와 data plane 등록 **뒤**, route 교체 **앞**. 후보는 호출할 수 있지만 아직 외부 요청을 받지
+  않는다. 실패하면 일반 lifecycle 실패와 같이 후보를 내리고 옛 revision이 계속 서비스한다(옛 revision에 sticky 사유를
+  남긴다). 
+- **호출 경로**: host가 붙인 `CandidateProbe`가 data plane과 같은 dispatch(`dispatch_to_target`)로 `(module, revision)`을
+  직접 부른다. 세 `execution_mode` 모두 같다(async-wasm은 invocation registry, worker·OCI는 `WorkerHttpProxy`).
+  probe가 없는 배포에서 plan을 선언하면 Java의 port 미확정과 같은 `server port not resolved (verification needs a live
+  server environment)`로 거부한다.
+- **검사와 문구**: Java와 같다. integration은 순서대로 보내 status가 다르면 `integration failed: <M> <path> expected <E>
+  actual <A>`, body가 포함하지 않으면 `integration failed: <path> body does not contain '<s>'`. 부하는 `concurrency`개
+  thread가 `loadPath`에 GET을 `requestsPerThread`번씩 보내고, 60초 안에 끝나지 않으면 `multi-request load: timed out`,
+  2xx가 아니거나 호출이 실패한 것이 있으면 `multi-request load failed: non-2xx responses <n>/<total>`, 평균 지연이 넘으면
+  `latency failed: avg <a>ms > <m>ms`. 호출 자체가 실패한 integration은 `request failed: <path> - <reason>`.
+- **메모리**: 같은 필드를 host 프로세스 상주 메모리(RSS) 증가로 잰다. 문구는 Java `memory failed: heap growth <g>B >
+  <m>B` 그대로다. Linux는 `/proc/self/statm`의 현재 RSS, 그 밖의 Unix는 `getrusage`의 최대 RSS다. Java도 GC 잡음 때문에
+  정밀하지 않다고 하므로 넉넉한 값을 권장한다.
+
+**non-parity** (brain `knowledge/protrus/protean-differences` 레지스터에도 기록)
+
+| Java | Rust | 사용자 영향 | 검증 |
+| --- | --- | --- | --- |
+| plan은 deploy 입력 `verification` | 서명된 manifest `verification` | plan을 바꾸려면 artifact를 다시 서명한다. 승인·rollback·rebind에서도 같은 plan이 돈다 | `verification_plan_round_trips_and_is_absent_from_old_digests` |
+| 활성화 **뒤** `localhost:<port>`로 live 검사, 실패하면 undeploy(그동안 잘못된 revision이 서비스됨) | route 교체 **앞** 후보를 직접 호출, 실패해도 옛 revision이 계속 서비스 | 실패한 revision이 외부 요청을 받지 않는다 | `a_failing_verification_plan_keeps_the_old_revision_serving` |
+| probe는 server 전체로 가서 다른 module·`/platform`에도 닿는다 | probe는 후보 module에만 간다 | 다른 module의 route를 probe로 검사할 수 없다 | 같은 테스트 |
+| `maxHeapGrowthBytes`는 JVM heap | host RSS 증가 | 값의 의미가 프로세스 메모리다 | `memory_growth_over_the_limit_fails_verification` |
+
 ## 4. route registry
 
 각 route key는 `(normalized_method, normalized_path, host_constraint)`다. 등록 전 후보 target 전체에

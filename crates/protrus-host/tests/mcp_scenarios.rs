@@ -312,6 +312,7 @@ fn oci_setup(
     let profile = SignedArtifact::sign(
         ArtifactBundle {
             manifest: ManifestV1 {
+                verification: None,
                 api_version: "protrus/v1".into(),
                 kind: "gateway-profile".into(),
                 id: ModuleId::parse("gateway-profile").unwrap(),
@@ -564,6 +565,7 @@ fn deploy_arguments(spec: &ArtifactSpec, key: &SigningKey, idempotency_key: &str
     let signed = SignedArtifact::sign(
         ArtifactBundle {
             manifest: ManifestV1 {
+                verification: None,
                 api_version: "protrus/v1".into(),
                 kind: "module".into(),
                 id: module_id.clone(),

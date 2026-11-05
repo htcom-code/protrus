@@ -1324,6 +1324,7 @@ mod tests {
     fn verified_artifact_registration_binds_digest_module_and_revision() {
         let bundle = protrus_artifact::ArtifactBundle {
             manifest: protrus_artifact::ManifestV1 {
+                verification: None,
                 api_version: "v1".into(),
                 kind: "wasm".into(),
                 id: ModuleId::parse("hello").unwrap(),
@@ -1551,6 +1552,7 @@ mod tests {
             ComponentInvocationRegistry::with_database_capabilities(capabilities.clone());
         let bundle = protrus_artifact::ArtifactBundle {
             manifest: protrus_artifact::ManifestV1 {
+                verification: None,
                 api_version: "v1".into(),
                 kind: "wasm".into(),
                 id: module_id,

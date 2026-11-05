@@ -1,0 +1,16 @@
+// The Wasm counterpart of java_mcp's `acme-pricing` shared-lib jar (design 17 §4.4): a shared
+// lib is a component exporting an interface, and a module links it by importing that interface.
+package acme:pricing;
+
+interface discount {
+  apply: func(price: u32, pct: u32) -> u32;
+}
+
+world lib {
+  export discount;
+}
+
+world consumer {
+  include protrus:module/module@0.1.0;
+  import discount;
+}

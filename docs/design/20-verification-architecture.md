@@ -136,6 +136,7 @@ developer command. Shell scripts can wrap the command but do not become the only
 
 | `SCENARIO-configuration.md` | `configuration-mcp.json` | C3(approval)·C4(request-timeout, key가 live인지와 그 아래 요청 처리)·C5(metrics)·C6(strict-schema)·C7(mcp.session.enabled)·C8(debug gate)·C11(mcp.enabled)·C12·C13·C14(trace)·C33(서명 필수)·C34(protected-resource metadata) 통과 | C4의 timeout 발화는 component에 clock·sleep이 없어 단위 테스트로 대신한다. C1·C2·C9는 test/review gate 미이식, C17–C32는 P\*·JVM 전용·Docker |
 | `SCENARIO-config-reload.md` | `config-reload-mcp.json` | S1–S9·S11–S13·S15 통과(REST와 MCP가 같은 64개 key, LIVE 적용, restart key 보고, 원자 abort, trace·metrics live 전환) | **gap**: spawn key는 컨테이너를 띄우는 OCI host에서만 bound라(설계 30 D6), 이 시나리오의 async-wasm host에서는 `APPLIED_FUTURE` 대신 `REQUIRES_RESTART`다(S14). `worker.datasource.url`은 X다. trace가 꺼진 동안 metrics도 세지 않는 것은 Java `RequestTraceFilter`와 같다 |
+| `SCENARIO-shared-lib-module.md` | `shared-lib-mcp.json` | S1(push·list·같은 좌표 no-op·다른 bytes `STATE_CONFLICT`)·S3의 shared-lib 절반(manifest `dependencies`로 lib을 선언한 소비자 `price-only`, `p=80`)·S5(다른 bytes로 eager rebind `p=79`, 링크할 수 없는 교체는 bound generation에 sticky, 호환 교체로 다시 전진)·S6의 재시작 절반(같은 store로 host 재기동 → reconcile가 route와 lib binding 복원, store generation 1로 재게시)·cleanup 통과 | **gap**: `ModuleStatus`에 Java `boundGeneration`·`kind`·`exports`·`uses`·`boundLibraryGenerations`·`libraryGeneration`·`scope`가 없다(binding은 `dependencyGenerations`의 `shared-lib:<name>@<sha256>`). rebind는 새 revision이라 `version`이 오른다(설계 17 §4.4 non-parity). S2·S4·S3의 shared-module 절반·S6 isolation 절은 LIBRARY module이 P\*라 해당 없음(worker·OCI 링크는 host 테스트가 맡는다), S7은 DB scope·packing(P\*) |
 
 configuration처럼 launch 설정이 다른 항목은 manifest `runs`로 host를 run마다 따로 띄운다(각 run의 `config`가 bootstrap
 `config`에 더해진다).
@@ -145,6 +146,10 @@ container manifest는 runner가 operator처럼 미리 준비한 값을 쓴다: w
 container 사용자(65532)가 읽는 control secret, host artifact store에 게시한 서명된 gateway profile. `container` step은
 module의 최신 running container를 `docker inspect`하고(없으면 404), `kill_container`는 그것을 `docker kill`한다.
 실행: `PROTRUS_OCI_WORKER_IMAGE=<image> cargo test -p protrus-host --test mcp_scenarios java_mcp_container_scenario -- --ignored`.
+
+shared-lib manifest의 artifact `dependencies`는 서명된 manifest에 lib 이름을 넣고, MCP 인자의 `${component_base64:<name>}`은 그
+fixture component의 bytes(Base64)로 바뀐다(client가 `deploy_shared_lib`에 보내는 것과 같다). `restart_host` step은 host 프로세스를
+죽이고 같은 bootstrap(같은 `state_root`)으로 다시 띄운다. reconcile을 기다리는 뒤 step은 `until_ms`를 쓴다.
 
 worker manifest는 `${sockets}`(macOS Unix socket 경로 길이 때문에 `/tmp` 아래 짧은 경로)와 `${worker_program}`
 (`protrus-worker` 바이너리)를 runner가 채운다. `kill_worker` step은 module의 control socket

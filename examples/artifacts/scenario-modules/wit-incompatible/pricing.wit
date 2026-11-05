@@ -1,0 +1,10 @@
+// The same interface name with a changed signature: a lib replacement modules cannot link.
+package acme:pricing;
+
+interface discount {
+  apply: func(price: u64, pct: u64) -> u64;
+}
+
+world lib {
+  export discount;
+}

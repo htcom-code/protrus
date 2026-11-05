@@ -79,13 +79,19 @@ outside the config router, so `/platform/modules`, `/platform/config` and `/plat
   (§3), so the layer skips the trace for that response and only feeds metrics. Every other response is recorded by
   the layer.
 - **Switches.** `trace.enabled` gates both recorders; `trace.metrics.enabled` gates aggregation (design 30).
+- **상관 id(correlation id).** Java `CorrelationIdFilter`는 `protrus_web::with_correlation_id`다. host 바이너리가
+  HTTP로 서빙하는 application의 맨 바깥에 씌운다(stdio MCP는 servlet filter를 거치지 않으므로 제외). 공백이 아닌
+  `X-Request-Id`는 trim해서 그대로 쓰고, 없거나 공백이면 UUID를 만든다. 이 값을 응답 `X-Request-Id`로 돌려주고,
+  요청 헤더에 다시 넣어 trace의 `traceId`와 module dispatch가 같은 값을 보게 한다. 또 request 범위(task-local,
+  Java MDC)로 두어 그 요청이 만드는 모든 RFC 9457 problem(REST 본문, MCP tool `_meta`, JSON-RPC `error.data`,
+  MCP transport problem)에 `traceId`를 넣는다. problem에 이미 `traceId`가 있으면 덮어쓰지 않는다(`ProblemDetail.toJson`).
+  검증: `the_correlation_id_reaches_the_response_problems_and_traces`.
 
 Non-parity, with the user impact:
 
 | difference | impact | condition to close |
 | --- | --- | --- |
 | `pattern` of a platform route is axum's template (`/platform/modules/{module_id}`), not Spring's (`{id}`) | a Console filtering on the literal pattern string sees a different placeholder name | rename the path parameters when the REST routes are next audited |
-| `traceId` is the trimmed `X-Request-Id` header, or `null`. Java's `CorrelationIdFilter` generates a UUID when it is missing and echoes it in the response | requests without the header have no trace id | port `CorrelationIdFilter` as its own layer |
 | `error` is the runtime phase for component requests and `null` otherwise; Rust handlers do not throw, so there is no exception class name | a 5xx from a handler has `error: null`, as a Java 5xx without an exception does | none |
 | latency of a component request is measured around the invocation, not around the whole request | excludes request body buffering | none while the invocation records the phase |
 | the trace surface is mounted whatever `admin.enabled` says | the key is not yet honored for any `/platform` route | wire `admin.enabled` for the whole REST surface |

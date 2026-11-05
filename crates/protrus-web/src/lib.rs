@@ -1024,7 +1024,7 @@ async fn mcp_post(
         state.mcp.end_request(key);
         return response;
     }
-    tokio::spawn(async move {
+    tokio::spawn(in_current_trace(async move {
         let response = mcp_respond(state.clone(), surfaces, headers, message, progress).await;
         state.mcp.end_request(key);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -1034,7 +1034,7 @@ async fn mcp_post(
         if let Some(body) = body {
             let _ = sender.send(body);
         }
-    });
+    }));
     let mut receiver = receiver;
     let stream = async_stream::stream! {
         while let Some(payload) = receiver.recv().await {
@@ -1463,11 +1463,7 @@ fn mcp_session_problem(session_id: &str, status: StatusCode) -> Response {
         "code": "UNKNOWN_SESSION",
         "detail": format!("unknown MCP session: {session_id}")
     });
-    Response::builder()
-        .status(status)
-        .header("content-type", "application/problem+json")
-        .body(Body::from(body.to_string()))
-        .expect("static MCP session problem response is valid")
+    problem_response(status, body)
 }
 
 fn mcp_problem(version: &str) -> Response {
@@ -1478,11 +1474,7 @@ fn mcp_problem(version: &str) -> Response {
         "code": "UNSUPPORTED_PROTOCOL_VERSION",
         "detail": format!("unsupported MCP-Protocol-Version: {version}")
     });
-    Response::builder()
-        .status(StatusCode::BAD_REQUEST)
-        .header("content-type", "application/problem+json")
-        .body(Body::from(body.to_string()))
-        .expect("static MCP problem response is valid")
+    problem_response(StatusCode::BAD_REQUEST, body)
 }
 
 fn mcp_config_tools() -> [Value; 3] {
@@ -1700,7 +1692,7 @@ fn mcp_tool_problem(code: &str, detail: &str, extensions: Value) -> Value {
     json!({
         "content": [{"type": "text", "text": format!("[{code}] {detail}")}],
         "isError": true,
-        "_meta": {MCP_PROBLEM_META_KEY: problem}
+        "_meta": {MCP_PROBLEM_META_KEY: with_trace_id(problem)}
     })
 }
 
@@ -1734,12 +1726,12 @@ fn mcp_protocol_problem(id: Value, code: &str, detail: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {
         "code": rpc_code.unwrap_or(-32603),
         "message": format!("[{code}] {detail}"),
-        "data": {
+        "data": with_trace_id(json!({
             "type": format!("urn:protean:error:{}", code.to_ascii_lowercase().replace('_', "-")),
             "title": title,
             "detail": detail,
             "code": code
-        }
+        }))
     }})
 }
 
@@ -2998,6 +2990,67 @@ struct ModuleTraceAttribution {
     pattern: String,
 }
 
+/// The correlation header: Java's `CorrelationIdFilter.HEADER`.
+pub const REQUEST_ID_HEADER: &str = "x-request-id";
+
+tokio::task_local! {
+    /// The request's correlation id while its handler runs: Java's MDC `traceId`.
+    static TRACE_ID: String;
+}
+
+/// The correlation id of the request being handled, if [`with_correlation_id`] wraps it.
+pub fn current_trace_id() -> Option<String> {
+    TRACE_ID.try_with(String::clone).ok()
+}
+
+/// Runs `future` under the current request's correlation id, for work a handler moves to
+/// another task.
+fn in_current_trace<F: std::future::Future>(
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let trace_id = current_trace_id();
+    async move {
+        match trace_id {
+            Some(trace_id) => TRACE_ID.scope(trace_id, future).await,
+            None => future.await,
+        }
+    }
+}
+
+/// Java's `CorrelationIdFilter`: a non-blank `X-Request-Id` is carried through trimmed, otherwise a
+/// UUID is generated. The id is echoed on the response, put back on the request for the layers
+/// and handlers inside (request traces, module dispatch), and added as `traceId` to every
+/// RFC 9457 problem the request produces. Wrap the whole HTTP application with it, outermost.
+pub fn with_correlation_id(router: Router) -> Router {
+    router.layer(axum::middleware::from_fn(
+        |mut request: Request, next: axum::middleware::Next| async move {
+            let trace_id = request
+                .headers()
+                .get(REQUEST_ID_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let value = axum::http::HeaderValue::from_str(&trace_id)
+                .expect("a trimmed header value or a UUID is a valid header value");
+            request.headers_mut().insert(REQUEST_ID_HEADER, value.clone());
+            let mut response = TRACE_ID.scope(trace_id, next.run(request)).await;
+            response.headers_mut().insert(REQUEST_ID_HEADER, value);
+            response
+        },
+    ))
+}
+
+/// Adds the request's correlation id to a problem unless it already names one, as Java's
+/// `ProblemDetail.toJson` does.
+fn with_trace_id(mut problem: Value) -> Value {
+    if let (Some(object), Some(trace_id)) = (problem.as_object_mut(), current_trace_id()) {
+        object.entry("traceId").or_insert(Value::String(trace_id));
+    }
+    problem
+}
+
 /// Records every request into `traces` and `metrics` as Java's `RequestTraceFilter` does, except
 /// the trace surface itself (`/platform/traces*`) so the Console does not observe its own polling.
 /// Recording follows the live `trace.enabled` switch; aggregation follows `trace.metrics.enabled`.
@@ -3961,7 +4014,7 @@ fn problem_response(status: StatusCode, body: Value) -> Response {
     Response::builder()
         .status(status)
         .header("content-type", "application/problem+json")
-        .body(Body::from(body.to_string()))
+        .body(Body::from(with_trace_id(body).to_string()))
         .expect("problem response is valid")
 }
 
@@ -5874,6 +5927,83 @@ mod tests {
         hub.set_summary_window_ms(5_000);
         let (third, _) = hub.subscribe();
         assert_eq!(third[4].data["windowMs"], 5_000);
+    }
+    #[tokio::test]
+    async fn the_correlation_id_reaches_the_response_problems_and_traces() {
+        let hub = Arc::new(ConsoleStreamHub::start(
+            Arc::new(TraceStore::new(8)),
+            Arc::new(TraceMetrics::new(4, 8)),
+            Arc::new(Source),
+            || 10_000,
+            ConsoleStreamSettings::default(),
+        ));
+        let app = with_correlation_id(with_trace_surface(
+            router_with_mcp(Arc::new(Source), true),
+            hub.clone(),
+        ));
+        let read = |response: Response| async move {
+            let id = response.headers()[REQUEST_ID_HEADER].to_str().unwrap().to_owned();
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (id, serde_json::from_slice::<Value>(&body).unwrap())
+        };
+
+        // A supplied id is carried through trimmed, echoed, and added to the REST problem.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/platform/modules/missing")
+                    .header(REQUEST_ID_HEADER, " req-9 ")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let (id, problem) = read(response).await;
+        assert_eq!((id.as_str(), &problem["traceId"]), ("req-9", &json!("req-9")));
+
+        // Without one (or with a blank one) a UUID is generated and used the same way everywhere.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/platform/modules/gated/approve?approver=reviewer")
+                    .header(REQUEST_ID_HEADER, "  ")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (generated, problem) = read(response).await;
+        assert!(uuid::Uuid::parse_str(&generated).is_ok(), "{generated}");
+        assert_eq!(problem["traceId"], json!(generated));
+        let traces = hub.traces().after(0);
+        assert_eq!(
+            traces.iter().map(|trace| trace.trace_id.as_deref()).collect::<Vec<_>>(),
+            [Some("req-9"), Some(generated.as_str())]
+        );
+
+        // MCP problems carry it too: a tool error's `_meta` problem and a protocol error's data.
+        let mcp = |body: Value| {
+            Request::post("/platform/mcp")
+                .header("content-type", "application/json")
+                .header(REQUEST_ID_HEADER, "mcp-1")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "protean.approve_module", "arguments": {"id": "gated", "approver": "reviewer"}
+        }});
+        let (_, tool) = read(app.clone().oneshot(mcp(call)).await.unwrap()).await;
+        assert_eq!(tool["result"]["_meta"][MCP_PROBLEM_META_KEY]["traceId"], "mcp-1");
+        let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "protean.get_module", "arguments": {}
+        }});
+        let (_, protocol) = read(app.clone().oneshot(mcp(call)).await.unwrap()).await;
+        assert_eq!(protocol["error"]["data"]["code"], "INVALID_ARGUMENT");
+        assert_eq!(protocol["error"]["data"]["traceId"], "mcp-1");
+
+        // A problem built outside a correlated request names no trace.
+        assert!(with_trace_id(json!({"code": "X"})).get("traceId").is_none());
     }
     #[tokio::test]
     async fn trace_surface_records_requests_but_not_itself() {

@@ -377,7 +377,7 @@ async fn serve(
         return serve_stdio(application, listen_address).await;
     }
     let listener = bind(listen_address).await?;
-    axum::serve(listener, application)
+    axum::serve(listener, protrus_web::with_correlation_id(application))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
@@ -402,7 +402,9 @@ async fn serve_stdio(
     listen_address: SocketAddr,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let listener = bind(listen_address).await?;
-    let http_application = application.clone();
+    // Only HTTP requests carry X-Request-Id: Java's CorrelationIdFilter is a servlet filter, which
+    // the stdio transport does not pass through.
+    let http_application = protrus_web::with_correlation_id(application.clone());
     let http_server = tokio::spawn(async move { axum::serve(listener, http_application).await });
     let (sender, mut receiver) = tokio::sync::mpsc::channel::<String>(8);
     tokio::task::spawn_blocking(move || {

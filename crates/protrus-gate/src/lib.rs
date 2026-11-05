@@ -266,6 +266,9 @@ pub trait SharedLibCatalog: Send + Sync {
     /// The generation of the lib `name` as stored now, which a deploy binds to, as Protean
     /// compiles every module against the store's current generation. `None` if not stored.
     fn current(&self, name: &str) -> Option<protrus_core::GenerationId>;
+    /// The store's generation id now (0 before anything is published), which Protean reports as
+    /// the `boundGeneration` of each module (re)compiled against it.
+    fn generation(&self) -> u64;
 }
 
 pub struct DeploymentService<S: ModuleStore, B: RuntimeBackend> {
@@ -289,6 +292,9 @@ pub struct DeploymentService<S: ModuleStore, B: RuntimeBackend> {
     /// When this host process started serving, reported as the `main` runtime's uptime.
     started_epoch_ms: u64,
     change_listeners: Mutex<Vec<ModuleChangeListener>>,
+    /// The shared-lib store generation each module's serving revision was activated against
+    /// (Protean `RuntimeCompiler.boundGeneration`): in memory, re-learned by reconcile.
+    shared_lib_generations: Mutex<BTreeMap<ModuleId, u64>>,
 }
 
 impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
@@ -363,6 +369,7 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
             approval_required: AtomicBool::new(false),
             started_epoch_ms: protrus_core::epoch_millis_now(),
             change_listeners: Mutex::new(vec![]),
+            shared_lib_generations: Mutex::new(BTreeMap::new()),
         }
     }
     pub fn approval_required(&self) -> bool {
@@ -452,6 +459,19 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
             return None;
         }
         self.backend.runtime_id(record)
+    }
+    /// Protean `ModulePlatform.boundGeneration`: the shared-lib store generation the serving
+    /// revision was activated against, or `None` when the module is not serving or this
+    /// deployment links no shared libs. A sticky rebind leaves the earlier generation, as Plan B.
+    pub fn bound_shared_lib_generation(&self, record: &ModuleRecord) -> Option<u64> {
+        if record.observed_state != protrus_core::ObservedState::Active {
+            return None;
+        }
+        self.shared_lib_generations
+            .lock()
+            .expect("shared-lib generation lock is not poisoned")
+            .get(&record.module_id)
+            .copied()
     }
     /// Protean's isolation mode for this service's modules (`in-process`, `worker`, `container`).
     pub fn isolation_mode(&self) -> &'static str {
@@ -1006,6 +1026,12 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
         let mut active = preparing;
         active.observed_state = ObservedState::Active;
         active.sticky_reason = None;
+        if let Some(catalog) = &self.shared_libs {
+            self.shared_lib_generations
+                .lock()
+                .expect("shared-lib generation lock is not poisoned")
+                .insert(active.module_id.clone(), catalog.generation());
+        }
         active.observed_binding = Some(ObservedBinding {
             artifact_digest: active.artifact_digest.clone(),
             dependency_generations: active.dependency_generations.clone(),

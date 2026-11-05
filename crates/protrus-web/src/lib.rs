@@ -88,6 +88,9 @@ impl TryFrom<DeployInput> for protrus_gate::DeployRequest {
 pub trait ModuleStatusSource: Send + Sync {
     fn module(&self, id: &ModuleId) -> Result<Option<ModuleRecord>, String>;
     fn runtime_id(&self, _record: &ModuleRecord) -> Option<String> { None }
+    /// Protean `ModuleStatus.boundGeneration`: the shared-lib generation the serving revision is
+    /// bound to, or `None` when it is not serving or nothing links shared libs.
+    fn bound_generation(&self, _record: &ModuleRecord) -> Option<u64> { None }
     /// Protean's isolation mode for these modules, reported as `ModuleStatus.mode`.
     fn isolation_mode(&self) -> &'static str { protrus_core::IN_PROCESS_MODE }
     /// Protean `ModulePlatform.runtimes()`, behind `GET /platform/runtimes` and `list_runtimes`.
@@ -396,6 +399,9 @@ impl<S: ModuleStatusSource> ModuleStatusSource for ControlPlane<S> {
     fn runtime_id(&self, record: &ModuleRecord) -> Option<String> {
         self.status.runtime_id(record)
     }
+    fn bound_generation(&self, record: &ModuleRecord) -> Option<u64> {
+        self.status.bound_generation(record)
+    }
     fn isolation_mode(&self) -> &'static str {
         self.status.isolation_mode()
     }
@@ -414,6 +420,9 @@ where
     }
     fn runtime_id(&self, record: &ModuleRecord) -> Option<String> {
         DeploymentService::runtime_id(self, record)
+    }
+    fn bound_generation(&self, record: &ModuleRecord) -> Option<u64> {
+        self.bound_shared_lib_generation(record)
     }
     fn isolation_mode(&self) -> &'static str {
         DeploymentService::isolation_mode(self)
@@ -1763,6 +1772,12 @@ fn mcp_module_status_schema() -> Value {
             "mode": {"type": "string"},
             "needsSharedBeans": {"type": "boolean"},
             "bridgedInterfaces": {"type": "array", "items": {"type": "string"}},
+            "boundGeneration": {"type": ["integer", "null"]},
+            "kind": {"type": "string", "description": "NORMAL | LIBRARY"},
+            "exports": {"type": ["array"], "items": {"type": "string"}},
+            "uses": {"type": ["array"], "items": {"type": "string"}},
+            "boundLibraryGenerations": {"type": ["array"], "items": {"type": "integer"}},
+            "libraryGeneration": {"type": ["integer", "null"]},
             "runtimeId": {"type": ["string", "null"]},
             "observedState": {"type": "string"},
             "artifactDigest": {"type": "string"},
@@ -3157,6 +3172,15 @@ pub struct ModuleStatus {
     pub mode: &'static str,
     pub needs_shared_beans: bool,
     pub bridged_interfaces: Vec<String>,
+    /// Protean's shared-lib parent-tier generation; here the shared-lib store generation.
+    pub bound_generation: Option<u64>,
+    /// Protean `ModuleKind`. LIBRARY modules are not ported (design 30 P*), so always `NORMAL`.
+    pub kind: &'static str,
+    pub exports: Vec<String>,
+    pub uses: Vec<String>,
+    pub bound_library_generations: Vec<u64>,
+    pub library_generation: Option<u64>,
+    pub scope: Option<String>,
     pub runtime_id: Option<String>,
     pub observed_state: protrus_core::ObservedState,
     pub artifact_digest: String,
@@ -3459,7 +3483,12 @@ pub fn console_initial_events(
     ]
 }
 impl ModuleStatus {
-    fn from_record(record: ModuleRecord, runtime_id: Option<String>, mode: &'static str) -> Self {
+    fn from_record(
+        record: ModuleRecord,
+        runtime_id: Option<String>,
+        bound_generation: Option<u64>,
+        mode: &'static str,
+    ) -> Self {
         let desired_state = match record.desired_state {
             protrus_core::DesiredState::Inactive => "INACTIVE",
             protrus_core::DesiredState::PendingApproval => "PENDING_APPROVAL",
@@ -3474,6 +3503,13 @@ impl ModuleStatus {
             mode,
             needs_shared_beans: false,
             bridged_interfaces: vec![],
+            bound_generation,
+            kind: "NORMAL",
+            exports: vec![],
+            uses: vec![],
+            bound_library_generations: vec![],
+            library_generation: None,
+            scope: record.scope.clone(),
             runtime_id: if record.observed_state == protrus_core::ObservedState::Active {
                 runtime_id
             } else {
@@ -3489,7 +3525,8 @@ impl ModuleStatus {
 
 fn module_status(source: &dyn ModuleStatusSource, record: ModuleRecord) -> ModuleStatus {
     let runtime_id = source.runtime_id(&record);
-    ModuleStatus::from_record(record, runtime_id, source.isolation_mode())
+    let bound_generation = source.bound_generation(&record);
+    ModuleStatus::from_record(record, runtime_id, bound_generation, source.isolation_mode())
 }
 
 async fn modules(
@@ -5828,6 +5865,7 @@ mod tests {
                 .module(&ModuleId::parse("hello").unwrap())
                 .unwrap()
                 .unwrap(),
+            None,
             None,
             protrus_core::IN_PROCESS_MODE,
         )];

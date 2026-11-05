@@ -5,8 +5,8 @@
 //! `guest_debug` and carries a [`SessionHandler`], which applies the session's breakpoints to the
 //! request's store and, at a stop, snapshots the frames and locals and waits for a resume command.
 
-use protrus_core::ModuleRecord;
-use serde::Serialize;
+use protrus_core::{ModuleId, Revision};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -81,6 +81,286 @@ impl DebugStop {
                 _ => format!("{}+{:#x}", frame.function, frame.offset),
             })
             .unwrap_or_default()
+    }
+}
+
+/// A stop as a worker reports it to the host (design 17 §5.4): the frames with their locals.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DebugStopWire {
+    pub seq: u64,
+    pub module_id: String,
+    pub revision: u64,
+    pub frames: Vec<DebugFrameWire>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DebugFrameWire {
+    pub index: usize,
+    pub module: Option<String>,
+    pub function: String,
+    pub offset: u32,
+    pub file: Option<String>,
+    pub line: Option<u32>,
+    pub locals: Vec<String>,
+}
+
+impl From<&DebugStop> for DebugStopWire {
+    fn from(stop: &DebugStop) -> Self {
+        Self {
+            seq: stop.seq,
+            module_id: stop.module_id.clone(),
+            revision: stop.revision,
+            frames: stop
+                .frames
+                .iter()
+                .map(|frame| DebugFrameWire {
+                    index: frame.index,
+                    module: frame.module.clone(),
+                    function: frame.function.clone(),
+                    offset: frame.offset,
+                    file: frame.file.clone(),
+                    line: frame.line,
+                    locals: frame.locals.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<DebugStopWire> for DebugStop {
+    fn from(wire: DebugStopWire) -> Self {
+        Self {
+            seq: wire.seq,
+            module_id: wire.module_id,
+            revision: wire.revision,
+            frames: wire
+                .frames
+                .into_iter()
+                .map(|frame| DebugFrame {
+                    index: frame.index,
+                    module: frame.module,
+                    function: frame.function,
+                    offset: frame.offset,
+                    file: frame.file,
+                    line: frame.line,
+                    locals: frame.locals,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// [`BreakpointSpec`] as a worker command carries it: exactly one of `line` (with `file`),
+/// `function` or `offset`, as the `debug.set_breakpoint` arguments give it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BreakpointWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
+}
+
+impl From<&BreakpointSpec> for BreakpointWire {
+    fn from(spec: &BreakpointSpec) -> Self {
+        let mut wire = Self {
+            file: None,
+            line: None,
+            function: None,
+            module: None,
+            offset: None,
+        };
+        match spec {
+            BreakpointSpec::Line { file, line } => {
+                wire.file = Some(file.clone());
+                wire.line = Some(*line);
+            }
+            BreakpointSpec::Function(function) => wire.function = Some(function.clone()),
+            BreakpointSpec::Offset { module, offset } => {
+                wire.module = module.clone();
+                wire.offset = Some(*offset);
+            }
+        }
+        wire
+    }
+}
+
+impl TryFrom<BreakpointWire> for BreakpointSpec {
+    type Error = String;
+
+    fn try_from(wire: BreakpointWire) -> Result<Self, String> {
+        match (wire.line, wire.file, wire.function, wire.offset) {
+            (Some(line), Some(file), _, _) => Ok(Self::Line { file, line }),
+            (None, _, Some(function), _) => Ok(Self::Function(function)),
+            (None, _, None, Some(offset)) => Ok(Self::Offset {
+                module: wire.module,
+                offset,
+            }),
+            _ => Err("breakpoint needs file+line, function or offset".into()),
+        }
+    }
+}
+
+impl Resume {
+    /// The command word of a worker resume: `continue`, `over`, `into` or `out`.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Continue => "continue",
+            Self::Step(StepDepth::Over) => "over",
+            Self::Step(StepDepth::Into) => "into",
+            Self::Step(StepDepth::Out) => "out",
+        }
+    }
+
+    pub fn from_word(word: &str) -> Option<Self> {
+        Some(match word {
+            "continue" => Self::Continue,
+            "over" => Self::Step(StepDepth::Over),
+            "into" => Self::Step(StepDepth::Into),
+            "out" => Self::Step(StepDepth::Out),
+            _ => return None,
+        })
+    }
+}
+
+/// A debug command the host sends a worker over its debug channel (design 17 §5.4). The worker
+/// runs it on its own [`DebugSessions`] with [`serve_worker_debug`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum WorkerDebugCommand {
+    Launch { module_id: String, idle_timeout_ms: u64 },
+    SetBreakpoint { session_id: String, breakpoint: BreakpointWire },
+    Resume { session_id: String, resume: String },
+    AwaitStop { session_id: String, timeout_ms: u64 },
+    Current { session_id: String },
+    Status { session_id: String },
+    Terminate { session_id: String },
+}
+
+/// A worker's answer to a [`WorkerDebugCommand`]; only the fields of that command are set.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WorkerDebugReply {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// `launch` on a module that already has a session: that session's id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_session_id: Option<String>,
+    /// The worker has no session of that id.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resumed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop: Option<DebugStopWire>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_stop: Option<String>,
+}
+
+/// Runs `command` on a worker's sessions.
+pub async fn serve_worker_debug(
+    sessions: &DebugSessions,
+    command: WorkerDebugCommand,
+) -> WorkerDebugReply {
+    let missing = WorkerDebugReply {
+        missing: true,
+        ..WorkerDebugReply::default()
+    };
+    let stop = |stop: Option<Arc<DebugStop>>| WorkerDebugReply {
+        stop: stop.as_deref().map(DebugStopWire::from),
+        ..WorkerDebugReply::default()
+    };
+    match command {
+        WorkerDebugCommand::Launch {
+            module_id,
+            idle_timeout_ms,
+        } => {
+            sessions.set_idle_timeout(Duration::from_millis(idle_timeout_ms));
+            match sessions.launch(&module_id) {
+                Ok(session) => WorkerDebugReply {
+                    session_id: Some(session.id.clone()),
+                    ..WorkerDebugReply::default()
+                },
+                Err(open) => WorkerDebugReply {
+                    open_session_id: Some(open),
+                    ..WorkerDebugReply::default()
+                },
+            }
+        }
+        WorkerDebugCommand::SetBreakpoint {
+            session_id,
+            breakpoint,
+        } => {
+            let Some(session) = sessions.get(&session_id) else {
+                return missing;
+            };
+            match BreakpointSpec::try_from(breakpoint) {
+                Ok(spec) => {
+                    session.set_breakpoint(spec);
+                    WorkerDebugReply::default()
+                }
+                Err(error) => WorkerDebugReply {
+                    error: Some(error),
+                    ..WorkerDebugReply::default()
+                },
+            }
+        }
+        WorkerDebugCommand::Resume { session_id, resume } => {
+            let Some(session) = sessions.get(&session_id) else {
+                return missing;
+            };
+            match Resume::from_word(&resume) {
+                Some(resume) => WorkerDebugReply {
+                    resumed: Some(session.resume(resume)),
+                    ..WorkerDebugReply::default()
+                },
+                None => WorkerDebugReply {
+                    error: Some(format!("unknown resume: {resume}")),
+                    ..WorkerDebugReply::default()
+                },
+            }
+        }
+        WorkerDebugCommand::AwaitStop {
+            session_id,
+            timeout_ms,
+        } => match sessions.get(&session_id) {
+            Some(session) => stop(session.await_stop(Duration::from_millis(timeout_ms)).await),
+            None => missing,
+        },
+        WorkerDebugCommand::Current { session_id } => match sessions.get(&session_id) {
+            Some(session) => stop(session.current()),
+            None => missing,
+        },
+        WorkerDebugCommand::Status { session_id } => match sessions.get(&session_id) {
+            Some(session) => WorkerDebugReply {
+                idle_ms: Some(session.idle().as_millis().try_into().unwrap_or(u64::MAX)),
+                paused: Some(session.paused()),
+                last_stop: session.last_stop().map(|stop| stop.location()),
+                ..WorkerDebugReply::default()
+            },
+            None => missing,
+        },
+        WorkerDebugCommand::Terminate { session_id } => {
+            if sessions.terminate(&session_id) {
+                WorkerDebugReply::default()
+            } else {
+                missing
+            }
+        }
     }
 }
 
@@ -643,14 +923,15 @@ impl<T> Clone for SessionHandler<T> {
 impl<T> SessionHandler<T> {
     pub(crate) fn new(
         session: Arc<DebugSession>,
-        record: &ModuleRecord,
+        module_id: &ModuleId,
+        revision: &Revision,
         idle_timeout: Duration,
         clock: PauseClock,
     ) -> Self {
         Self {
             session,
-            module_id: record.module_id.to_string(),
-            revision: record.revision.0,
+            module_id: module_id.to_string(),
+            revision: revision.0,
             idle_timeout,
             clock,
             plan: Arc::new(Mutex::new(None)),

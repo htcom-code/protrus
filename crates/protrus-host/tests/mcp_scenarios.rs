@@ -801,6 +801,8 @@ fn run(manifest: &str) {
         let (mut host, mut address) = spawn_host(&config_path);
 
         let mut session: Option<String> = None;
+        // Requests a step left running (`"background": <name>`), joined by `await_background`.
+        let mut background: BTreeMap<String, thread::JoinHandle<Observed>> = BTreeMap::new();
         // The runner's placeholders also reach step actions and expectations (e.g. `${network_b}`).
         let substitute = |value: &Value| -> Value {
             let mut text = value.to_string();
@@ -868,6 +870,12 @@ fn run(manifest: &str) {
                 } else if let Some(module) = action["kill_container"].as_str() {
                     kill_container(module);
                     Observed::default()
+                } else if let Some(name) = action["await_background"].as_str() {
+                    background
+                        .remove(name)
+                        .unwrap_or_else(|| panic!("no background request {name}"))
+                        .join()
+                        .expect("the background request completes")
                 } else if let Some(millis) = action["wait_ms"].as_u64() {
                     thread::sleep(Duration::from_millis(millis));
                     Observed::default()
@@ -894,14 +902,23 @@ fn run(manifest: &str) {
                                 .expect("a session from an earlier initialize"),
                         ));
                     }
-                    http(
-                        address,
-                        method,
-                        action["path"].as_str().unwrap(),
-                        &headers,
-                        action["body"].as_str().unwrap_or("").as_bytes(),
-                        action["headers_only"].as_bool() == Some(true),
-                    )
+                    let path = action["path"].as_str().unwrap().to_owned();
+                    let body = action["body"].as_str().unwrap_or("").as_bytes().to_vec();
+                    let headers_only = action["headers_only"].as_bool() == Some(true);
+                    match action["background"].as_str() {
+                        // A request a later step expects to block (e.g. at a breakpoint).
+                        Some(name) => {
+                            let method = method.to_owned();
+                            background.insert(
+                                name.to_owned(),
+                                thread::spawn(move || {
+                                    http(address, &method, &path, &headers, &body, headers_only)
+                                }),
+                            );
+                            Observed::default()
+                        }
+                        None => http(address, method, &path, &headers, &body, headers_only),
+                    }
                 } else {
                     panic!("step {index} ({}) has no known action: {action}", step.id);
                 }

@@ -17,7 +17,7 @@ use super::{
 use axum::Router;
 use protrus_observe::{GuestTrap, TrapStore};
 use protrus_runtime_wasm::debug_session::{
-    BreakpointSpec, DebugSession, DebugSessions, DebugStop, Resume, StepDepth,
+    BreakpointSpec, DebugSessions, DebugStop, Resume, StepDepth,
 };
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -37,11 +37,146 @@ pub(super) const MCP_DEBUG_TOOLS: [&str; 10] = [
     "debug.traps",
 ];
 
+/// A boxed future of a [`DebugBackend`] operation.
+pub type DebugFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// A session as `debug.list_sessions` lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebugSessionSummary {
+    pub session_id: String,
+    pub module_id: String,
+    pub idle_ms: u64,
+    pub paused: bool,
+    pub last_stop: Option<String>,
+}
+
+/// Where interactive sessions run: in the host's own invocations (§5.3), or in a module's
+/// worker, relayed over its debug channel (§5.4). Every `Err` is the tool error the client sees.
+pub trait DebugBackend: Send + Sync {
+    /// Whether the session exists; checked before the tool's other arguments, as Java's
+    /// `Base.require` is.
+    fn has_session(&self, session_id: &str) -> bool;
+    /// Opens a session on `module_id`; `Err` names the session already open on it.
+    fn launch<'a>(&'a self, module_id: &'a str) -> DebugFuture<'a, Result<String, String>>;
+    fn list(&self) -> DebugFuture<'_, Vec<DebugSessionSummary>>;
+    fn set_breakpoint<'a>(
+        &'a self,
+        session_id: &'a str,
+        spec: BreakpointSpec,
+    ) -> DebugFuture<'a, Result<(), String>>;
+    /// `Ok(false)` when nothing is stopped.
+    fn resume<'a>(
+        &'a self,
+        session_id: &'a str,
+        resume: Resume,
+    ) -> DebugFuture<'a, Result<bool, String>>;
+    fn await_stop<'a>(
+        &'a self,
+        session_id: &'a str,
+        timeout: Duration,
+    ) -> DebugFuture<'a, Result<Option<Arc<DebugStop>>, String>>;
+    fn current<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> DebugFuture<'a, Result<Option<Arc<DebugStop>>, String>>;
+    fn terminate<'a>(&'a self, session_id: &'a str) -> DebugFuture<'a, ()>;
+}
+
+/// The tool error for an unknown session.
+pub fn no_debug_session(session_id: &str) -> String {
+    format!("no debug session: {session_id}")
+}
+
+/// The tool error for a launch on a module that has a session.
+pub fn debug_session_already_open(module_id: &str, open: &str) -> String {
+    format!("module {module_id} already has debug session {open}")
+}
+
+impl DebugBackend for DebugSessions {
+    fn has_session(&self, session_id: &str) -> bool {
+        self.get(session_id).is_some()
+    }
+
+    fn launch<'a>(&'a self, module_id: &'a str) -> DebugFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            DebugSessions::launch(self, module_id)
+                .map(|session| session.id.clone())
+                .map_err(|open| debug_session_already_open(module_id, &open))
+        })
+    }
+
+    fn list(&self) -> DebugFuture<'_, Vec<DebugSessionSummary>> {
+        Box::pin(async move {
+            DebugSessions::list(self)
+                .into_iter()
+                .map(|session| DebugSessionSummary {
+                    session_id: session.id.clone(),
+                    module_id: session.module_id.clone(),
+                    idle_ms: session.idle().as_millis().try_into().unwrap_or(u64::MAX),
+                    paused: session.paused(),
+                    last_stop: session.last_stop().map(|stop| stop.location()),
+                })
+                .collect()
+        })
+    }
+
+    fn set_breakpoint<'a>(
+        &'a self,
+        session_id: &'a str,
+        spec: BreakpointSpec,
+    ) -> DebugFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let session = self.get(session_id).ok_or_else(|| no_debug_session(session_id))?;
+            session.set_breakpoint(spec);
+            Ok(())
+        })
+    }
+
+    fn resume<'a>(
+        &'a self,
+        session_id: &'a str,
+        resume: Resume,
+    ) -> DebugFuture<'a, Result<bool, String>> {
+        Box::pin(async move {
+            let session = self.get(session_id).ok_or_else(|| no_debug_session(session_id))?;
+            Ok(session.resume(resume))
+        })
+    }
+
+    fn await_stop<'a>(
+        &'a self,
+        session_id: &'a str,
+        timeout: Duration,
+    ) -> DebugFuture<'a, Result<Option<Arc<DebugStop>>, String>> {
+        Box::pin(async move {
+            let session = self.get(session_id).ok_or_else(|| no_debug_session(session_id))?;
+            Ok(session.await_stop(timeout).await)
+        })
+    }
+
+    fn current<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> DebugFuture<'a, Result<Option<Arc<DebugStop>>, String>> {
+        Box::pin(async move {
+            let session = self.get(session_id).ok_or_else(|| no_debug_session(session_id))?;
+            Ok(session.current())
+        })
+    }
+
+    fn terminate<'a>(&'a self, session_id: &'a str) -> DebugFuture<'a, ()> {
+        Box::pin(async move {
+            DebugSessions::terminate(self, session_id);
+        })
+    }
+}
+
 /// Java's `DebugSurfaceState`: whether debug tools run, the traps they read, and the sessions.
 pub struct DebugSurface {
     enabled: AtomicBool,
     traps: Arc<TrapStore>,
-    sessions: Option<Arc<DebugSessions>>,
+    sessions: Option<Arc<dyn DebugBackend>>,
 }
 
 impl DebugSurface {
@@ -56,7 +191,7 @@ impl DebugSurface {
 
     /// Serves the interactive session tools over `sessions`; without them those tools answer
     /// that sessions are not available.
-    pub fn with_sessions(mut self, sessions: Arc<DebugSessions>) -> Self {
+    pub fn with_sessions(mut self, sessions: Arc<dyn DebugBackend>) -> Self {
         self.sessions = Some(sessions);
         self
     }
@@ -336,20 +471,22 @@ fn session_stop(stop: Option<&DebugStop>) -> (String, Value) {
     }
 }
 
-/// Java's `Base.require`: the named session, or the `IllegalStateException` text as `Err`.
-fn require(
-    surface: &DebugSurface,
+/// Java's `Base.require`: the named session's backend and id, or the `IllegalStateException`
+/// text as `Err`.
+fn require<'a>(
+    surface: &'a DebugSurface,
     arguments: Option<&Value>,
-) -> Result<Result<Arc<DebugSession>, Value>, String> {
+) -> Result<Result<(&'a dyn DebugBackend, String), Value>, String> {
     let id = required(arguments, "sessionId")?;
     Ok(surface
         .sessions
-        .as_ref()
-        .and_then(|sessions| sessions.get(&id))
-        .ok_or_else(|| mcp_tool_error(&format!("no debug session: {id}"))))
+        .as_deref()
+        .filter(|sessions| sessions.has_session(&id))
+        .map(|sessions| (sessions, id.clone()))
+        .ok_or_else(|| mcp_tool_error(&no_debug_session(&id))))
 }
 
-fn sessions(surface: &DebugSurface) -> Result<&Arc<DebugSessions>, Value> {
+fn sessions(surface: &DebugSurface) -> Result<&Arc<dyn DebugBackend>, Value> {
     surface.sessions.as_ref().ok_or_else(|| {
         mcp_tool_error("interactive debug sessions are not available in this execution mode")
     })
@@ -379,19 +516,21 @@ pub(super) async fn mcp_debug_call(
     let traps = &surface.traps;
     match name {
         "debug.list_sessions" => {
-            let listed: Vec<Value> = surface
-                .sessions
-                .iter()
-                .flat_map(|sessions| sessions.list())
+            let sessions = match &surface.sessions {
+                Some(sessions) => sessions.list().await,
+                None => Vec::new(),
+            };
+            let listed: Vec<Value> = sessions
+                .into_iter()
                 .map(|session| {
                     let mut entry = json!({
-                        "sessionId": session.id,
+                        "sessionId": session.session_id,
                         "vmName": session.module_id,
-                        "idleMs": session.idle().as_millis() as u64,
-                        "paused": session.paused(),
+                        "idleMs": session.idle_ms,
+                        "paused": session.paused,
                     });
-                    if let Some(stop) = session.last_stop() {
-                        entry["lastStop"] = json!(stop.location());
+                    if let Some(stop) = session.last_stop {
+                        entry["lastStop"] = json!(stop);
                     }
                     entry
                 })
@@ -407,18 +546,16 @@ pub(super) async fn mcp_debug_call(
                 Ok(sessions) => sessions,
                 Err(error) => return Ok(error),
             };
-            match sessions.launch(&id) {
+            match sessions.launch(&id).await {
                 Ok(session) => Ok(mcp_tool_ok(
-                    format!("debug-launch: {id} → session {}", session.id),
-                    json!({"sessionId": session.id, "vmName": id, "moduleId": id}),
+                    format!("debug-launch: {id} → session {session}"),
+                    json!({"sessionId": session, "vmName": id, "moduleId": id}),
                 )),
-                Err(open) => Ok(mcp_tool_error(&format!(
-                    "module {id} already has debug session {open}"
-                ))),
+                Err(error) => Ok(mcp_tool_error(&error)),
             }
         }
         "debug.set_breakpoint" => {
-            let session = session!();
+            let (sessions, session) = session!();
             let number = |key: &str| {
                 arguments
                     .and_then(|arguments| arguments.get(key))
@@ -427,8 +564,15 @@ pub(super) async fn mcp_debug_call(
             if let Some(line) = number("line") {
                 let file = required(arguments, "file")?;
                 let line = u32::try_from(line).map_err(|_| format!("line out of range: {line}"))?;
-                session.set_breakpoint(BreakpointSpec::Line { file, line });
-                return Ok(mcp_tool_text("Breakpoint set".into()));
+                return Ok(
+                    match sessions
+                        .set_breakpoint(&session, BreakpointSpec::Line { file, line })
+                        .await
+                    {
+                        Ok(()) => mcp_tool_text("Breakpoint set".into()),
+                        Err(error) => mcp_tool_error(&error),
+                    },
+                );
             }
             let spec = match (optional(arguments, "function"), number("offset")) {
                 (Some(function), _) => BreakpointSpec::Function(function),
@@ -439,19 +583,21 @@ pub(super) async fn mcp_debug_call(
                 },
                 (None, None) => return Err("missing required argument: line".into()),
             };
-            session.set_breakpoint(spec);
-            Ok(mcp_tool_text("Breakpoint set".into()))
+            Ok(match sessions.set_breakpoint(&session, spec).await {
+                Ok(()) => mcp_tool_text("Breakpoint set".into()),
+                Err(error) => mcp_tool_error(&error),
+            })
         }
         "debug.continue" => {
-            let session = session!();
-            Ok(if session.resume(Resume::Continue) {
-                mcp_tool_text("Resumed".into())
-            } else {
-                mcp_tool_error(NOT_STOPPED)
+            let (sessions, session) = session!();
+            Ok(match sessions.resume(&session, Resume::Continue).await {
+                Ok(true) => mcp_tool_text("Resumed".into()),
+                Ok(false) => mcp_tool_error(NOT_STOPPED),
+                Err(error) => mcp_tool_error(&error),
             })
         }
         "debug.step" => {
-            let session = session!();
+            let (sessions, session) = session!();
             let depth = optional(arguments, "depth").unwrap_or_else(|| "over".into());
             let step = match depth.to_ascii_lowercase().as_str() {
                 "over" => StepDepth::Over,
@@ -459,21 +605,27 @@ pub(super) async fn mcp_debug_call(
                 "out" => StepDepth::Out,
                 _ => return Err(format!("depth must be over|into|out: {depth}")),
             };
-            Ok(if session.resume(Resume::Step(step)) {
-                let depth = depth.to_ascii_lowercase();
-                mcp_tool_ok(format!("step {depth}"), json!({"depth": depth}))
-            } else {
-                mcp_tool_error(NOT_STOPPED)
+            Ok(match sessions.resume(&session, Resume::Step(step)).await {
+                Ok(true) => {
+                    let depth = depth.to_ascii_lowercase();
+                    mcp_tool_ok(format!("step {depth}"), json!({"depth": depth}))
+                }
+                Ok(false) => mcp_tool_error(NOT_STOPPED),
+                Err(error) => mcp_tool_error(&error),
             })
         }
         "debug.await_stop" => {
             let timeout =
                 Duration::from_millis(integer(arguments, "timeoutMs", 10_000).max(0) as u64);
             if optional(arguments, "sessionId").is_some() {
-                let session = session!();
-                let stop = session.await_stop(timeout).await;
-                let (text, structured) = session_stop(stop.as_deref());
-                return Ok(mcp_tool_ok(text, structured));
+                let (sessions, session) = session!();
+                return Ok(match sessions.await_stop(&session, timeout).await {
+                    Ok(stop) => {
+                        let (text, structured) = session_stop(stop.as_deref());
+                        mcp_tool_ok(text, structured)
+                    }
+                    Err(error) => mcp_tool_error(&error),
+                });
             }
             let id = required(arguments, "id")?;
             let after = traps.last_seq();
@@ -492,13 +644,14 @@ pub(super) async fn mcp_debug_call(
         }
         "debug.frames" => {
             if optional(arguments, "sessionId").is_some() {
-                let session = session!();
-                return Ok(match session.current() {
-                    Some(stop) => mcp_tool_ok(
+                let (sessions, session) = session!();
+                return Ok(match sessions.current(&session).await {
+                    Ok(Some(stop)) => mcp_tool_ok(
                         format!("{} frame(s)", stop.frames.len()),
                         json!({"frames": stop.frames, "revision": stop.revision}),
                     ),
-                    None => mcp_tool_error(NOT_STOPPED),
+                    Ok(None) => mcp_tool_error(NOT_STOPPED),
+                    Err(error) => mcp_tool_error(&error),
                 });
             }
             let id = required(arguments, "id")?;
@@ -513,10 +666,12 @@ pub(super) async fn mcp_debug_call(
             Ok(mcp_tool_ok(format!("{count} frame(s)"), structured))
         }
         "debug.get_variables" => {
-            let session = session!();
+            let (sessions, session) = session!();
             let index = integer(arguments, "frame", 0);
-            let Some(stop) = session.current() else {
-                return Ok(mcp_tool_error(NOT_STOPPED));
+            let stop = match sessions.current(&session).await {
+                Ok(Some(stop)) => stop,
+                Ok(None) => return Ok(mcp_tool_error(NOT_STOPPED)),
+                Err(error) => return Ok(mcp_tool_error(&error)),
             };
             let Some(frame) = usize::try_from(index)
                 .ok()
@@ -538,7 +693,7 @@ pub(super) async fn mcp_debug_call(
         "debug.terminate" => {
             let id = required(arguments, "sessionId")?;
             if let Some(sessions) = &surface.sessions {
-                sessions.terminate(&id);
+                sessions.terminate(&id).await;
             }
             Ok(mcp_tool_text("Session terminated".into()))
         }

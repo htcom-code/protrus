@@ -3060,6 +3060,137 @@ async fn a_worker_reports_its_guest_trap_to_the_host_proxy() {
     assert!(!recorded[0].frames.is_empty());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_debug_session_stops_a_request_in_the_worker_and_skips_the_request_timeout() {
+    use protrus_runtime_wasm::debug_session::{BreakpointSpec, Resume, StepDepth};
+    use protrus_web::DebugBackend;
+    let directory = TestDirectory::new();
+    let sockets = SocketDirectory(std::env::temp_dir().join(format!(
+        "pw-debug-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    )));
+    let key = SigningKey::from_bytes(&[51; 32]);
+    let deployment = WorkerProcessDeployment::from_config(WorkerProcessBootstrapConfig {
+        state_root: directory.0.join("state"),
+        artifact_root: directory.0.join("artifacts"),
+        control_socket_root: sockets.0.clone(),
+        worker_program: PathBuf::from(env!("CARGO_BIN_EXE_protrus-worker")),
+        worker_args: Vec::new(),
+        allowed_capabilities: BTreeSet::new(),
+        trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(&key))]),
+        database_provisioning: None,
+        config: Default::default(),
+        identity: None,
+    })
+    .unwrap();
+    let traps = std::sync::Arc::new(protrus_observe::TrapStore::new(8));
+    deployment.worker_proxy.record_traps_into(traps.clone());
+    let mut bundle = artifact(&key, "1", &[]).bundle;
+    bundle.manifest.routes.push(Route {
+        method: "GET".into(),
+        path: "/trap".into(),
+    });
+    let signed = SignedArtifact::sign(bundle, "host-test", &key).unwrap();
+    let mut request = deploy_request(signed, 1, None, "worker-debug");
+    request
+        .routes
+        .push(RouteKey::parse("GET", "/trap").unwrap());
+    deployment.service.deploy(request).unwrap();
+    let module_id = ModuleId::parse("hello").unwrap();
+
+    // The trap names the guest function that also serves `/hello`.
+    assert_eq!(
+        get(deployment.application(), "/trap").await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let handler = traps.recent(Some("hello"), 0, 1)[0].frames[0]
+        .function
+        .clone();
+
+    let relay = protrus_host::worker_debug::WorkerDebugRelay::new(
+        deployment.worker_proxy.clone(),
+        deployment.service.clone(),
+        Duration::from_secs(60),
+    );
+    assert_eq!(
+        relay.launch("absent").await,
+        Err("module absent has no running worker".into())
+    );
+    let session = relay.launch("hello").await.unwrap();
+    assert!(deployment.worker_proxy.is_debugging(&module_id));
+    assert_eq!(
+        relay.launch("hello").await,
+        Err(format!("module hello already has debug session {session}"))
+    );
+    relay
+        .set_breakpoint(&session, BreakpointSpec::Function(handler.clone()))
+        .await
+        .unwrap();
+    // The watchdog is shorter than the pause below; a debugged module's requests skip it.
+    deployment.worker_proxy.set_request_timeout_millis(300);
+
+    let request = tokio::spawn(get(deployment.application(), "/hello"));
+    let stop = relay
+        .await_stop(&session, Duration::from_secs(10))
+        .await
+        .unwrap()
+        .expect("the request stops in the worker");
+    assert_eq!((stop.module_id.as_str(), stop.revision), ("hello", 1));
+    assert_eq!(stop.frames[0].function, handler);
+    assert!(!stop.frames[0].locals.is_empty(), "the worker reads the handler's locals");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!request.is_finished(), "the request waits at the breakpoint");
+    assert_eq!(relay.current(&session).await.unwrap().as_deref(), Some(&*stop));
+    let listed = relay.list().await;
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].paused);
+    assert_eq!(listed[0].module_id, "hello");
+
+    assert!(relay.resume(&session, Resume::Step(StepDepth::Into)).await.unwrap());
+    let stepped = relay
+        .await_stop(&session, Duration::from_secs(10))
+        .await
+        .unwrap()
+        .expect("the step stops");
+    assert!(stepped.seq > stop.seq);
+    assert!(relay.resume(&session, Resume::Continue).await.unwrap());
+    assert_eq!(
+        request.await.unwrap(),
+        (StatusCode::OK, b"GET /hello".to_vec())
+    );
+    assert!(!relay.resume(&session, Resume::Continue).await.unwrap(), "nothing is stopped");
+
+    // Terminating releases a stopped request and gives the module its watchdog back.
+    let request = tokio::spawn(get(deployment.application(), "/hello"));
+    relay
+        .await_stop(&session, Duration::from_secs(10))
+        .await
+        .unwrap()
+        .expect("the request stops");
+    relay.terminate(&session).await;
+    assert_eq!(request.await.unwrap().0, StatusCode::OK);
+    assert!(!relay.has_session(&session));
+    assert!(!deployment.worker_proxy.is_debugging(&module_id));
+    assert_eq!(get(deployment.application(), "/hello").await.0, StatusCode::OK);
+    assert_eq!(
+        relay.current(&session).await,
+        Err(format!("no debug session: {session}"))
+    );
+
+    // A session ends with its worker.
+    let session = relay.launch("hello").await.unwrap();
+    deployment.service.uninstall(&module_id).unwrap();
+    assert_eq!(
+        relay.current(&session).await,
+        Err(format!(
+            "debug session {session} ended: the worker of module hello is gone"
+        ))
+    );
+    assert!(!relay.has_session(&session));
+    assert!(!deployment.worker_proxy.is_debugging(&module_id));
+}
+
 #[tokio::test]
 async fn database_grants_reject_unassigned_modules_and_unknown_scopes_and_shutdown_rolls_back() {
     let directory = TestDirectory::new();

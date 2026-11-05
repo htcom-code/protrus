@@ -741,6 +741,8 @@ pub struct OciHttpWorkerRuntime<E: OciEngine> {
     container: OciContainer,
     worker: WorkerRuntimeBackend<HttpWorkerControl>,
     data_plane: Option<OciDataPlane>,
+    /// Also signs the worker's debug channel (design 17 §5.4).
+    control_secret: Vec<u8>,
 }
 
 impl<E: OciEngine> OciHttpWorkerRuntime<E> {
@@ -751,7 +753,8 @@ impl<E: OciEngine> OciHttpWorkerRuntime<E> {
     ) -> Result<Self, OciRuntimeError> {
         let supervisor = OciSupervisor::new(engine);
         let container = supervisor.launch(&launch)?;
-        let control = match HttpWorkerControl::new(container.data_plane_address, control_secret) {
+        let control_secret = control_secret.as_ref().to_vec();
+        let control = match HttpWorkerControl::new(container.data_plane_address, &control_secret) {
             Ok(control) => control,
             Err(error) => {
                 let _ = supervisor.stop(&container);
@@ -778,6 +781,7 @@ impl<E: OciEngine> OciHttpWorkerRuntime<E> {
             container,
             worker: WorkerRuntimeBackend::new(control),
             data_plane: None,
+            control_secret,
         })
     }
 
@@ -794,7 +798,9 @@ impl<E: OciEngine> OciHttpWorkerRuntime<E> {
         max_response_body: usize,
     ) -> Result<Self, OciRuntimeError> {
         let target = match self.container.http_target(max_response_body) {
-            Ok(target) => Arc::new(target) as Arc<dyn WorkerHttpTarget>,
+            Ok(target) => {
+                Arc::new(target.with_control_secret(&self.control_secret)) as Arc<dyn WorkerHttpTarget>
+            }
             Err(error) => {
                 let _ = self.supervisor.stop(&self.container);
                 return Err(error.into());

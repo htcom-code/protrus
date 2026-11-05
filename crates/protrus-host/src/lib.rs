@@ -10,6 +10,7 @@ use protrus_core::{
 pub mod db_scope;
 pub mod runtime_config;
 pub mod shared_lib;
+pub mod worker_debug;
 mod worker_stream;
 
 pub use runtime_config::{
@@ -1067,6 +1068,10 @@ impl DockerOciDeployment {
             approval_cell(self.service.clone()),
         )?;
         bind_spawn_settings(&self.engine.spawn, registry)?;
+        registry.bind(
+            "module.request-timeout-ms",
+            runtime_config::worker_request_timeout_cell(self.worker_proxy.clone()),
+        )?;
         bind_scope_seed(self.database_credentials.as_ref(), registry)
     }
     /// Registers an already-activated pair for crash recovery. Intentional
@@ -1474,6 +1479,7 @@ impl WorkerProcessResolver for VerifiedWorkerLaunchPolicy {
                 None => None,
             },
             shared_lib_directory,
+            control_secret_file: None,
         };
         Ok(WorkerProcessConfig {
             launch,
@@ -1539,6 +1545,10 @@ impl WorkerProcessDeployment {
             approval_cell(self.service.clone()),
         )?;
         registry.bind("worker.auto-restart", self.auto_restart.clone())?;
+        registry.bind(
+            "module.request-timeout-ms",
+            runtime_config::worker_request_timeout_cell(self.worker_proxy.clone()),
+        )?;
         bind_scope_seed(self.database_credentials.as_ref(), registry)
     }
 

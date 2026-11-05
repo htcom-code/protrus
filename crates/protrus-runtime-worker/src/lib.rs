@@ -19,7 +19,10 @@ use std::{
     net::{IpAddr, SocketAddr, TcpStream},
     path::PathBuf,
     process::{Child, Command, ExitStatus},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 pub mod transport {
@@ -104,7 +107,56 @@ pub enum WorkerHttpError {
 
 pub trait WorkerHttpTarget: Send + Sync {
     fn call(&self, request: WorkerHttpRequest) -> Result<WorkerHttpResponse, WorkerHttpError>;
+
+    /// [`call`](Self::call) waiting `read_timeout` for the reply; `None` waits as long as the
+    /// worker takes (a request a debug session holds at a breakpoint).
+    fn call_with_read_timeout(
+        &self,
+        request: WorkerHttpRequest,
+        read_timeout: Option<std::time::Duration>,
+    ) -> Result<WorkerHttpResponse, WorkerHttpError> {
+        let _ = read_timeout;
+        self.call(request)
+    }
+
+    /// Sends a debug command to the worker's `/__admin/debug` (design 17 §5.4) and returns its
+    /// JSON reply. A target without a control secret has no debug channel.
+    fn debug(
+        &self,
+        command: &serde_json::Value,
+        read_timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, WorkerHttpError> {
+        let _ = (command, read_timeout);
+        Err(WorkerHttpError::Unavailable)
+    }
 }
+
+/// The worker's debug endpoint, signed like `/__admin/mutation` (design 17 §5.4).
+pub const WORKER_DEBUG_PATH: &str = "/__admin/debug";
+
+/// The largest debug reply the host reads: a stop's frames and locals.
+pub const MAX_DEBUG_REPLY_BYTES: usize = 1024 * 1024;
+
+/// The `X-Protean-Bridge-Sig` of an admin request: HMAC-SHA256 over `"<ts>\n<nonce>\n"` and the
+/// body, standard base64, as Protean signs its bridge calls.
+pub fn admin_signature(secret: &[u8], timestamp: u64, nonce: &str, body: &[u8]) -> String {
+    use hmac::{Mac, digest::KeyInit};
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret)
+        .expect("HMAC accepts arbitrary key sizes");
+    mac.update(format!("{timestamp}\n{nonce}\n").as_bytes());
+    mac.update(body);
+    base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+}
+
+/// A fresh random secret for a worker's admin channel.
+pub fn new_control_secret() -> Result<Vec<u8>, String> {
+    let mut secret = vec![0_u8; 32];
+    getrandom::fill(&mut secret).map_err(|error| error.to_string())?;
+    Ok(secret)
+}
+
+/// How long the proxy waits for a worker's reply, as the worker's own request deadline.
+pub const WORKER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// A worker-local HTTP/1.1 target. Construction rejects non-loopback peers so
 /// a deployment artifact cannot turn the host proxy into an arbitrary egress
@@ -114,6 +166,7 @@ pub trait WorkerHttpTarget: Send + Sync {
 pub struct LoopbackHttpWorkerTarget {
     address: SocketAddr,
     max_response_body: usize,
+    control_secret: Option<Arc<[u8]>>,
 }
 
 impl LoopbackHttpWorkerTarget {
@@ -124,18 +177,33 @@ impl LoopbackHttpWorkerTarget {
         Ok(Self {
             address,
             max_response_body,
+            control_secret: None,
         })
+    }
+
+    /// Signs debug commands with the worker's control secret, which opens its debug channel.
+    pub fn with_control_secret(mut self, secret: impl AsRef<[u8]>) -> Self {
+        self.control_secret = Some(secret.as_ref().into());
+        self
     }
 }
 
 impl WorkerHttpTarget for LoopbackHttpWorkerTarget {
-    fn call(&self, mut request: WorkerHttpRequest) -> Result<WorkerHttpResponse, WorkerHttpError> {
+    fn call(&self, request: WorkerHttpRequest) -> Result<WorkerHttpResponse, WorkerHttpError> {
+        self.call_with_read_timeout(request, Some(WORKER_READ_TIMEOUT))
+    }
+
+    fn call_with_read_timeout(
+        &self,
+        mut request: WorkerHttpRequest,
+        read_timeout: Option<std::time::Duration>,
+    ) -> Result<WorkerHttpResponse, WorkerHttpError> {
         validate_and_sanitize_request(&mut request)?;
         let mut stream =
             TcpStream::connect_timeout(&self.address, std::time::Duration::from_secs(5))
                 .map_err(|error| WorkerHttpError::Target(error.to_string()))?;
         stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+            .set_read_timeout(read_timeout)
             .map_err(|error| WorkerHttpError::Target(error.to_string()))?;
         stream
             .set_write_timeout(Some(std::time::Duration::from_secs(30)))
@@ -171,6 +239,55 @@ impl WorkerHttpTarget for LoopbackHttpWorkerTarget {
         let mut response = read_http_response(stream, self.max_response_body)?;
         validate_and_sanitize_response(&mut response, self.max_response_body)?;
         Ok(response)
+    }
+
+    fn debug(
+        &self,
+        command: &serde_json::Value,
+        read_timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, WorkerHttpError> {
+        let secret = self
+            .control_secret
+            .as_ref()
+            .ok_or(WorkerHttpError::Unavailable)?;
+        let body = serde_json::to_vec(command).map_err(|_| WorkerHttpError::InvalidRequest)?;
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| WorkerHttpError::Target(error.to_string()))?
+            .as_millis() as u64;
+        let mut nonce = [0_u8; 16];
+        getrandom::fill(&mut nonce).map_err(|error| WorkerHttpError::Target(error.to_string()))?;
+        let nonce = URL_SAFE_NO_PAD.encode(nonce);
+        let target = |error: std::io::Error| WorkerHttpError::Target(error.to_string());
+        let mut stream =
+            TcpStream::connect_timeout(&self.address, std::time::Duration::from_secs(5))
+                .map_err(target)?;
+        stream.set_read_timeout(Some(read_timeout)).map_err(target)?;
+        stream
+            .set_write_timeout(Some(std::time::Duration::from_secs(5)))
+            .map_err(target)?;
+        write!(
+            stream,
+            "POST {WORKER_DEBUG_PATH} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nX-Protean-Bridge-Ts: {timestamp}\r\n\
+             X-Protean-Bridge-Nonce: {nonce}\r\nX-Protean-Bridge-Sig: {}\r\n\
+             Connection: close\r\n\r\n",
+            self.address,
+            body.len(),
+            admin_signature(secret, timestamp, &nonce, &body),
+        )
+        .map_err(target)?;
+        stream.write_all(&body).map_err(target)?;
+        stream.flush().map_err(target)?;
+        let response = read_http_response(stream, MAX_DEBUG_REPLY_BYTES)?;
+        if response.status != 200 {
+            return Err(WorkerHttpError::Target(format!(
+                "worker debug channel answered {}",
+                response.status
+            )));
+        }
+        serde_json::from_slice(&response.body)
+            .map_err(|error| WorkerHttpError::Target(error.to_string()))
     }
 }
 
@@ -249,6 +366,11 @@ fn read_http_response(
 pub struct WorkerHttpProxy {
     targets: ArcSwap<BTreeMap<(ModuleId, Revision), Arc<dyn WorkerHttpTarget>>>,
     traps: OnceLock<Arc<TrapStore>>,
+    /// Protean's `module.request-timeout-ms` on the main leg (`ModuleTimeoutFilter` around the
+    /// reverse proxy); zero is off. Read on every request (LIVE).
+    request_timeout_millis: AtomicU64,
+    /// Modules under a debug session: Protean's `DebugRouteRegistry`.
+    debugging: ArcSwap<BTreeSet<ModuleId>>,
 }
 
 impl Default for WorkerHttpProxy {
@@ -256,6 +378,8 @@ impl Default for WorkerHttpProxy {
         Self {
             targets: ArcSwap::from_pointee(BTreeMap::new()),
             traps: OnceLock::new(),
+            request_timeout_millis: AtomicU64::new(0),
+            debugging: ArcSwap::from_pointee(BTreeSet::new()),
         }
     }
 }
@@ -324,6 +448,57 @@ impl WorkerHttpProxy {
         let _ = self.traps.set(traps);
     }
 
+    pub fn request_timeout_millis(&self) -> u64 {
+        self.request_timeout_millis.load(Ordering::Acquire)
+    }
+
+    pub fn set_request_timeout_millis(&self, millis: u64) {
+        self.request_timeout_millis.store(millis, Ordering::Release);
+    }
+
+    /// Marks `module_id` as under a debug session (Protean `DebugRouteRegistry.add`/`remove`):
+    /// its requests skip the watchdog and wait for the worker however long a breakpoint holds them.
+    pub fn set_debugging(&self, module_id: &ModuleId, debugging: bool) {
+        self.debugging.rcu(|current| {
+            let mut next = current.as_ref().clone();
+            if debugging {
+                next.insert(module_id.clone());
+            } else {
+                next.remove(module_id);
+            }
+            next
+        });
+    }
+
+    pub fn is_debugging(&self, module_id: &ModuleId) -> bool {
+        self.debugging.load().contains(module_id)
+    }
+
+    /// The main-leg watchdog for a request to `module_id`, if one applies: Protean's
+    /// `ModuleTimeoutFilter` skips it when the timeout is zero or the path is under a debug session.
+    pub fn watchdog(&self, module_id: &ModuleId) -> Option<std::time::Duration> {
+        Some(self.request_timeout_millis())
+            .filter(|millis| *millis > 0 && !self.is_debugging(module_id))
+            .map(std::time::Duration::from_millis)
+    }
+
+    /// Sends a debug command to the worker serving `module_id` at `revision`.
+    pub fn debug(
+        &self,
+        module_id: &ModuleId,
+        revision: &Revision,
+        command: &serde_json::Value,
+        read_timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, WorkerHttpError> {
+        let target = self
+            .targets
+            .load()
+            .get(&(module_id.clone(), revision.clone()))
+            .cloned()
+            .ok_or(WorkerHttpError::Unavailable)?;
+        target.debug(command, read_timeout)
+    }
+
     pub fn forward(
         &self,
         module_id: &ModuleId,
@@ -337,7 +512,8 @@ impl WorkerHttpProxy {
             .get(&(module_id.clone(), revision.clone()))
             .cloned()
             .ok_or(WorkerHttpError::Unavailable)?;
-        let mut response = target.call(request)?;
+        let read_timeout = (!self.is_debugging(module_id)).then_some(WORKER_READ_TIMEOUT);
+        let mut response = target.call_with_read_timeout(request, read_timeout)?;
         let report = response.headers.remove(GUEST_TRAP_HEADER);
         if let (Some(traps), Some((trap, frames))) = (
             self.traps.get(),
@@ -1107,6 +1283,9 @@ pub struct WorkerLaunch {
     /// The host's shared-lib blob directory, from which the worker reads the bytes of each
     /// `shared-lib:` generation in `dependency_generations` (design 17 §4.4).
     pub shared_lib_directory: Option<PathBuf>,
+    /// Owner-only file holding the secret that signs the worker's debug channel (design 17
+    /// §5.4). The process factory writes a fresh one for every spawn.
+    pub control_secret_file: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1480,6 +1659,9 @@ impl WorkerSupervisor {
         if let Some(directory) = &launch.shared_lib_directory {
             command.env("PROTRUS_WORKER_SHARED_LIB_DIRECTORY", directory);
         }
+        if let Some(path) = &launch.control_secret_file {
+            command.env("PROTRUS_WORKER_CONTROL_SECRET_FILE", path);
+        }
         let child = command.spawn()?;
         let status = WorkerStatus {
             module_id: launch.module_id.clone(),
@@ -1576,11 +1758,37 @@ impl WorkerSupervisor {
 
 #[cfg(unix)]
 fn remove_control_socket(path: &std::path::Path) {
+    // The debug secret the process factory wrote beside the socket goes with it.
+    for path in [path.to_path_buf(), control_secret_path(path)] {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {}
+        }
+    }
+}
+
+/// Where the process factory keeps a worker's debug secret: beside its control socket, in the
+/// host's private socket directory.
+pub fn control_secret_path(control_socket: &std::path::Path) -> PathBuf {
+    control_socket.with_extension("debug-secret")
+}
+
+/// Writes `secret` to a new owner-only file.
+#[cfg(unix)]
+fn write_secret_file(path: &std::path::Path, secret: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => {}
+        Err(error) => return Err(error),
     }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(secret)
 }
 
 /// Host-owned process launch configuration resolved from a signed module record.
@@ -1756,8 +1964,16 @@ impl<R: WorkerProcessResolver> RuntimeBackend for WorkerProcessRuntimeFactory<R>
             ));
         }
         let runtime_id = format!("worker-{}-{}", record.module_id, record.revision.0);
+        // Every spawn gets a fresh debug secret, so a worker's channel dies with the worker.
+        let secret = new_control_secret()
+            .map_err(|error| Self::runtime_error("worker_spawn", error))?;
+        let mut launch = config.launch.clone();
+        let secret_file = control_secret_path(&launch.control_socket);
+        write_secret_file(&secret_file, &secret)
+            .map_err(|error| Self::runtime_error("worker_spawn", error))?;
+        launch.control_secret_file = Some(secret_file);
         self.supervisor
-            .spawn(config.launch.clone(), runtime_id)
+            .spawn(launch, runtime_id)
             .map_err(|error| Self::runtime_error("worker_spawn", error))?;
         let (control, data_plane_address, runtime_id) = match self.connect_worker(&config) {
             Ok(control) => control,
@@ -1770,7 +1986,7 @@ impl<R: WorkerProcessResolver> RuntimeBackend for WorkerProcessRuntimeFactory<R>
         };
         let target =
             match LoopbackHttpWorkerTarget::new(data_plane_address, config.max_response_body) {
-                Ok(target) => Arc::new(target) as Arc<dyn WorkerHttpTarget>,
+                Ok(target) => Arc::new(target.with_control_secret(&secret)) as Arc<dyn WorkerHttpTarget>,
                 Err(error) => {
                     let _ = self
                         .supervisor
@@ -2395,6 +2611,62 @@ mod tests {
     }
 
     #[test]
+    fn a_debug_command_is_signed_with_the_control_secret_and_needs_one() {
+        use std::{net::TcpListener, thread};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let unsigned = LoopbackHttpWorkerTarget::new(address, 1024).unwrap();
+        assert_eq!(
+            unsigned.debug(&serde_json::json!({}), std::time::Duration::from_secs(1)),
+            Err(WorkerHttpError::Unavailable),
+            "a target without a control secret has no debug channel"
+        );
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut bytes = [0; 512];
+            while !request.ends_with(b"}") {
+                let count = stream.read(&mut bytes).unwrap();
+                request.extend_from_slice(&bytes[..count]);
+            }
+            let request = String::from_utf8(request).unwrap();
+            let (head, body) = request.split_once("\r\n\r\n").unwrap();
+            let header = |name: &str| {
+                head.lines()
+                    .find_map(|line| line.strip_prefix(&format!("{name}: ")))
+                    .unwrap()
+                    .to_owned()
+            };
+            assert!(head.starts_with("POST /__admin/debug HTTP/1.1\r\n"));
+            let timestamp: u64 = header("X-Protean-Bridge-Ts").parse().unwrap();
+            let nonce = header("X-Protean-Bridge-Nonce");
+            assert_eq!(
+                header("X-Protean-Bridge-Sig"),
+                admin_signature(b"secret", timestamp, &nonce, body.as_bytes())
+            );
+            assert_eq!(body, r#"{"op":"current","sessionId":"wasm-1"}"#);
+            let reply = br#"{"missing":true}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                reply.len()
+            )
+            .unwrap();
+            stream.write_all(reply).unwrap();
+        });
+        let signed = unsigned.with_control_secret(b"secret");
+        assert_eq!(
+            signed.debug(
+                &serde_json::json!({"op": "current", "sessionId": "wasm-1"}),
+                std::time::Duration::from_secs(5)
+            ),
+            Ok(serde_json::json!({"missing": true}))
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
     fn loopback_target_uses_real_http_without_becoming_an_egress_client() {
         use std::{net::TcpListener, thread};
 
@@ -2670,6 +2942,7 @@ mod tests {
             database_scope: None,
             database_credential_file: None,
             shared_lib_directory: None,
+            control_secret_file: None,
         }
     }
 
@@ -3183,6 +3456,7 @@ mod tests {
                     database_scope: None,
                     database_credential_file: None,
                     shared_lib_directory: None,
+                    control_secret_file: None,
                 },
                 "runtime-exited",
             )

@@ -75,6 +75,18 @@ where
     })
 }
 
+/// `module.request-timeout-ms` for worker and container topologies: the watchdog the proxy
+/// applies on the host leg, as Protean's `ModuleTimeoutFilter` wraps its reverse proxy.
+pub fn worker_request_timeout_cell(
+    proxy: Arc<protrus_runtime_worker::WorkerHttpProxy>,
+) -> Arc<dyn ConfigCell> {
+    let reader = proxy.clone();
+    Arc::new(FnCell {
+        get: move || json!(reader.request_timeout_millis()),
+        set: move |value: &Value| proxy.set_request_timeout_millis(value.as_u64().unwrap_or(0)),
+    })
+}
+
 /// `worker.container.auto-restart` is the pair watcher's live policy.
 impl ConfigCell for LiveAutoRestart {
     fn get(&self) -> Value {

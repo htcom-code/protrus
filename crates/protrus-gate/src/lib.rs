@@ -205,13 +205,57 @@ pub struct DeployRequest {
     pub signed_artifact: Option<SignedArtifact>,
 }
 
+/// Protean's live `protean.gate.*` switches, read at every deploy (`PromotionPipeline.runGates`).
+/// Both start on: Protean's default for the review gate, and Protrus's for signatures (design 30 D1).
+#[derive(Debug)]
+pub struct GateSwitches {
+    signature_required: AtomicBool,
+    review_enabled: AtomicBool,
+}
+
+impl Default for GateSwitches {
+    fn default() -> Self {
+        Self {
+            signature_required: AtomicBool::new(true),
+            review_enabled: AtomicBool::new(true),
+        }
+    }
+}
+
+impl GateSwitches {
+    pub fn signature_required(&self) -> bool {
+        self.signature_required.load(Ordering::SeqCst)
+    }
+    pub fn set_signature_required(&self, required: bool) {
+        self.signature_required.store(required, Ordering::SeqCst);
+    }
+    pub fn review_enabled(&self) -> bool {
+        self.review_enabled.load(Ordering::SeqCst)
+    }
+    pub fn set_review_enabled(&self, enabled: bool) {
+        self.review_enabled.store(enabled, Ordering::SeqCst);
+    }
+}
+
 pub struct SignatureGate {
     trusted_keys: BTreeMap<String, ed25519_dalek::VerifyingKey>,
+    switches: Arc<GateSwitches>,
 }
 
 impl SignatureGate {
     pub fn new(trusted_keys: BTreeMap<String, ed25519_dalek::VerifyingKey>) -> Self {
-        Self { trusted_keys }
+        Self::with_switches(trusted_keys, Arc::default())
+    }
+
+    /// A gate that follows `gate.signature.required` live.
+    pub fn with_switches(
+        trusted_keys: BTreeMap<String, ed25519_dalek::VerifyingKey>,
+        switches: Arc<GateSwitches>,
+    ) -> Self {
+        Self {
+            trusted_keys,
+            switches,
+        }
     }
 }
 
@@ -220,37 +264,44 @@ impl Gate for SignatureGate {
         "signature"
     }
     fn check(&self, request: &DeployRequest) -> Result<(), GateRejection> {
-        let signed = request
-            .signed_artifact
-            .as_ref()
-            .ok_or_else(|| GateRejection {
-                gate: self.name(),
-                reason: "signed artifact is required".into(),
-            })?;
-        let key = self
-            .trusted_keys
-            .get(&signed.signer_key_id)
-            .ok_or_else(|| GateRejection {
-                gate: self.name(),
-                reason: format!("untrusted signer {}", signed.signer_key_id),
-            })?;
-        signed.verify(key).map_err(|error| GateRejection {
-            gate: self.name(),
-            reason: error.to_string(),
-        })?;
-        let digest = signed.bundle.digest().map_err(|error| GateRejection {
-            gate: self.name(),
-            reason: error.to_string(),
-        })?;
+        let reject = |reason: String| GateRejection {
+            gate: "signature",
+            reason,
+        };
+        let required = self.switches.signature_required();
+        let Some(signed) = request.signed_artifact.as_ref() else {
+            return if required {
+                Err(reject("signed artifact is required".into()))
+            } else {
+                Ok(())
+            };
+        };
+        if signed.is_unsigned() {
+            if required {
+                return Err(reject(format!(
+                    "signature missing (signerKeyId/signature required) — module {}",
+                    request.record.module_id
+                )));
+            }
+        } else {
+            // A signature that is present is never downgraded to unsigned (design 03 §4).
+            let key = self
+                .trusted_keys
+                .get(&signed.signer_key_id)
+                .ok_or_else(|| reject(format!("untrusted signer {}", signed.signer_key_id)))?;
+            signed.verify(key).map_err(|error| reject(error.to_string()))?;
+        }
+        let digest = signed
+            .bundle
+            .digest()
+            .map_err(|error| reject(error.to_string()))?;
         if signed.bundle.manifest.id != request.record.module_id
             || digest.0 != request.record.artifact_digest
             || signed.bundle.manifest.scope != request.record.scope
         {
-            return Err(GateRejection {
-                gate: self.name(),
-                reason: "signed artifact does not match deployment record (id, digest, or scope)"
-                    .into(),
-            });
+            return Err(reject(
+                "signed artifact does not match deployment record (id, digest, or scope)".into(),
+            ));
         }
         Ok(())
     }
@@ -259,6 +310,7 @@ impl Gate for SignatureGate {
 pub struct CapabilityPolicyGate {
     allowed_capabilities: BTreeSet<String>,
     max_capabilities: usize,
+    switches: Arc<GateSwitches>,
 }
 
 impl CapabilityPolicyGate {
@@ -266,7 +318,15 @@ impl CapabilityPolicyGate {
         Self {
             allowed_capabilities: allowed_capabilities.into_iter().collect(),
             max_capabilities: usize::MAX,
+            switches: Arc::default(),
         }
+    }
+
+    /// Follows `gate.review-enabled` live: while it is off the policy is not checked, as
+    /// Protean skips its review gate (design 30 D4).
+    pub fn following(mut self, switches: Arc<GateSwitches>) -> Self {
+        self.switches = switches;
+        self
     }
 
     /// Bounds the signed manifest's capability set before any runtime preparation occurs.
@@ -277,6 +337,7 @@ impl CapabilityPolicyGate {
         Self {
             allowed_capabilities: allowed_capabilities.into_iter().collect(),
             max_capabilities,
+            switches: Arc::default(),
         }
     }
 }
@@ -286,6 +347,9 @@ impl Gate for CapabilityPolicyGate {
         "policy"
     }
     fn check(&self, request: &DeployRequest) -> Result<(), GateRejection> {
+        if !self.switches.review_enabled() {
+            return Ok(());
+        }
         let signed = request
             .signed_artifact
             .as_ref()
@@ -2134,6 +2198,73 @@ mod tests {
         let deploy = signed_request("signed", 1, "/signed", vec!["net.read"], &signing_key);
         assert_eq!(
             service.deploy(deploy).unwrap().disposition,
+            DeploymentDisposition::Activated
+        );
+    }
+    #[test]
+    fn the_gate_switches_are_read_at_each_deploy() {
+        let signing_key = SigningKey::from_bytes(&[8; 32]);
+        let switches = Arc::new(GateSwitches::default());
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            Backend::default(),
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::new(vec![
+                Arc::new(SignatureGate::with_switches(
+                    BTreeMap::from([("release".into(), signing_key.verifying_key())]),
+                    switches.clone(),
+                )),
+                Arc::new(CapabilityPolicyGate::new(["net.read".into()]).following(switches.clone())),
+            ]),
+        );
+        let unsigned = |id: &str, route: &str, capabilities: Vec<&str>| {
+            let mut request = signed_request(id, 1, route, capabilities, &signing_key);
+            let signed = request.signed_artifact.as_mut().unwrap();
+            signed.signer_key_id.clear();
+            signed.signature.clear();
+            request
+        };
+        let rejected_by = |request: DeployRequest| match service.deploy(request) {
+            Err(DeploymentError::Gate(rejection)) => (rejection.gate, rejection.reason),
+            other => panic!("expected a gate rejection, got {other:?}"),
+        };
+
+        // Both gates are on by default.
+        assert_eq!(
+            rejected_by(unsigned("plain", "/plain", vec![])),
+            (
+                "signature",
+                "signature missing (signerKeyId/signature required) — module hello".into()
+            )
+        );
+        assert_eq!(
+            rejected_by(signed_request("wide", 1, "/wide", vec!["fs.write"], &signing_key)).0,
+            "policy"
+        );
+
+        // `gate.signature.required=false` admits an unsigned artifact, but a signature that is
+        // present is still verified (design 03 §4).
+        switches.set_signature_required(false);
+        assert_eq!(
+            service.deploy(unsigned("plain", "/plain", vec![])).unwrap().disposition,
+            DeploymentDisposition::Activated
+        );
+        let mut forged = signed_request("forged", 1, "/forged", vec![], &signing_key);
+        forged.signed_artifact.as_mut().unwrap().signature = vec![0; 64];
+        assert_eq!(rejected_by(forged).0, "signature");
+        let mut stranger = signed_request("stranger", 1, "/stranger", vec![], &signing_key);
+        stranger.signed_artifact.as_mut().unwrap().signer_key_id = "unknown".into();
+        assert_eq!(
+            rejected_by(stranger),
+            ("signature", "untrusted signer unknown".into())
+        );
+
+        // `gate.review-enabled=false` skips the capability policy.
+        switches.set_review_enabled(false);
+        let mut wide = signed_request("wide-again", 2, "/wide", vec!["fs.write"], &signing_key);
+        wide.expected_revision = Some(Revision(1));
+        assert_eq!(
+            service.deploy(wide).unwrap().disposition,
             DeploymentDisposition::Activated
         );
     }

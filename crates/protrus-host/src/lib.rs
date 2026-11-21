@@ -19,7 +19,9 @@ pub use runtime_config::{
 };
 use db_scope::{DbScopeAdmin, DbScopeCredentialLifecycle, PostgresDbScopeProvisioner, ScopeRegistry};
 
-use protrus_gate::{CapabilityPolicyGate, DeploymentService, GatePipeline, SignatureGate};
+use protrus_gate::{
+    CapabilityPolicyGate, DeploymentService, GatePipeline, GateSwitches, SignatureGate,
+};
 use protrus_observe::TraceStore;
 use protrus_router::RouteRegistry;
 use protrus_runtime_oci::{
@@ -447,6 +449,7 @@ pub struct AsyncWasmDeployment {
     pub stream_bridges: AsyncStreamBridgeRegistry,
     /// Where component invocations record their requests; the host's trace surface reads it.
     pub traces: Arc<TraceStore>,
+    gate_switches: Arc<GateSwitches>,
 }
 
 impl AsyncWasmDeployment {
@@ -490,9 +493,10 @@ impl AsyncWasmDeployment {
             shared_libs: shared_libs.clone(),
         });
         let routes = Arc::new(RouteRegistry::default());
+        let gate_switches = Arc::new(GateSwitches::default());
         let gates = GatePipeline::new(vec![
-            Arc::new(SignatureGate::new(trusted_signers)),
-            Arc::new(CapabilityPolicyGate::new(config.allowed_capabilities)),
+            Arc::new(SignatureGate::with_switches(trusted_signers, gate_switches.clone())),
+            Arc::new(CapabilityPolicyGate::new(config.allowed_capabilities).following(gate_switches.clone())),
         ]);
         let service = DeploymentService::new_with_dependencies_and_artifacts(
             FsModuleStore::new(config.state_root),
@@ -521,12 +525,14 @@ impl AsyncWasmDeployment {
             invocations,
             stream_bridges,
             traces,
+            gate_switches,
         })
     }
 
     /// Binds the config keys this deployment consumes (design 30).
     pub fn bind_config(&self, registry: &mut protrus_config::ConfigRegistry) -> Result<(), String> {
         registry.bind("gate.approval.required", approval_cell(self.service.clone()))?;
+        runtime_config::bind_gate_switches(&self.gate_switches, registry)?;
         let (get, set) = (
             self.invocations.request_timeout().clone(),
             self.invocations.request_timeout().clone(),
@@ -728,6 +734,8 @@ pub struct VerifiedOciLaunchPolicy {
     pub allowed_capabilities: BTreeSet<String>,
     pub artifacts: Arc<dyn ArtifactRepository>,
     pub trusted_signers: BTreeMap<String, VerifyingKey>,
+    /// `gate.signature.required` and `gate.review-enabled`, shared with the promotion gates.
+    pub gate_switches: Arc<GateSwitches>,
     pub control_secret: Arc<dyn ControlSecretSource>,
     pub database_credentials: Option<Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>,
     /// The shared-lib store whose blobs a container reads its declared libs from (design 17
@@ -748,11 +756,20 @@ impl OciLaunchResolver for VerifiedOciLaunchPolicy {
             .load(&ArtifactDigest(record.artifact_digest.clone()))
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "persisted OCI artifact is unavailable".to_owned())?;
-        let key = self
-            .trusted_signers
-            .get(&signed.signer_key_id)
-            .ok_or_else(|| format!("untrusted OCI artifact signer {}", signed.signer_key_id))?;
-        signed.verify(key).map_err(|error| error.to_string())?;
+        // Each launch applies the gate switches current at that launch (design 30 D1/D4): an
+        // unsigned artifact launches only while `gate.signature.required` is off, and a signature
+        // that is present must verify either way (design 03 §4).
+        if signed.is_unsigned() {
+            if self.gate_switches.signature_required() {
+                return Err("unsigned OCI artifact requires gate.signature.required=false".into());
+            }
+        } else {
+            let key = self
+                .trusted_signers
+                .get(&signed.signer_key_id)
+                .ok_or_else(|| format!("untrusted OCI artifact signer {}", signed.signer_key_id))?;
+            signed.verify(key).map_err(|error| error.to_string())?;
+        }
         let digest = signed.bundle.digest().map_err(|error| error.to_string())?;
         if digest.0 != record.artifact_digest || signed.bundle.manifest.id != record.module_id {
             return Err("signed OCI artifact does not match deployment record".into());
@@ -784,7 +801,9 @@ impl OciLaunchResolver for VerifiedOciLaunchPolicy {
                 .registry()
                 .check_deployable(scope, record.module_id.as_str())?;
         }
-        if !granted_capabilities.is_subset(&self.allowed_capabilities) {
+        if self.gate_switches.review_enabled()
+            && !granted_capabilities.is_subset(&self.allowed_capabilities)
+        {
             return Err("signed OCI artifact requests a disallowed capability".into());
         }
         let component = signed
@@ -918,6 +937,7 @@ pub struct DockerOciBootstrap {
     pub resolver: VerifiedOciLaunchPolicy,
     trusted_signers: BTreeMap<String, VerifyingKey>,
     allowed_capabilities: BTreeSet<String>,
+    gate_switches: Arc<GateSwitches>,
 }
 
 impl DockerOciBootstrap {
@@ -982,6 +1002,7 @@ impl DockerOciBootstrap {
             allowed_capabilities: allowed_capabilities.clone(),
             artifacts: artifacts.clone(),
             trusted_signers: trusted_signers.clone(),
+            gate_switches: Arc::default(),
             control_secret,
             database_credentials,
             shared_libs: None,
@@ -990,6 +1011,7 @@ impl DockerOciBootstrap {
             module_store: FsModuleStore::new(config.state_root),
             artifacts,
             engine,
+            gate_switches: resolver.gate_switches.clone(),
             resolver,
             trusted_signers,
             allowed_capabilities,
@@ -1009,9 +1031,10 @@ impl DockerOciBootstrap {
             OciRuntimeFactory::new(self.engine, self.resolver)
                 .with_data_plane(worker_proxy.clone(), max_response_body),
         );
+        let gate_switches = self.gate_switches;
         let gates = GatePipeline::new(vec![
-            Arc::new(SignatureGate::new(self.trusted_signers)),
-            Arc::new(CapabilityPolicyGate::new(self.allowed_capabilities)),
+            Arc::new(SignatureGate::with_switches(self.trusted_signers, gate_switches.clone())),
+            Arc::new(CapabilityPolicyGate::new(self.allowed_capabilities).following(gate_switches.clone())),
         ]);
         let service = DeploymentService::new_with_dependencies_and_artifacts(
             self.module_store,
@@ -1033,6 +1056,7 @@ impl DockerOciBootstrap {
             collect_shared_lib_garbage(&service, store);
         }
         DockerOciDeployment {
+            gate_switches,
             service,
             factory,
             engine,
@@ -1057,6 +1081,7 @@ pub struct DockerOciDeployment {
     pub router: Arc<RouteRegistry>,
     pub worker_proxy: Arc<WorkerHttpProxy>,
     pub database_credentials: Option<Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>,
+    gate_switches: Arc<GateSwitches>,
 }
 
 impl DockerOciDeployment {
@@ -1067,6 +1092,7 @@ impl DockerOciDeployment {
             "gate.approval.required",
             approval_cell(self.service.clone()),
         )?;
+        runtime_config::bind_gate_switches(&self.gate_switches, registry)?;
         bind_spawn_settings(&self.engine.spawn, registry)?;
         registry.bind(
             "module.request-timeout-ms",
@@ -1332,6 +1358,8 @@ pub struct VerifiedWorkerLaunchPolicy {
     pub allowed_capabilities: BTreeSet<String>,
     pub artifacts: Arc<dyn ArtifactRepository>,
     pub trusted_signers: BTreeMap<String, VerifyingKey>,
+    /// `gate.signature.required` and `gate.review-enabled`, shared with the promotion gates.
+    pub gate_switches: Arc<GateSwitches>,
     pub database_credentials: Option<Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>,
     pub stream_bridges: AsyncStreamBridgeRegistry,
     /// The shared-lib store a worker links its declared libs from (design 17 §4.4).
@@ -1369,11 +1397,20 @@ impl WorkerProcessResolver for VerifiedWorkerLaunchPolicy {
             .load(&ArtifactDigest(record.artifact_digest.clone()))
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "persisted worker artifact is unavailable".to_owned())?;
-        let key = self
-            .trusted_signers
-            .get(&signed.signer_key_id)
-            .ok_or_else(|| format!("untrusted worker artifact signer {}", signed.signer_key_id))?;
-        signed.verify(key).map_err(|error| error.to_string())?;
+        // Each launch applies the gate switches current at that launch (design 30 D1/D4): an
+        // unsigned artifact launches only while `gate.signature.required` is off, and a signature
+        // that is present must verify either way (design 03 §4).
+        if signed.is_unsigned() {
+            if self.gate_switches.signature_required() {
+                return Err("unsigned worker artifact requires gate.signature.required=false".into());
+            }
+        } else {
+            let key = self
+                .trusted_signers
+                .get(&signed.signer_key_id)
+                .ok_or_else(|| format!("untrusted worker artifact signer {}", signed.signer_key_id))?;
+            signed.verify(key).map_err(|error| error.to_string())?;
+        }
         let digest = signed.bundle.digest().map_err(|error| error.to_string())?;
         if digest.0 != record.artifact_digest
             || signed.bundle.manifest.id != record.module_id
@@ -1402,7 +1439,9 @@ impl WorkerProcessResolver for VerifiedWorkerLaunchPolicy {
                 "worker db capability requires a signed scope and database provisioning".into(),
             );
         }
-        if !granted_capabilities.is_subset(&self.allowed_capabilities) {
+        if self.gate_switches.review_enabled()
+            && !granted_capabilities.is_subset(&self.allowed_capabilities)
+        {
             return Err("signed worker artifact requests a disallowed capability".into());
         }
         let component = signed
@@ -1513,6 +1552,7 @@ pub struct WorkerProcessDeployment {
     shared_libs: Option<Arc<shared_lib::SharedLibStore>>,
     /// `worker.auto-restart`: whether a crashed worker's module is redeployed (read at each crash).
     pub auto_restart: Arc<LiveAutoRestart>,
+    gate_switches: Arc<GateSwitches>,
 }
 
 /// How often the worker crash watch looks for workers that exited on their own. Protean reacts to
@@ -1544,6 +1584,7 @@ impl WorkerProcessDeployment {
             "gate.approval.required",
             approval_cell(self.service.clone()),
         )?;
+        runtime_config::bind_gate_switches(&self.gate_switches, registry)?;
         registry.bind("worker.auto-restart", self.auto_restart.clone())?;
         registry.bind(
             "module.request-timeout-ms",
@@ -1621,6 +1662,7 @@ impl WorkerProcessDeployment {
             &config.config,
         )?;
         let stream_bridges = AsyncStreamBridgeRegistry::default();
+        let gate_switches = Arc::new(GateSwitches::default());
         let resolver = VerifiedWorkerLaunchPolicy {
             worker_program: config.worker_program,
             worker_args: config.worker_args,
@@ -1630,6 +1672,7 @@ impl WorkerProcessDeployment {
             allowed_capabilities: config.allowed_capabilities.clone(),
             artifacts: artifacts.clone(),
             trusted_signers: trusted_signers.clone(),
+            gate_switches: gate_switches.clone(),
             database_credentials: database_credentials.clone(),
             stream_bridges: stream_bridges.clone(),
             shared_libs: shared_libs.clone(),
@@ -1641,8 +1684,8 @@ impl WorkerProcessDeployment {
             worker_proxy.clone(),
         ));
         let gates = GatePipeline::new(vec![
-            Arc::new(SignatureGate::new(trusted_signers)),
-            Arc::new(CapabilityPolicyGate::new(config.allowed_capabilities)),
+            Arc::new(SignatureGate::with_switches(trusted_signers, gate_switches.clone())),
+            Arc::new(CapabilityPolicyGate::new(config.allowed_capabilities).following(gate_switches.clone())),
         ]);
         let service = DeploymentService::new_with_dependencies_and_artifacts(
             FsModuleStore::new(config.state_root),
@@ -1671,6 +1714,7 @@ impl WorkerProcessDeployment {
             stream_bridges,
             shared_libs,
             auto_restart: Arc::new(LiveAutoRestart::default()),
+            gate_switches,
         })
     }
 
@@ -3210,6 +3254,7 @@ mod tests {
         allowed_capabilities: BTreeSet<String>,
     ) -> VerifiedOciLaunchPolicy {
         VerifiedOciLaunchPolicy {
+            gate_switches: Arc::default(),
             spawn: Arc::new(protrus_runtime_oci::OciSpawnSettings::new(
                 protrus_runtime_oci::OciSpawnValues {
                     image_digest: "sha256:worker".into(),
@@ -3443,6 +3488,63 @@ mod tests {
             })
             .unwrap_err();
         assert!(error.contains("disallowed capability"));
+    }
+
+    #[test]
+    fn a_launch_applies_the_gate_switches_current_at_that_launch() {
+        let key = SigningKey::from_bytes(&[8; 32]);
+        let mut artifact = SignedArtifact::sign(
+            ArtifactBundle {
+                manifest: ManifestV1 {
+                    verification: None,
+                    api_version: "protrus/v1".into(),
+                    kind: "component".into(),
+                    id: ModuleId::parse("unsigned").unwrap(),
+                    version: "1".into(),
+                    component_abi_version: 1,
+                    scope: None,
+                    routes: vec![],
+                    capabilities: vec!["observe".into()],
+                    dependencies: Vec::new(),
+                },
+                files: BTreeMap::from([("component.wasm".into(), vec![0])]),
+            },
+            "test",
+            &key,
+        )
+        .unwrap();
+        artifact.signer_key_id.clear();
+        artifact.signature.clear();
+        let digest = artifact.bundle.digest().unwrap().0;
+        let repository = Arc::new(MemoryArtifactRepository::default());
+        repository.publish(&artifact).unwrap();
+        let policy = host_policy(
+            repository,
+            BTreeMap::from([("test".into(), key.verifying_key())]),
+            BTreeSet::new(),
+        );
+        let record = ModuleRecord {
+            module_id: ModuleId::parse("unsigned").unwrap(),
+            revision: Revision(1),
+            scope: None,
+            artifact_digest: digest,
+            dependency_generations: vec![],
+            provided_generation: None,
+            observed_binding: None,
+            sticky_reason: None,
+            routes: vec![],
+            pending_cleanup: vec![],
+            desired_state: DesiredState::Active,
+            observed_state: ObservedState::Preparing,
+        };
+        let refusal = |policy: &VerifiedOciLaunchPolicy| policy.resolve(&record).err().unwrap_or_default();
+
+        assert!(refusal(&policy).contains("unsigned OCI artifact"));
+        policy.gate_switches.set_signature_required(false);
+        assert!(refusal(&policy).contains("disallowed capability"));
+        policy.gate_switches.set_review_enabled(false);
+        let later = refusal(&policy);
+        assert!(!later.contains("unsigned") && !later.contains("disallowed capability"), "{later}");
     }
 
     #[test]

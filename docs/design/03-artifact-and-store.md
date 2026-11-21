@@ -90,7 +90,8 @@ plan은 작성자가 의도한 실행·권한 표면이므로 반드시 포함�
 - 알고리즘은 Ed25519만 v1에서 지원한다.
 - trust store는 `key_id -> public key + policy`이며 host가 공급한다.
 - `signature.required=false`이면 unsigned artifact를 허용할 수 있으나, signer가 존재하면 형식과
-  서명 검증은 항상 수행한다. 서명 실패를 unsigned로 downgrade하지 않는다.
+  서명 검증은 항상 수행한다. 서명 실패를 unsigned로 downgrade하지 않는다. unsigned artifact는 envelope의
+  `signer_key_id`와 `signature`가 둘 다 빈 것이다. 값은 설정 key `gate.signature.required`다(설계 30 D1).
 - policy는 key별 허용 module-id prefix, capability, runtime mode, maximum artifact size를 둘 수 있다.
 - key rotation은 새 key를 trust store에 추가한 뒤 새 artifact를 재서명하는 방식이다. 과거 audit는
   당시 key id와 digest를 보존한다.

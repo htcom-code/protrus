@@ -71,7 +71,7 @@ struct ArtifactSpec {
     /// Shared libs the signed manifest declares, by store name (design 17 §4.4).
     #[serde(default)]
     dependencies: Vec<String>,
-    /// Sends the envelope without its signed artifact, as an unsigned deploy.
+    /// Sends the artifact with no signer and no signature: an unsigned deploy (design 03 §4).
     #[serde(default)]
     unsigned: bool,
 }
@@ -567,7 +567,7 @@ fn rpc_message(observed: &Observed) -> Value {
 
 fn deploy_arguments(spec: &ArtifactSpec, key: &SigningKey, idempotency_key: &str) -> Value {
     let module_id = ModuleId::parse(&spec.module).unwrap();
-    let signed = SignedArtifact::sign(
+    let mut signed = SignedArtifact::sign(
         ArtifactBundle {
             manifest: ManifestV1 {
                 verification: None,
@@ -595,6 +595,10 @@ fn deploy_arguments(spec: &ArtifactSpec, key: &SigningKey, idempotency_key: &str
         key,
     )
     .unwrap();
+    if spec.unsigned {
+        signed.signer_key_id.clear();
+        signed.signature.clear();
+    }
     let record = ModuleRecord {
         module_id,
         revision: Revision(spec.revision),
@@ -614,7 +618,7 @@ fn deploy_arguments(spec: &ArtifactSpec, key: &SigningKey, idempotency_key: &str
         "expected_revision": spec.expected_revision,
         "record": record,
         "routes": spec.routes,
-        "signed_artifact": if spec.unsigned { Value::Null } else { json!(signed) },
+        "signed_artifact": signed,
     })
 }
 

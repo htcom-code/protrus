@@ -3061,6 +3061,56 @@ async fn a_worker_reports_its_guest_trap_to_the_host_proxy() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn host_shutdown_stops_every_worker_with_the_live_grace() {
+    let directory = TestDirectory::new();
+    let sockets = SocketDirectory(std::env::temp_dir().join(format!(
+        "pw-shutdown-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    )));
+    let key = SigningKey::from_bytes(&[52; 32]);
+    let deployment = WorkerProcessDeployment::from_config(WorkerProcessBootstrapConfig {
+        state_root: directory.0.join("state"),
+        artifact_root: directory.0.join("artifacts"),
+        control_socket_root: sockets.0.clone(),
+        worker_program: PathBuf::from(env!("CARGO_BIN_EXE_protrus-worker")),
+        worker_args: Vec::new(),
+        allowed_capabilities: BTreeSet::new(),
+        trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(&key))]),
+        database_provisioning: None,
+        config: Default::default(),
+        identity: None,
+    })
+    .unwrap();
+    let mut registry = protrus_config::ConfigRegistry::default();
+    deployment.bind_config(&mut registry).unwrap();
+    let grace = registry.get("worker.shutdown-grace-ms").unwrap();
+    assert!(grace.live_applicable());
+    assert_eq!(grace.value(), serde_json::json!(5000));
+
+    let signed = artifact(&key, "1", &[]);
+    deployment
+        .service
+        .deploy(deploy_request(signed, 1, None, "worker-shutdown"))
+        .unwrap();
+    assert_eq!(get(deployment.application(), "/hello").await.0, StatusCode::OK);
+
+    // A worker exits on SIGTERM well inside the 5 s grace.
+    let started = std::time::Instant::now();
+    assert_eq!(deployment.shutdown_workers(), 1);
+    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+    assert_ne!(get(deployment.application(), "/hello").await.0, StatusCode::OK);
+    assert_eq!(deployment.shutdown_workers(), 0);
+    let left: Vec<_> = std::fs::read_dir(&sockets.0)
+        .map(|entries| entries.flatten().map(|entry| entry.file_name()).collect())
+        .unwrap_or_default();
+    assert!(
+        left.iter().all(|name| !name.to_string_lossy().ends_with(".sock")),
+        "control sockets left behind: {left:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_worker_debug_session_stops_a_request_in_the_worker_and_skips_the_request_timeout() {
     use protrus_runtime_wasm::debug_session::{BreakpointSpec, Resume, StepDepth};
     use protrus_web::DebugBackend;

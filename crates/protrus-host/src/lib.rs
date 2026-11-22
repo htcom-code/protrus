@@ -1553,6 +1553,8 @@ pub struct WorkerProcessDeployment {
     /// `worker.auto-restart`: whether a crashed worker's module is redeployed (read at each crash).
     pub auto_restart: Arc<LiveAutoRestart>,
     gate_switches: Arc<GateSwitches>,
+    /// `worker.shutdown-grace-ms`: how long a worker gets after SIGTERM on host shutdown.
+    shutdown_grace_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// How often the worker crash watch looks for workers that exited on their own. Protean reacts to
@@ -1586,11 +1588,37 @@ impl WorkerProcessDeployment {
         )?;
         runtime_config::bind_gate_switches(&self.gate_switches, registry)?;
         registry.bind("worker.auto-restart", self.auto_restart.clone())?;
+        let (get, set) = (self.shutdown_grace_ms.clone(), self.shutdown_grace_ms.clone());
+        registry.bind(
+            "worker.shutdown-grace-ms",
+            Arc::new(protrus_config::FnCell {
+                get: move || serde_json::json!(get.load(Ordering::SeqCst)),
+                set: move |value: &serde_json::Value| {
+                    set.store(value.as_u64().unwrap_or(0), Ordering::SeqCst)
+                },
+            }),
+        )?;
         registry.bind(
             "module.request-timeout-ms",
             runtime_config::worker_request_timeout_cell(self.worker_proxy.clone()),
         )?;
         bind_scope_seed(self.database_credentials.as_ref(), registry)
+    }
+
+    /// Protean `WorkerProcessIsolation.shutdown`: stops every worker when the host shuts down,
+    /// reading `worker.shutdown-grace-ms` at that moment. Stop the crash watch first, so these
+    /// exits are not taken for crashes. Reports a `protrus_worker_shutdown` event on stderr.
+    pub fn shutdown_workers(&self) -> usize {
+        let grace_ms = self.shutdown_grace_ms.load(Ordering::SeqCst);
+        let stopped = self
+            .factory
+            .shutdown_workers(Duration::from_millis(grace_ms))
+            .len();
+        eprintln!(
+            "{}",
+            serde_json::json!({"event": "protrus_worker_shutdown", "workers": stopped, "grace_ms": grace_ms})
+        );
+        stopped
     }
 
     /// Watches for workers that exit on their own. Each crash is handled once, with the
@@ -1715,6 +1743,7 @@ impl WorkerProcessDeployment {
             shared_libs,
             auto_restart: Arc::new(LiveAutoRestart::default()),
             gate_switches,
+            shutdown_grace_ms: Arc::new(std::sync::atomic::AtomicU64::new(5_000)),
         })
     }
 

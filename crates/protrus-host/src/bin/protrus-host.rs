@@ -97,7 +97,7 @@ async fn serve_worker(
     );
     let debug = Arc::new(debug_surface(&registry, &trace_store).with_sessions(Arc::new(relay)));
     deployment.reconcile_stored()?;
-    let _crash_watch = deployment.start_crash_watch()?;
+    let crash_watch = deployment.start_crash_watch()?;
     let traces =
         protrus_host::trace_surface(&mut registry, trace_store, deployment.service.clone())?;
     let service = deployment.service.clone();
@@ -130,7 +130,11 @@ async fn serve_worker(
         ),
         identity,
     );
-    serve(application, listen_address, mcp).await
+    let served = serve(application, listen_address, mcp).await;
+    // Workers do not exit with the host; stop them as Protean's shutdown hook does.
+    drop(crash_watch);
+    deployment.shutdown_workers();
+    served
 }
 
 async fn serve_oci(

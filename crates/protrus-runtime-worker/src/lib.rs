@@ -1713,6 +1713,31 @@ impl WorkerSupervisor {
         Ok(status)
     }
 
+    /// Protean `WorkerProcessIsolation.shutdown`: on host shutdown, stops every worker this
+    /// supervisor spawned. Each gets SIGTERM, then SIGKILL if it has not exited within `grace`
+    /// (zero kills at once), and is always reaped so no orphan outlives the host. Workers stop in
+    /// parallel so a slow one does not hold up the others. The workers leave the supervisor
+    /// first, so a crash watch does not take them for crashes.
+    pub fn shutdown_all(&self, grace: std::time::Duration) -> Vec<(WorkerStatus, ExitStatus)> {
+        let workers = std::mem::take(&mut *self.workers.lock().expect("worker lock is not poisoned"));
+        std::thread::scope(|scope| {
+            let stops: Vec<_> = workers
+                .into_values()
+                .map(|mut worker| {
+                    scope.spawn(move || {
+                        let status = terminate_gracefully(&mut worker.child, grace);
+                        remove_control_socket(&worker.control_socket);
+                        status.map(|status| (worker.status, status))
+                    })
+                })
+                .collect();
+            stops
+                .into_iter()
+                .filter_map(|stop| stop.join().ok().and_then(Result::ok))
+                .collect()
+        })
+    }
+
     /// Whether the worker of this revision has exited on its own (crashed or killed). An unknown
     /// revision counts as not exited.
     pub fn has_exited(&self, module_id: &ModuleId, revision: &Revision) -> bool {
@@ -1754,6 +1779,33 @@ impl WorkerSupervisor {
             })
             .collect())
     }
+}
+
+/// SIGTERM for a graceful exit, then SIGKILL once `grace` passes, and always reap
+/// (Protean `terminateGracefully`).
+fn terminate_gracefully(
+    child: &mut Child,
+    grace: std::time::Duration,
+) -> std::io::Result<ExitStatus> {
+    if let Some(status) = child.try_wait()? {
+        return Ok(status);
+    }
+    if !grace.is_zero() {
+        #[cfg(unix)]
+        // SAFETY: kill has no memory preconditions. The child is unreaped, so its pid still names it.
+        unsafe {
+            libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let deadline = std::time::Instant::now() + grace;
+        while std::time::Instant::now() < deadline {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    let _ = child.kill();
+    child.wait()
 }
 
 #[cfg(unix)]
@@ -1873,6 +1925,11 @@ impl<R: WorkerProcessResolver> WorkerProcessRuntimeFactory<R> {
             runtimes: Mutex::new(BTreeMap::new()),
             retiring: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Stops every worker on host shutdown (`WorkerSupervisor::shutdown_all`).
+    pub fn shutdown_workers(&self, grace: std::time::Duration) -> Vec<(WorkerStatus, ExitStatus)> {
+        self.supervisor.shutdown_all(grace)
     }
 
     pub fn proxy(&self) -> Arc<WorkerHttpProxy> {
@@ -3510,6 +3567,60 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_terms_each_worker_and_kills_one_that_outlives_the_grace() {
+        use std::os::unix::process::ExitStatusExt;
+        let supervisor = WorkerSupervisor::default();
+        let script = |revision: u64, module: &str, body: &str| {
+            let mut launch = launch(revision, PathBuf::from("/dev/null"));
+            launch.module_id = ModuleId::parse(module).unwrap();
+            launch.args = vec!["-c".into(), body.into()];
+            launch.control_socket = std::env::temp_dir().join(format!(
+                "protrus-shutdown-{}-{module}.sock",
+                std::process::id()
+            ));
+            launch
+        };
+        supervisor
+            .spawn(script(1, "polite", "exec sleep 30"), "runtime-polite")
+            .unwrap();
+        supervisor
+            .spawn(
+                script(1, "stubborn", "trap '' TERM; while :; do sleep 1; done"),
+                "runtime-stubborn",
+            )
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+
+        let started = std::time::Instant::now();
+        let mut stopped = supervisor.shutdown_all(std::time::Duration::from_millis(300));
+        let elapsed = started.elapsed();
+        stopped.sort_by(|a, b| a.0.module_id.as_str().cmp(b.0.module_id.as_str()));
+
+        let signals: Vec<_> = stopped
+            .iter()
+            .map(|(status, exit)| (status.module_id.as_str().to_owned(), exit.signal()))
+            .collect();
+        assert_eq!(
+            signals,
+            [
+                ("polite".to_owned(), Some(libc::SIGTERM)),
+                ("stubborn".to_owned(), Some(libc::SIGKILL)),
+            ]
+        );
+        assert!(elapsed >= std::time::Duration::from_millis(300), "{elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+        assert!(supervisor.status(&ModuleId::parse("polite").unwrap()).is_none());
+
+        // Zero grace kills at once.
+        supervisor
+            .spawn(script(2, "polite", "exec sleep 30"), "runtime-polite")
+            .unwrap();
+        let stopped = supervisor.shutdown_all(std::time::Duration::ZERO);
+        assert_eq!(stopped[0].1.signal(), Some(libc::SIGKILL));
+    }
+
     #[test]
     fn supervisor_tells_a_worker_that_exited_on_its_own_from_a_running_one() {
         let sequence = SOCKET_SEQUENCE.fetch_add(1, Ordering::Relaxed);

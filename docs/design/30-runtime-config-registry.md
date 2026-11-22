@@ -67,7 +67,7 @@
 | trace.summary-window-ms | LIVE | 60 000 | P | `ConsoleStreamHub::set_summary_window_ms`. tick과 연결마다 읽는다 |
 | trace.metrics.enabled | LIVE | false | P | `TraceMetrics::set_enabled`. `observe`만 막고 이미 집계된 행은 남긴다(Java와 같다) |
 | worker.auto-restart | LIVE | false | P | process worker crash watch(`WorkerProcessDeployment::start_crash_watch`). Java `onWorkerExit`처럼 crash를 볼 때의 값을 읽고, 켜져 있으면 같은 revision을 새 worker에 다시 배포한다 |
-| worker.shutdown-grace-ms | LIVE | 5 000 | P | worker drain |
+| worker.shutdown-grace-ms | LIVE | 5 000 | P | host 종료 시 worker에 SIGTERM 뒤 SIGKILL까지 기다리는 시간(Java `WorkerProcessIsolation.shutdown`, 0이면 즉시 SIGKILL). process worker topology에서 bound, 종료 순간의 값을 읽는다(설계 05 §5) |
 | worker.container.auto-restart | LIVE | false | P | OCI pair watcher의 `LiveAutoRestart`. bound |
 | worker.db.allow-destroy | LIVE | false | P | `DbScopeAdmin`의 destroy guard(설계 29). DB provisioning이 있는 worker·OCI에서 bound |
 | bridge.hmac-window-ms | LIVE | 30 000 | X (D5) | private socket bridge가 같은 목적을 이룬다(설계 07) |
@@ -195,7 +195,7 @@
      problem을 result `_meta["org.htcom.protean/problem"]`에, abort 시 `outcomes` 확장)가 Java와 같다. set은 `ControlAction::Configure`로
      인가하고, 거부되면 `PERMISSION_DENIED`(`action: CUSTOM`, `tool`)다. Java처럼 MCP가 켜져 있을 때만 보인다.
    - 세 `execution_mode` 모두 `/platform/config`를 마운트하고 부트스트랩 `config` map으로 레지스트리를 초기화한다.
-   - bound key: `gate.approval.required`·`gate.signature.required`·`gate.review-enabled`(세 토폴로지), `worker.auto-restart`(worker), `worker.container.auto-restart`(OCI),
+   - bound key: `gate.approval.required`·`gate.signature.required`·`gate.review-enabled`(세 토폴로지), `worker.auto-restart`·`worker.shutdown-grace-ms`(worker), `worker.container.auto-restart`(OCI),
      `worker.db.allow-destroy`(DB provisioning이 있는 worker·OCI), `gate.signature.shared-lib-required`(세 토폴로지), `module.shared-lib.eager-invalidation`(세 토폴로지),
      `mcp.strict-schema`(MCP가 켜졌을 때), `mcp.authorization.*` 세 목록(`mcp.authorization.resource`가 있을 때),
      `module.request-timeout-ms`(세 토폴로지), `worker.container.image`·`memory`·`pids-limit`·`seccomp`·`db-host`·`network`(OCI).

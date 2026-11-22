@@ -309,6 +309,14 @@ Supervisor는 exponential backoff와 crash-loop budget을 적용한다. deployme
 이전 worker가 복구 대상이 되지 않도록 revision fencing token을 준다. orphan cleanup은 runtime id,
 parent instance id, control session expiry를 함께 확인한 뒤만 실행한다.
 
+host가 정상 종료하면(SIGTERM·Ctrl-C로 HTTP 서버가 끝나거나 stdio가 닫히면) process worker topology는 crash watch를
+먼저 멈추고 spawn한 worker를 모두 정리한다. Protean `WorkerProcessIsolation.shutdown`(`@PreDestroy`)과 같다. 각
+worker에 SIGTERM을 보내고, `worker.shutdown-grace-ms`(그 시점의 값, 기본 5000) 안에 끝나지 않으면 SIGKILL한 뒤
+반드시 reap한다. 0이면 바로 SIGKILL이다. worker는 병렬로 정리하고 control socket과 debug secret 파일도 지운다.
+결과는 stderr `{"event":"protrus_worker_shutdown","workers":N,"grace_ms":G}`다. 자식 프로세스는 부모가 끝나도
+죽지 않으므로 이 정리가 없으면 worker가 고아로 남는다. host가 비정상 종료(SIGKILL·crash)하면 이 경로를 타지
+않는다(Java도 같다). OCI pair의 종료 정리(Java `ContainerWorkerIsolation.shutdown`)는 아직 이식하지 않았다.
+
 container profile의 최소값은 non-root user, read-only rootfs, 명시된 writable tmpfs, dropped Linux
 capabilities, resource limit, seccomp, private control network다. 네트워크 egress 차단은 profile 이름만으로
 성립하지 않는다. 공개 proxy 요청은 허용하면서 외부 internet 연결을 막는 네트워크 구현을 P5 PoC에서

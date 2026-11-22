@@ -54,7 +54,8 @@ pub type SharedLibChangeListener = Arc<dyn Fn(&[GenerationId]) + Send + Sync>;
 
 pub struct SharedLibStore {
     directory: PathBuf,
-    trusted_keys: BTreeMap<String, VerifyingKey>,
+    /// The host's signers plus `gate.signature.keys`, shared with module deploys.
+    trust: std::sync::Arc<protrus_gate::TrustStore>,
     signature_required: AtomicBool,
     /// Protean `module.shared-lib.eager-invalidation` (LIVE, default true).
     eager_invalidation: AtomicBool,
@@ -111,7 +112,7 @@ impl SharedLibStore {
         let generation = u64::from(!live.is_empty());
         Ok(Self {
             directory,
-            trusted_keys,
+            trust: std::sync::Arc::new(protrus_gate::TrustStore::new(trusted_keys)),
             signature_required: AtomicBool::new(false),
             eager_invalidation: AtomicBool::new(true),
             state: Mutex::new(StoreState { live, generation }),
@@ -132,6 +133,13 @@ impl SharedLibStore {
             .filter(|directory| !directory.trim().is_empty());
         let directory = configured.map_or_else(|| state_root.join("shared-libs"), PathBuf::from);
         Self::open(directory, trusted_keys).map(std::sync::Arc::new)
+    }
+
+    /// The trust store this lib store verifies against. A deployment that uses this store binds
+    /// `gate.signature.keys` to it as well as to its own, so modules and libs trust the same
+    /// configured keys (Java's `SharedLibSignatureGate` and `SignatureGate` read the same map).
+    pub fn trust(&self) -> std::sync::Arc<protrus_gate::TrustStore> {
+        self.trust.clone()
     }
 
     /// Binds `gate.signature.shared-lib-required` (LIVE), the signature gate's switch, and
@@ -235,8 +243,8 @@ impl SharedLibStore {
             ));
         };
         let key = self
-            .trusted_keys
-            .get(key_id)
+            .trust
+            .key(key_id)
             .ok_or_else(|| rejected(format!("untrusted keyId={key_id}")))?;
         // `ModuleSigning.verify` answers false for an undecodable signature, too.
         let verified = protrus_web::java_base64_decode(signature)
@@ -688,6 +696,20 @@ mod tests {
             store.deploy(vec![signed("other", b"A", b"A")]).unwrap_err(),
             rejected("untrusted keyId=other")
         );
+        // `gate.signature.keys` signers are trusted as soon as they are configured.
+        store
+            .trust()
+            .set_configured(BTreeMap::from([("other".into(), signer.verifying_key())]));
+        let beta = IncomingLib {
+            name: "beta".into(),
+            ..signed("other", b"B", b"B")
+        };
+        assert_eq!(store.deploy(vec![beta]).unwrap(), 2);
+        store.trust().set_configured(BTreeMap::new());
+        assert_eq!(
+            store.deploy(vec![signed("other", b"C", b"C")]).unwrap_err(),
+            rejected("untrusted keyId=other")
+        );
         assert_eq!(
             store
                 .deploy(vec![signed("k1", b"tampered", b"A")])
@@ -702,7 +724,7 @@ mod tests {
             detail,
             "promotion gate shared-lib-signature failed: x — shared lib acme"
         );
-        assert_eq!(store.deploy(vec![signed("k1", b"A", b"A")]).unwrap(), 2);
+        assert_eq!(store.deploy(vec![signed("k1", b"A", b"A")]).unwrap(), 3);
         assert_eq!(
             store.get("acme").unwrap().unwrap().signer_key_id.as_deref(),
             Some("k1")

@@ -237,8 +237,43 @@ impl GateSwitches {
     }
 }
 
+/// The signers a host trusts: its bootstrap signers, fixed for the process, together with
+/// Protean's live `gate.signature.keys` (design 30 D8). A key id in both resolves to the
+/// bootstrap key, so a config change cannot replace a signer the host was started with.
+#[derive(Debug, Default)]
+pub struct TrustStore {
+    bootstrap: BTreeMap<String, ed25519_dalek::VerifyingKey>,
+    configured: std::sync::RwLock<BTreeMap<String, ed25519_dalek::VerifyingKey>>,
+}
+
+impl TrustStore {
+    pub fn new(bootstrap: BTreeMap<String, ed25519_dalek::VerifyingKey>) -> Self {
+        Self {
+            bootstrap,
+            configured: Default::default(),
+        }
+    }
+    /// The key a signer id names, read at each use.
+    pub fn key(&self, key_id: &str) -> Option<ed25519_dalek::VerifyingKey> {
+        self.bootstrap.get(key_id).copied().or_else(|| {
+            self.configured
+                .read()
+                .expect("trust store lock is not poisoned")
+                .get(key_id)
+                .copied()
+        })
+    }
+    /// Replaces the `gate.signature.keys` signers.
+    pub fn set_configured(&self, keys: BTreeMap<String, ed25519_dalek::VerifyingKey>) {
+        *self
+            .configured
+            .write()
+            .expect("trust store lock is not poisoned") = keys;
+    }
+}
+
 pub struct SignatureGate {
-    trusted_keys: BTreeMap<String, ed25519_dalek::VerifyingKey>,
+    trust: Arc<TrustStore>,
     switches: Arc<GateSwitches>,
 }
 
@@ -252,10 +287,12 @@ impl SignatureGate {
         trusted_keys: BTreeMap<String, ed25519_dalek::VerifyingKey>,
         switches: Arc<GateSwitches>,
     ) -> Self {
-        Self {
-            trusted_keys,
-            switches,
-        }
+        Self::with_trust(Arc::new(TrustStore::new(trusted_keys)), switches)
+    }
+
+    /// A gate that follows `gate.signature.required` and the trusted signers live.
+    pub fn with_trust(trust: Arc<TrustStore>, switches: Arc<GateSwitches>) -> Self {
+        Self { trust, switches }
     }
 }
 
@@ -286,10 +323,10 @@ impl Gate for SignatureGate {
         } else {
             // A signature that is present is never downgraded to unsigned (design 03 §4).
             let key = self
-                .trusted_keys
-                .get(&signed.signer_key_id)
+                .trust
+                .key(&signed.signer_key_id)
                 .ok_or_else(|| reject(format!("untrusted signer {}", signed.signer_key_id)))?;
-            signed.verify(key).map_err(|error| reject(error.to_string()))?;
+            signed.verify(&key).map_err(|error| reject(error.to_string()))?;
         }
         let digest = signed
             .bundle
@@ -2267,6 +2304,45 @@ mod tests {
             service.deploy(wide).unwrap().disposition,
             DeploymentDisposition::Activated
         );
+    }
+    #[test]
+    fn configured_signers_join_the_bootstrap_signers_live() {
+        let release = SigningKey::from_bytes(&[8; 32]);
+        let rotated = SigningKey::from_bytes(&[9; 32]);
+        let trust = Arc::new(TrustStore::new(BTreeMap::from([(
+            "release".into(),
+            release.verifying_key(),
+        )])));
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            Backend::default(),
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::new(vec![Arc::new(SignatureGate::with_trust(
+                trust.clone(),
+                Arc::default(),
+            ))]),
+        );
+        let signed_by = |id: &str, revision: u64, key: &SigningKey, key_id: &str| {
+            let mut request = signed_request(id, revision, &format!("/{id}"), vec![], key);
+            let bundle = request.signed_artifact.take().unwrap().bundle;
+            request.signed_artifact = Some(SignedArtifact::sign(bundle, key_id, key).unwrap());
+            request
+        };
+        assert!(matches!(
+            service.deploy(signed_by("rotated", 1, &rotated, "rotated")),
+            Err(DeploymentError::Gate(rejection)) if rejection.reason == "untrusted signer rotated"
+        ));
+        trust.set_configured(BTreeMap::from([("rotated".into(), rotated.verifying_key())]));
+        let mut retry = signed_by("rotated", 1, &rotated, "rotated");
+        retry.idempotency_key = "rotated-retry".into();
+        assert!(service.deploy(retry).is_ok());
+        // A configured key cannot replace a bootstrap signer.
+        trust.set_configured(BTreeMap::from([("release".into(), rotated.verifying_key())]));
+        assert!(matches!(
+            service.deploy(signed_by("other", 1, &rotated, "release")),
+            Err(DeploymentError::Gate(rejection)) if rejection.gate == "signature"
+        ));
+        assert_eq!(trust.key("release"), Some(release.verifying_key()));
     }
     #[test]
     fn candidate_is_superseded_without_overwriting_a_newer_record() {

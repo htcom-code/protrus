@@ -3061,6 +3061,68 @@ async fn a_worker_reports_its_guest_trap_to_the_host_proxy() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn configured_signer_keys_reach_the_gate_and_the_worker_launch() {
+    use base64::Engine as _;
+    let directory = TestDirectory::new();
+    let sockets = SocketDirectory(std::env::temp_dir().join(format!(
+        "pw-signers-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    )));
+    let bootstrap = SigningKey::from_bytes(&[53; 32]);
+    let rotated = SigningKey::from_bytes(&[54; 32]);
+    let deployment = WorkerProcessDeployment::from_config(WorkerProcessBootstrapConfig {
+        state_root: directory.0.join("state"),
+        artifact_root: directory.0.join("artifacts"),
+        control_socket_root: sockets.0.clone(),
+        worker_program: PathBuf::from(env!("CARGO_BIN_EXE_protrus-worker")),
+        worker_args: Vec::new(),
+        allowed_capabilities: BTreeSet::new(),
+        trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(&bootstrap))]),
+        database_provisioning: None,
+        config: Default::default(),
+        identity: None,
+    })
+    .unwrap();
+    let mut registry = protrus_config::ConfigRegistry::default();
+    deployment.bind_config(&mut registry).unwrap();
+    let config = protrus_config::ConfigService::new(registry);
+    let set_keys = |keys: serde_json::Value| {
+        let patch = serde_json::json!({"gate.signature.keys": keys});
+        let result = config.apply(patch.as_object().unwrap(), "rest");
+        assert!(result.applied, "{:?}", result.outcomes);
+    };
+    let rotated_artifact = |version: &str| {
+        let bundle = artifact(&bootstrap, version, &[]).bundle;
+        SignedArtifact::sign(bundle, "rotated", &rotated).unwrap()
+    };
+
+    let mut der = vec![0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+    der.extend_from_slice(rotated.verifying_key().as_bytes());
+    let encoded = base64::engine::general_purpose::STANDARD.encode(der);
+    assert!(deployment
+        .service
+        .deploy(deploy_request(rotated_artifact("1"), 1, None, "signers-1"))
+        .is_err());
+    set_keys(serde_json::json!({"rotated": encoded}));
+    assert!(config.get("gate.signature.keys").unwrap().live_applicable);
+    // The gate admits the configured signer, and so does the worker launch, which verifies again.
+    deployment
+        .service
+        .deploy(deploy_request(rotated_artifact("1"), 1, None, "signers-2"))
+        .unwrap();
+    assert_eq!(get(deployment.application(), "/hello").await.0, StatusCode::OK);
+
+    // Removed again, the next deploy by that signer is refused.
+    set_keys(serde_json::json!({}));
+    assert!(deployment
+        .service
+        .deploy(deploy_request(rotated_artifact("2"), 2, Some(1), "signers-3"))
+        .is_err());
+    deployment.shutdown_workers();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn host_shutdown_stops_every_worker_with_the_live_grace() {
     let directory = TestDirectory::new();
     let sockets = SocketDirectory(std::env::temp_dir().join(format!(

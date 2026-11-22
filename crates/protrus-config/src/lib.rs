@@ -41,6 +41,9 @@ pub enum ConfigKind {
     Enum(&'static [&'static str]),
     StringList,
     StringMap,
+    /// `gate.signature.keys`: key id -> Base64 X.509 Ed25519 public key, as Java's
+    /// `ModuleSigning.publicKeyFromBase64` reads it.
+    SignerKeys,
     /// A pinned image, `sha256:<digest>` (Protrus pins worker images; design 30).
     Digest,
     /// Docker's memory size: digits with an optional `b`, `k`, `m` or `g` unit.
@@ -48,6 +51,27 @@ pub enum ConfigKind {
     /// A Docker network name. Protrus workers always sit on an internal network behind their
     /// gateway, so Protean's empty "default network" is not a value (design 30 D6).
     NetworkName,
+}
+
+/// The DER prefix of an Ed25519 `SubjectPublicKeyInfo` (RFC 8410): what Java's
+/// `PublicKey.getEncoded()` writes before the 32 key bytes.
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+/// Java `ModuleSigning.publicKeyFromBase64`: a Base64 (standard alphabet) X.509 Ed25519 public
+/// key, the form `gate.signature.keys` holds.
+pub fn ed25519_key_from_x509_base64(encoded: &str) -> Result<ed25519_dalek::VerifyingKey, String> {
+    use base64::Engine as _;
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| "Ed25519 public key parsing failed".to_owned())?;
+    let key = der
+        .strip_prefix(&ED25519_SPKI_PREFIX)
+        .and_then(|key| <[u8; 32]>::try_from(key).ok())
+        .ok_or("Ed25519 public key parsing failed")?;
+    ed25519_dalek::VerifyingKey::from_bytes(&key)
+        .map_err(|_| "Ed25519 public key parsing failed".to_owned())
 }
 
 impl ConfigKind {
@@ -93,6 +117,17 @@ impl ConfigKind {
                 .filter(|entries| entries.values().all(Value::is_string))
                 .map(|entries| Value::Object(entries.clone()))
                 .ok_or_else(|| "expected an object of string->string".into()),
+            Self::SignerKeys => {
+                let entries = value
+                    .as_object()
+                    .filter(|entries| entries.values().all(Value::is_string))
+                    .ok_or("expected an object of string->string")?;
+                for (key_id, encoded) in entries {
+                    ed25519_key_from_x509_base64(encoded.as_str().unwrap_or_default())
+                        .map_err(|error| format!("key {key_id}: {error}"))?;
+                }
+                Ok(Value::Object(entries.clone()))
+            }
             Self::Digest => value
                 .as_str()
                 .filter(|text| text.strip_prefix("sha256:").is_some_and(|digest| !digest.is_empty()))
@@ -247,7 +282,7 @@ impl ConfigRegistry {
             ("module.shared-lib.eager-invalidation", Live, Bool, json!(true), false, pending),
             ("gate.signature.required", Live, Bool, json!(true), false, pending),
             ("gate.signature.shared-lib-required", Live, Bool, json!(false), false, pending),
-            ("gate.signature.keys", Live, StringMap, json!({}), false, pending),
+            ("gate.signature.keys", Live, SignerKeys, json!({}), false, pending),
             ("gate.approval.required", Live, Bool, json!(false), false, pending),
             ("mcp.capture-test-output", Live, Bool, json!(false), false, pending),
             ("mcp.strict-schema", Live, Bool, json!(false), false, pending),
@@ -765,6 +800,20 @@ mod tests {
             .registry()
             .initialize("module.executor.pool-size", &json!(4))
             .is_err());
+    }
+
+    #[test]
+    fn signer_keys_take_java_base64_x509_ed25519_keys() {
+        use base64::Engine as _;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key();
+        let mut der = ED25519_SPKI_PREFIX.to_vec();
+        der.extend_from_slice(key.as_bytes());
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&der);
+        assert_eq!(ed25519_key_from_x509_base64(&encoded), Ok(key));
+        assert!(ConfigKind::SignerKeys.parse(&json!({"release": encoded})).is_ok());
+        for bad in [json!({"release": "not base64"}), json!({"release": "AAAA"}), json!({"release": 1}), json!([])] {
+            assert!(ConfigKind::SignerKeys.parse(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

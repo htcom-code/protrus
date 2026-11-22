@@ -220,6 +220,7 @@ pub struct ConfigRegistry {
 }
 
 const JVM_ONLY: &str = "JVM-only in Protean; Protrus has no equivalent (design 30)";
+const NO_MODULE_EXECUTOR: &str = "Protean sizes the background-task executor a module can inject; a Protrus component has no background-task API (design 30)";
 const SCOPED_DATABASE: &str =
     "Protrus workers reach a database only through a signed, provisioned scope (design 30, design 29)";
 const SOCKET_BRIDGE: &str =
@@ -264,7 +265,7 @@ impl ConfigRegistry {
             ("mcp.authorization.authorization-servers", Live, StringList, json!([]), false, pending),
             ("mcp.authorization.bearer-methods-supported", Live, StringList, json!(["header"]), false, pending),
             ("isolation.mode", Future, Enum(&["in-process", "worker", "container"]), json!("in-process"), false, pending),
-            ("module.executor.pool-size", Future, Int { min: 1 }, json!(2), false, pending),
+            ("module.executor.pool-size", Future, Int { min: 1 }, json!(2), false, Support::Unsupported(NO_MODULE_EXECUTOR)),
             ("worker.modules-per-worker", Future, Int { min: 1 }, json!(128), false, pending),
             ("worker.min-warm", Future, Int { min: 0 }, json!(0), false, pending),
             ("worker.jvm-args", Future, StringList, json!([]), false, jvm),
@@ -746,6 +747,24 @@ mod tests {
                 .initialize("worker.jvm-args", &json!([]))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn the_module_executor_pool_has_no_counterpart() {
+        let service = ConfigService::new(ConfigRegistry::protean());
+        let key = service.get("module.executor.pool-size").unwrap();
+        assert_eq!((key.value, key.live_applicable), (json!(2), false));
+        let result = service.apply(&patch(json!({"module.executor.pool-size": 4})), "rest");
+        assert!(!result.applied);
+        assert_eq!(result.outcomes[0].outcome, Outcome::RejectedInvalid);
+        assert!(result.outcomes[0]
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("background-task")));
+        assert!(service
+            .registry()
+            .initialize("module.executor.pool-size", &json!(4))
+            .is_err());
     }
 
     #[test]

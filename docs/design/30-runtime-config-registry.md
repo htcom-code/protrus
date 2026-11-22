@@ -97,7 +97,7 @@
 | worker.sidecar.shared-api | FUTURE | "" | X | JVM sidecar |
 | trace.metrics.latency-buckets | FUTURE | 20 | P | `TraceMetrics::set_latency_buckets`. 이후 새로 추적하는 모듈부터 |
 | trace.metrics.max-modules | FUTURE | 512 | P | `TraceMetrics::set_max_modules`. 다음 새 모듈부터 eviction 상한 |
-| admin.enabled | RESTART_CONDITIONAL | true | P | `/platform` REST 마운트 |
+| admin.enabled | RESTART_CONDITIONAL | true | P | 세 host가 기동 때 읽는다. false면 Java가 `@ConditionalOnProperty`로 거는 REST controller의 경로(`/platform/modules`·`config`·`traces`(stream 포함)·`scopes`·`shared-libs`)가 404다(`protrus_web::with_admin_rest`). `/platform/runtimes`(Java `RuntimeAdminController`는 조건 없음)·`/platform/mcp`·protected-resource metadata는 남고, MCP 도구는 그대로 동작한다 |
 | mcp.enabled | RESTART_CONDITIONAL | false | P | 기동 시 `/platform/mcp` 마운트 (#11) |
 | mcp.stdio | RESTART_CONDITIONAL | false | P | 기동 시 stdio transport (#11) |
 | mcp.session.enabled | RESTART_CONDITIONAL | true | P | MCP session 발급. host가 기동 때 읽는다. 끄면 `initialize`가 `Mcp-Session-Id`를 주지 않고, session id를 검사하지 않으며, GET은 405다(Java `McpHttpController`의 registry 부재와 같다) |
@@ -199,7 +199,7 @@
      `worker.db.allow-destroy`(DB provisioning이 있는 worker·OCI), `gate.signature.shared-lib-required`(세 토폴로지), `module.shared-lib.eager-invalidation`(세 토폴로지),
      `mcp.strict-schema`(MCP가 켜졌을 때), `mcp.authorization.*` 세 목록(`mcp.authorization.resource`가 있을 때),
      `module.request-timeout-ms`(세 토폴로지), `worker.container.image`·`memory`·`pids-limit`·`seccomp`·`db-host`·`network`(OCI).
-     기동 시 읽는 restart key: `mcp.enabled`, `mcp.stdio`, `module.shared-lib-store-dir`, `mcp.authorization.resource`.
+     기동 시 읽는 restart key: `admin.enabled`, `mcp.enabled`, `mcp.stdio`, `module.shared-lib-store-dir`, `mcp.authorization.resource`.
    - audit: 적용된 batch마다 stderr에 `{"event":"protrus_config_changed","actor":…,"keys":[…]}`를 쓴다. actor는
      REST가 `rest`, MCP가 `mcp:<principal|anonymous>`다.
 3. **trace 표면.** 세 `execution_mode` 모두 `/platform/traces`, `/platform/traces/metrics`, `/platform/traces/stream`을

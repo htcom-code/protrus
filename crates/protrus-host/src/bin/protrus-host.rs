@@ -72,6 +72,7 @@ async fn serve_worker(
     ));
     let mut registry = protrus_host::config_registry(&config.config)?;
     let mcp = McpTransport::from_registry(&registry);
+    let admin_enabled = protrus_host::config_flag(&registry, "admin.enabled");
     let metadata = protrus_host::protected_resource_metadata(&mut registry)?;
     let shared_libs =
         SharedLibStore::from_registry(&registry, &config.state_root, config.trusted_signers()?)?;
@@ -130,6 +131,7 @@ async fn serve_worker(
         ),
         identity,
     );
+    let application = protrus_web::with_admin_rest(application, admin_enabled);
     let served = serve(application, listen_address, mcp).await;
     // Workers do not exit with the host; stop them as Protean's shutdown hook does.
     drop(crash_watch);
@@ -144,6 +146,7 @@ async fn serve_oci(
     let config = HostBootstrapConfig::from_json_file(config_path)?;
     let mut registry = protrus_host::config_registry(&config.config)?;
     let mcp = McpTransport::from_registry(&registry);
+    let admin_enabled = protrus_host::config_flag(&registry, "admin.enabled");
     let metadata = protrus_host::protected_resource_metadata(&mut registry)?;
     let shared_libs =
         SharedLibStore::from_registry(&registry, &config.state_root, config.trusted_signers()?)?;
@@ -228,6 +231,7 @@ async fn serve_oci(
         ),
         identity,
     );
+    let application = protrus_web::with_admin_rest(application, admin_enabled);
     serve(application, listen_address, mcp).await
 }
 
@@ -245,6 +249,7 @@ async fn serve_async_wasm(
     ));
     let mut registry = protrus_host::config_registry(&config.config)?;
     let mcp = McpTransport::from_registry(&registry);
+    let admin_enabled = protrus_host::config_flag(&registry, "admin.enabled");
     let metadata = protrus_host::protected_resource_metadata(&mut registry)?;
     let shared_libs =
         SharedLibStore::from_registry(&registry, &config.state_root, config.trusted_signers()?)?;
@@ -284,6 +289,7 @@ async fn serve_async_wasm(
         ),
         identity,
     );
+    let application = protrus_web::with_admin_rest(application, admin_enabled);
     serve(application, listen_address, mcp).await
 }
 

@@ -3143,6 +3143,40 @@ fn in_current_trace<F: std::future::Future>(
     }
 }
 
+/// The `/platform` REST controllers Protean mounts only while `protean.admin.enabled` is true
+/// (`@ConditionalOnProperty`): modules, config, traces (with the Console stream), scopes and
+/// shared libs. `RuntimeAdminController` carries no such condition, so `/platform/runtimes`
+/// stays, as do `/platform/mcp` and the protected-resource metadata.
+const ADMIN_REST_PREFIXES: [&str; 5] = [
+    "/platform/modules",
+    "/platform/config",
+    "/platform/traces",
+    "/platform/scopes",
+    "/platform/shared-libs",
+];
+
+/// Protean `protean.admin.enabled` (RESTART_CONDITIONAL, default true): when false, the admin
+/// REST paths answer 404 as if unmounted. MCP keeps working, since its tools reach the same
+/// services the REST surface does.
+pub fn with_admin_rest(router: Router, enabled: bool) -> Router {
+    if enabled {
+        return router;
+    }
+    router.layer(axum::middleware::from_fn(
+        |request: Request, next: axum::middleware::Next| async move {
+            let path = request.uri().path();
+            let admin = ADMIN_REST_PREFIXES.iter().any(|prefix| {
+                path.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            });
+            if admin {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            next.run(request).await
+        },
+    ))
+}
+
 /// Java's `CorrelationIdFilter`: a non-blank `X-Request-Id` is carried through trimmed, otherwise a
 /// UUID is generated. The id is echoed on the response, put back on the request for the layers
 /// and handlers inside (request traces, module dispatch), and added as `traceId` to every
@@ -7914,6 +7948,27 @@ mod tests {
             let (_, unknown) = call(absent, json!({})).await;
             assert_eq!(unknown["error"]["data"]["code"], "UNKNOWN_TOOL", "{absent}");
         }
+    }
+    #[tokio::test]
+    async fn admin_rest_off_unmounts_the_admin_paths_and_keeps_mcp() {
+        let status = |enabled: bool, path: &'static str| async move {
+            let app = with_admin_rest(router_with_mcp(Arc::new(Source), true), enabled);
+            app.oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status()
+        };
+        assert_eq!(status(true, "/platform/modules").await, StatusCode::OK);
+        for path in ["/platform/modules", "/platform/modules/hello", "/platform/modules/hello/versions"] {
+            assert_eq!(status(false, path).await, StatusCode::NOT_FOUND, "{path}");
+        }
+        // Only whole path segments match, and the runtimes controller has no admin condition.
+        assert_eq!(status(false, "/platform/runtimes").await, StatusCode::OK);
+
+        let app = with_admin_rest(router_with_mcp(Arc::new(Source), true), false);
+        let (status, listed) = send(app, mcp_call("protean.list_modules", json!({}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed["result"]["isError"], json!(false));
     }
     #[tokio::test]
     async fn runtimes_route_and_tool_follow_protean_runtime_admin() {

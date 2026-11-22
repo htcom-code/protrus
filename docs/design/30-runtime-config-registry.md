@@ -76,7 +76,7 @@
 | mcp.authorization.bearer-methods-supported | LIVE | ["header"] | P | 위와 같음. 기본값은 Java 필드 기본값 |
 | worker.db.scopes | LIVE | [] | P | `database_provisioning`이 있으면 scope registry의 seed로 bound(빈 목록은 `default`, 설계 29). 옛 부트스트랩 `allowed_scopes`는 기동 오류로 이전을 안내한다(2026-11-01) |
 | isolation.mode | FUTURE | in-process | P\* | 모듈별 isolation 혼재 |
-| module.executor.pool-size | FUTURE | 2 | P | async component 동시 실행 상한 |
+| module.executor.pool-size | FUTURE | 2 | X (D7) | Java는 module이 주입받는 백그라운드 작업 executor(`ProteanTaskExecutor`)의 크기다. Rust component에는 백그라운드 작업 API가 없다 |
 | worker.modules-per-worker | FUTURE | 128 | P\* | packing |
 | worker.min-warm | FUTURE | 0 | P\* | packing |
 | worker.jvm-args | FUTURE | [] | X | JVM 인자 |
@@ -175,6 +175,12 @@
   `a_spawn_joins_the_worker_network_current_at_that_spawn`,
   `a_config_map_image_that_differs_from_the_bootstrap_digest_is_a_startup_error`,
   `a_spawn_reads_the_limits_current_at_that_spawn`, `container_image_and_memory_are_validated_like_a_spawn_needs_them`.
+- **D7 module executor (2026-11-22, 사용자).** `module.executor.pool-size`는 X다. Java에서는 `ModuleContainer`가 module
+  child context마다 lazy로 등록하는 `ProteanTaskExecutor`(module이 주입해 백그라운드 작업을 돌리는 pool)의 크기이고,
+  새로 배포되는 module부터 적용된다. Protrus component는 요청 안에서만 실행되고 백그라운드 작업을 맡길 API가 없다(설계 12
+  「managed executor」는 task group으로 대체). 처음 이 표는 이 key를 「async component 동시 실행 상한」으로 적었는데 Java
+  의미와 달라 정정했다. 사용자 영향: `config.set`은 `REJECTED_INVALID`로 batch를 중단하고, bootstrap `config`에 넣으면 기동
+  오류다. migration: 없음(이전에도 효과가 없었다). 검증: `the_module_executor_pool_has_no_counterpart`.
 - **D5 bridge.** private socket과 파일 권한이 token/HMAC의 목적(인증되지 않은 호출 차단)을 네트워크 노출 없이
   달성하므로, bridge key 5개는 X다(§3 X 규칙).
 

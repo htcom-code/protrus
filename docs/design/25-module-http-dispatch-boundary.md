@@ -94,4 +94,5 @@ Non-parity, with the user impact:
 | `pattern` of a platform route is axum's template (`/platform/modules/{module_id}`), not Spring's (`{id}`) | a Console filtering on the literal pattern string sees a different placeholder name | rename the path parameters when the REST routes are next audited |
 | `error` is the runtime phase for component requests and `null` otherwise; Rust handlers do not throw, so there is no exception class name | a 5xx from a handler has `error: null`, as a Java 5xx without an exception does | none |
 | latency of a component request is measured around the invocation, not around the whole request | excludes request body buffering | none while the invocation records the phase |
-| the trace surface is mounted whatever `admin.enabled` says | the key is not yet honored for any `/platform` route | wire `admin.enabled` for the whole REST surface |
+
+Closed: `admin.enabled` is now honored for the trace surface along with the rest of the admin REST surface (design 30).

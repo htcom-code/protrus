@@ -25,7 +25,6 @@
   "not_applicable": [
     {"id": "C1, C9", "reason": "The unit-test gate and its captured output are not ported (gate.tests-enabled, mcp.capture-test-output: design 30, P*)."},
     {"id": "C4 timeout", "reason": "A module cannot block for seconds: components have no clock or sleep import and run under fuel, so a long request ends on fuel first. The run checks the key is live and requests run under it; the 503 mapping is unit-tested (protrus-runtime-wasm, protrus-web)."},
-    {"id": "C10", "reason": "Java's /__admin/* surface has no Protrus counterpart; the control plane is /platform (AGENTS.md)."},
     {"id": "C15, C16", "reason": "Internal tuning without a black-box signal, as in the runbook."},
     {"id": "C17-C23", "reason": "Worker packing, warm pool, RPC bridge, and shared-lib-dir are not ported (P*) or JVM-only; C19 auto-restart runs in worker-mcp.json."},
     {"id": "C24-C32", "reason": "Container and DB provisioning need Docker; they belong to the container and shared-lib runbooks."}
@@ -73,6 +72,23 @@
        "expect": {"is_error": false}},
       {"id": "C33", "do": {"mcp": "protean.deploy_module", "deploy": "wk-unsigned-1"},
        "expect": {"is_error": true, "problem": {"code": "GATE_FAILED", "gate": "signature"}}}
+    ]},
+    {"id": "C10", "config": {"admin.enabled": false}, "steps": [
+      {"id": "C10", "note": "the admin REST surface is unmounted (the runbook's /__admin/modules is today's /platform/modules)",
+       "do": {"http": "GET", "path": "/platform/modules"},
+       "expect": {"status": 404}},
+      {"id": "C10", "do": {"http": "GET", "path": "/platform/config"},
+       "expect": {"status": 404}},
+      {"id": "C10", "do": {"http": "GET", "path": "/platform/traces"},
+       "expect": {"status": 404}},
+      {"id": "C10", "note": "RuntimeAdminController carries no admin.enabled condition in Java",
+       "do": {"http": "GET", "path": "/platform/runtimes"},
+       "expect": {"status": 200}},
+      {"id": "C10", "note": "MCP is gated independently of the admin REST surface",
+       "do": {"mcp": "protean.list_modules", "arguments": {}},
+       "expect": {"is_error": false}},
+      {"id": "C10", "do": {"mcp": "config.get", "arguments": {"key": "admin.enabled"}},
+       "expect": {"is_error": false, "structured": {"key": "admin.enabled", "value": false}}}
     ]},
     {"id": "C3", "config": {"gate.approval.required": true}, "steps": [
       {"id": "C3", "note": "deploy waits for approval",

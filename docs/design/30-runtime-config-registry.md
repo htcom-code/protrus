@@ -57,7 +57,7 @@
 | module.shared-lib.eager-invalidation | LIVE | true | P | 바뀐·지워진 lib을 쓰는 module을 새 revision으로 재배포(설계 17 §4.4 「무효화」). 세 토폴로지에서 bound |
 | gate.signature.required | LIVE | false → **Protrus true** | P (D1, non-parity 기본값) | false면 서명 없는 artifact를 받는다. 서명이 있으면 늘 검증한다(설계 03 §4). 세 토폴로지에서 bound(`GateSwitches`). worker·OCI는 launch 때도 같은 값을 읽는다 |
 | gate.signature.shared-lib-required | LIVE | false | P | shared-lib store의 서명 gate(설계 17 §4.4). 세 토폴로지에서 bound |
-| gate.signature.keys | LIVE | {} | P | trusted signers (live 교체) |
+| gate.signature.keys | LIVE | {} | P (D8) | Java 형식(key id → Base64 X.509 Ed25519 공개키). 신뢰 key는 bootstrap `trusted_signers_hex` ∪ 이 key이고 같은 id면 bootstrap이 이긴다. 세 토폴로지에서 bound(`protrus_gate::TrustStore`). module 배포 gate, worker·OCI launch 재검증, shared-lib 서명 gate가 같은 store를 매번 읽는다 |
 | gate.approval.required | LIVE | false | P | `DeploymentService::set_approval_required` (#10). 세 토폴로지 모두 bound |
 | mcp.capture-test-output | LIVE | false | P\* | test gate |
 | mcp.strict-schema | LIVE | false | P | MCP input/output schema 검증(설계 17 §4.6). MCP가 켜진 세 토폴로지에서 bound |
@@ -181,6 +181,18 @@
   「managed executor」는 task group으로 대체). 처음 이 표는 이 key를 「async component 동시 실행 상한」으로 적었는데 Java
   의미와 달라 정정했다. 사용자 영향: `config.set`은 `REJECTED_INVALID`로 batch를 중단하고, bootstrap `config`에 넣으면 기동
   오류다. migration: 없음(이전에도 효과가 없었다). 검증: `the_module_executor_pool_has_no_counterpart`.
+- **D8 signer keys (2026-11-22, 사용자).** `gate.signature.keys`의 값은 Java와 같은 key id → Base64(표준 alphabet)
+  X.509 DER Ed25519 공개키 map이다(`ModuleSigning.publicKeyFromBase64`). 신뢰 key는 bootstrap `trusted_signers_hex`와 이 key의
+  합집합이다(`protrus_gate::TrustStore`). 같은 id가 둘 다에 있으면 bootstrap key가 이긴다. config로 기동 때의 signer를 바꿔치기할
+  수 없게 하기 위해서다. bootstrap signer는 gateway profile 검증에도 쓰이므로 없애지 않는다. 바꾼 key는 다음 배포,
+  worker·OCI launch, shared-lib push부터 적용된다. non-parity 셋. ① 형식이 틀린 key(Base64가 아니거나 Ed25519 X.509가
+  아닌 것)는 `config.set`에서 `REJECTED_INVALID`로 batch를 중단한다. Java는 문자열 map이면 받고 쓸 때 실패한다. ② Java
+  `SignatureGate`는 trust store를 생성 때 한 번만 만들어 module 서명에는 이 key의 변경이 반영되지 않는다(shared-lib gate만 live로
+  읽는다). Protrus는 Java registry가 보고하는 대로(`liveApplicable: true`) module 서명에도 live로 적용한다. ③ bootstrap
+  signer가 함께 신뢰된다. 사용자 영향: key를 지우면 그 signer로 서명된 module은 worker·OCI에서 다음 launch 때 뜨지 않는다
+  (D1/D4의 launch 재검증과 같다). 검증: `signer_keys_take_java_base64_x509_ed25519_keys`,
+  `configured_signers_join_the_bootstrap_signers_live`, `configured_signer_keys_reach_the_gate_and_the_worker_launch`,
+  `signature_gate_is_off_by_default_and_verifies_when_required`.
 - **D5 bridge.** private socket과 파일 권한이 token/HMAC의 목적(인증되지 않은 호출 차단)을 네트워크 노출 없이
   달성하므로, bridge key 5개는 X다(§3 X 규칙).
 
@@ -201,7 +213,7 @@
      problem을 result `_meta["org.htcom.protean/problem"]`에, abort 시 `outcomes` 확장)가 Java와 같다. set은 `ControlAction::Configure`로
      인가하고, 거부되면 `PERMISSION_DENIED`(`action: CUSTOM`, `tool`)다. Java처럼 MCP가 켜져 있을 때만 보인다.
    - 세 `execution_mode` 모두 `/platform/config`를 마운트하고 부트스트랩 `config` map으로 레지스트리를 초기화한다.
-   - bound key: `gate.approval.required`·`gate.signature.required`·`gate.review-enabled`(세 토폴로지), `worker.auto-restart`·`worker.shutdown-grace-ms`(worker), `worker.container.auto-restart`(OCI),
+   - bound key: `gate.approval.required`·`gate.signature.required`·`gate.review-enabled`·`gate.signature.keys`(세 토폴로지), `worker.auto-restart`·`worker.shutdown-grace-ms`(worker), `worker.container.auto-restart`(OCI),
      `worker.db.allow-destroy`(DB provisioning이 있는 worker·OCI), `gate.signature.shared-lib-required`(세 토폴로지), `module.shared-lib.eager-invalidation`(세 토폴로지),
      `mcp.strict-schema`(MCP가 켜졌을 때), `mcp.authorization.*` 세 목록(`mcp.authorization.resource`가 있을 때),
      `module.request-timeout-ms`(세 토폴로지), `worker.container.image`·`memory`·`pids-limit`·`seccomp`·`db-host`·`network`(OCI).

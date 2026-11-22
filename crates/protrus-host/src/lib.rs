@@ -450,6 +450,7 @@ pub struct AsyncWasmDeployment {
     /// Where component invocations record their requests; the host's trace surface reads it.
     pub traces: Arc<TraceStore>,
     gate_switches: Arc<GateSwitches>,
+    trust_stores: Vec<Arc<protrus_gate::TrustStore>>,
 }
 
 impl AsyncWasmDeployment {
@@ -464,7 +465,11 @@ impl AsyncWasmDeployment {
         shared_libs: Option<Arc<shared_lib::SharedLibStore>>,
     ) -> Result<Self, String> {
         config.validate()?;
-        let trusted_signers = config.trusted_signers()?;
+        let trust = Arc::new(protrus_gate::TrustStore::new(config.trusted_signers()?));
+        // `gate.signature.keys` reaches this deployment's signers and the lib store's alike.
+        let trust_stores: Vec<_> = std::iter::once(trust.clone())
+            .chain(shared_libs.as_ref().map(|store| store.trust()))
+            .collect();
         let pools = config
             .sqlite_scopes
             .iter()
@@ -495,7 +500,7 @@ impl AsyncWasmDeployment {
         let routes = Arc::new(RouteRegistry::default());
         let gate_switches = Arc::new(GateSwitches::default());
         let gates = GatePipeline::new(vec![
-            Arc::new(SignatureGate::with_switches(trusted_signers, gate_switches.clone())),
+            Arc::new(SignatureGate::with_trust(trust.clone(), gate_switches.clone())),
             Arc::new(CapabilityPolicyGate::new(config.allowed_capabilities).following(gate_switches.clone())),
         ]);
         let service = DeploymentService::new_with_dependencies_and_artifacts(
@@ -526,6 +531,7 @@ impl AsyncWasmDeployment {
             stream_bridges,
             traces,
             gate_switches,
+            trust_stores,
         })
     }
 
@@ -533,6 +539,7 @@ impl AsyncWasmDeployment {
     pub fn bind_config(&self, registry: &mut protrus_config::ConfigRegistry) -> Result<(), String> {
         registry.bind("gate.approval.required", approval_cell(self.service.clone()))?;
         runtime_config::bind_gate_switches(&self.gate_switches, registry)?;
+        runtime_config::bind_signer_keys(&self.trust_stores, registry)?;
         let (get, set) = (
             self.invocations.request_timeout().clone(),
             self.invocations.request_timeout().clone(),
@@ -733,7 +740,7 @@ pub struct VerifiedOciLaunchPolicy {
     pub required_component_abi_version: u32,
     pub allowed_capabilities: BTreeSet<String>,
     pub artifacts: Arc<dyn ArtifactRepository>,
-    pub trusted_signers: BTreeMap<String, VerifyingKey>,
+    pub trusted_signers: Arc<protrus_gate::TrustStore>,
     /// `gate.signature.required` and `gate.review-enabled`, shared with the promotion gates.
     pub gate_switches: Arc<GateSwitches>,
     pub control_secret: Arc<dyn ControlSecretSource>,
@@ -766,9 +773,9 @@ impl OciLaunchResolver for VerifiedOciLaunchPolicy {
         } else {
             let key = self
                 .trusted_signers
-                .get(&signed.signer_key_id)
+                .key(&signed.signer_key_id)
                 .ok_or_else(|| format!("untrusted OCI artifact signer {}", signed.signer_key_id))?;
-            signed.verify(key).map_err(|error| error.to_string())?;
+            signed.verify(&key).map_err(|error| error.to_string())?;
         }
         let digest = signed.bundle.digest().map_err(|error| error.to_string())?;
         if digest.0 != record.artifact_digest || signed.bundle.manifest.id != record.module_id {
@@ -935,7 +942,7 @@ pub struct DockerOciBootstrap {
     pub artifacts: Arc<dyn ArtifactRepository>,
     pub engine: DockerCliEngine,
     pub resolver: VerifiedOciLaunchPolicy,
-    trusted_signers: BTreeMap<String, VerifyingKey>,
+    trust: Arc<protrus_gate::TrustStore>,
     allowed_capabilities: BTreeSet<String>,
     gate_switches: Arc<GateSwitches>,
 }
@@ -948,6 +955,7 @@ impl DockerOciBootstrap {
     ) -> Result<Self, String> {
         config.validate()?;
         let trusted_signers = config.trusted_signers()?;
+        let trust = Arc::new(protrus_gate::TrustStore::new(trusted_signers.clone()));
         let database_credentials = build_db_scope_credentials(
             config.database_provisioning.as_ref(),
             &config.state_root,
@@ -1001,7 +1009,7 @@ impl DockerOciBootstrap {
             required_component_abi_version: 1,
             allowed_capabilities: allowed_capabilities.clone(),
             artifacts: artifacts.clone(),
-            trusted_signers: trusted_signers.clone(),
+            trusted_signers: trust.clone(),
             gate_switches: Arc::default(),
             control_secret,
             database_credentials,
@@ -1013,7 +1021,7 @@ impl DockerOciBootstrap {
             engine,
             gate_switches: resolver.gate_switches.clone(),
             resolver,
-            trusted_signers,
+            trust,
             allowed_capabilities,
         })
     }
@@ -1027,13 +1035,18 @@ impl DockerOciBootstrap {
         let engine = self.engine.clone();
         let database_credentials = self.resolver.database_credentials.clone();
         let shared_libs = self.resolver.shared_libs.clone();
+        let trust = self.trust;
+        // `gate.signature.keys` reaches this deployment's signers and the lib store's alike.
+        let trust_stores: Vec<_> = std::iter::once(trust.clone())
+            .chain(shared_libs.as_ref().map(|store| store.trust()))
+            .collect();
         let factory = Arc::new(
             OciRuntimeFactory::new(self.engine, self.resolver)
                 .with_data_plane(worker_proxy.clone(), max_response_body),
         );
         let gate_switches = self.gate_switches;
         let gates = GatePipeline::new(vec![
-            Arc::new(SignatureGate::with_switches(self.trusted_signers, gate_switches.clone())),
+            Arc::new(SignatureGate::with_trust(trust.clone(), gate_switches.clone())),
             Arc::new(CapabilityPolicyGate::new(self.allowed_capabilities).following(gate_switches.clone())),
         ]);
         let service = DeploymentService::new_with_dependencies_and_artifacts(
@@ -1057,6 +1070,7 @@ impl DockerOciBootstrap {
         }
         DockerOciDeployment {
             gate_switches,
+            trust_stores,
             service,
             factory,
             engine,
@@ -1082,6 +1096,7 @@ pub struct DockerOciDeployment {
     pub worker_proxy: Arc<WorkerHttpProxy>,
     pub database_credentials: Option<Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>,
     gate_switches: Arc<GateSwitches>,
+    trust_stores: Vec<Arc<protrus_gate::TrustStore>>,
 }
 
 impl DockerOciDeployment {
@@ -1093,6 +1108,7 @@ impl DockerOciDeployment {
             approval_cell(self.service.clone()),
         )?;
         runtime_config::bind_gate_switches(&self.gate_switches, registry)?;
+        runtime_config::bind_signer_keys(&self.trust_stores, registry)?;
         bind_spawn_settings(&self.engine.spawn, registry)?;
         registry.bind(
             "module.request-timeout-ms",
@@ -1357,7 +1373,7 @@ pub struct VerifiedWorkerLaunchPolicy {
     pub control_socket_root: PathBuf,
     pub allowed_capabilities: BTreeSet<String>,
     pub artifacts: Arc<dyn ArtifactRepository>,
-    pub trusted_signers: BTreeMap<String, VerifyingKey>,
+    pub trusted_signers: Arc<protrus_gate::TrustStore>,
     /// `gate.signature.required` and `gate.review-enabled`, shared with the promotion gates.
     pub gate_switches: Arc<GateSwitches>,
     pub database_credentials: Option<Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>,
@@ -1407,9 +1423,9 @@ impl WorkerProcessResolver for VerifiedWorkerLaunchPolicy {
         } else {
             let key = self
                 .trusted_signers
-                .get(&signed.signer_key_id)
+                .key(&signed.signer_key_id)
                 .ok_or_else(|| format!("untrusted worker artifact signer {}", signed.signer_key_id))?;
-            signed.verify(key).map_err(|error| error.to_string())?;
+            signed.verify(&key).map_err(|error| error.to_string())?;
         }
         let digest = signed.bundle.digest().map_err(|error| error.to_string())?;
         if digest.0 != record.artifact_digest
@@ -1553,6 +1569,7 @@ pub struct WorkerProcessDeployment {
     /// `worker.auto-restart`: whether a crashed worker's module is redeployed (read at each crash).
     pub auto_restart: Arc<LiveAutoRestart>,
     gate_switches: Arc<GateSwitches>,
+    trust_stores: Vec<Arc<protrus_gate::TrustStore>>,
     /// `worker.shutdown-grace-ms`: how long a worker gets after SIGTERM on host shutdown.
     shutdown_grace_ms: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -1587,6 +1604,7 @@ impl WorkerProcessDeployment {
             approval_cell(self.service.clone()),
         )?;
         runtime_config::bind_gate_switches(&self.gate_switches, registry)?;
+        runtime_config::bind_signer_keys(&self.trust_stores, registry)?;
         registry.bind("worker.auto-restart", self.auto_restart.clone())?;
         let (get, set) = (self.shutdown_grace_ms.clone(), self.shutdown_grace_ms.clone());
         registry.bind(
@@ -1681,7 +1699,11 @@ impl WorkerProcessDeployment {
         shared_libs: Option<Arc<shared_lib::SharedLibStore>>,
     ) -> Result<Self, String> {
         config.validate()?;
-        let trusted_signers = config.trusted_signers()?;
+        let trust = Arc::new(protrus_gate::TrustStore::new(config.trusted_signers()?));
+        // `gate.signature.keys` reaches this deployment's signers and the lib store's alike.
+        let trust_stores: Vec<_> = std::iter::once(trust.clone())
+            .chain(shared_libs.as_ref().map(|store| store.trust()))
+            .collect();
         let artifacts: Arc<dyn ArtifactRepository> =
             Arc::new(FsArtifactRepository::new(&config.state_root));
         let database_credentials = build_db_scope_credentials(
@@ -1699,7 +1721,7 @@ impl WorkerProcessDeployment {
             control_socket_root: config.control_socket_root,
             allowed_capabilities: config.allowed_capabilities.clone(),
             artifacts: artifacts.clone(),
-            trusted_signers: trusted_signers.clone(),
+            trusted_signers: trust.clone(),
             gate_switches: gate_switches.clone(),
             database_credentials: database_credentials.clone(),
             stream_bridges: stream_bridges.clone(),
@@ -1712,7 +1734,7 @@ impl WorkerProcessDeployment {
             worker_proxy.clone(),
         ));
         let gates = GatePipeline::new(vec![
-            Arc::new(SignatureGate::with_switches(trusted_signers, gate_switches.clone())),
+            Arc::new(SignatureGate::with_trust(trust.clone(), gate_switches.clone())),
             Arc::new(CapabilityPolicyGate::new(config.allowed_capabilities).following(gate_switches.clone())),
         ]);
         let service = DeploymentService::new_with_dependencies_and_artifacts(
@@ -1743,6 +1765,7 @@ impl WorkerProcessDeployment {
             shared_libs,
             auto_restart: Arc::new(LiveAutoRestart::default()),
             gate_switches,
+            trust_stores,
             shutdown_grace_ms: Arc::new(std::sync::atomic::AtomicU64::new(5_000)),
         })
     }
@@ -3304,7 +3327,7 @@ mod tests {
             required_component_abi_version: 1,
             allowed_capabilities,
             artifacts,
-            trusted_signers,
+            trusted_signers: Arc::new(protrus_gate::TrustStore::new(trusted_signers)),
             control_secret: Arc::new(|| Ok(b"host-secret".to_vec())),
             database_credentials: None,
             shared_libs: None,

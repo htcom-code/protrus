@@ -99,6 +99,38 @@ pub fn bind_gate_switches(
     )
 }
 
+/// Binds `gate.signature.keys` (Java's Base64 X.509 Ed25519 keys, validated by the registry) to
+/// the trust stores the signature gates, launch resolvers and shared-lib gate read (design 30 D8).
+/// Each store keeps its own bootstrap signers; the configured keys are added to every one.
+pub fn bind_signer_keys(
+    trust_stores: &[Arc<protrus_gate::TrustStore>],
+    registry: &mut ConfigRegistry,
+) -> Result<(), String> {
+    let current = Arc::new(std::sync::Mutex::new(json!({})));
+    let (get, set, trust_stores) = (current.clone(), current, trust_stores.to_vec());
+    registry.bind(
+        "gate.signature.keys",
+        Arc::new(FnCell {
+            get: move || get.lock().expect("signer keys lock is not poisoned").clone(),
+            set: move |value: &Value| {
+                let keys = value
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(key_id, encoded)| {
+                        let key = protrus_config::ed25519_key_from_x509_base64(encoded.as_str()?).ok()?;
+                        Some((key_id.clone(), key))
+                    })
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                for trust in &trust_stores {
+                    trust.set_configured(keys.clone());
+                }
+                *set.lock().expect("signer keys lock is not poisoned") = value.clone();
+            },
+        }),
+    )
+}
+
 /// `module.request-timeout-ms` for worker and container topologies: the watchdog the proxy
 /// applies on the host leg, as Protean's `ModuleTimeoutFilter` wraps its reverse proxy.
 pub fn worker_request_timeout_cell(

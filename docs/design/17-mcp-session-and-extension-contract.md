@@ -242,7 +242,7 @@ trace surface가 붙었을 때만(`with_trace_surface`) `tools/list`에 넣는�
 | `SharedLibInvalidator`가 바뀐 jar를 쓴 module을 같은 revision 안에서 hot-swap rebind한다 | 아래 「무효화」 절대로 module을 **새 revision으로 재배포**한다(사용자 결정 ④). 실패하면 옛 revision이 sticky로 남는다 | module 이력에 lib 교체마다 revision이 하나 쌓인다 | `a_changed_shared_lib_rebinds_its_modules_and_a_failing_one_stays_sticky` |
 | `module.shared-lib-dir` seed jar가 모든 generation에 합쳐진다 | seed가 없다(그 key는 JVM 전용 X) | generation의 활성 집합은 store뿐이다 | — |
 | store가 bundle의 lib을 하나씩 저장하다 뒤 lib에서 실패하면 앞 lib만 남는다(generation은 그대로) | bundle 전체를 검사한 뒤에만 쓴다 | 거부된 bundle은 store를 바꾸지 않는다 | `malformed_input_is_rejected_and_a_rejected_bundle_writes_nothing` |
-| 신뢰 key는 `gate.signature.keys`(Base64 X.509) | host 부트스트랩 `trusted_signers_hex`(module 배포와 같은 trust store). 서명 형식(Base64 64-byte Ed25519)은 같다 | key 등록 위치만 다르다 | `signature_gate_is_off_by_default_and_verifies_when_required` |
+| 신뢰 key는 `gate.signature.keys`(Base64 X.509) | 같은 key(Java 형식, live) ∪ host 부트스트랩 `trusted_signers_hex`. module 배포와 같은 trust store다(설계 30 D8). 서명 형식(Base64 64-byte Ed25519)은 같다 | bootstrap signer도 신뢰된다 | `signature_gate_is_off_by_default_and_verifies_when_required` |
 | 빈 `module.shared-lib-store-dir`는 `java.io.tmpdir/protean-shared-libs` | `<state_root>/shared-libs` | host 상태가 한 root 아래에 남고 host끼리 섞이지 않는다 | `shared_lib_store_is_mounted_and_its_signature_switch_is_live` |
 | controller에 권한 검사가 없다 | REST 변경(deploy·remove)도 authorizer를 거친다(scope와 같다) | 거부되면 403 `FORBIDDEN` | `shared_lib_rest_changes_are_authorized_and_reads_are_not` |
 | multipart 누락은 Spring 기본 오류 JSON, 크기 한도는 Spring 기본(file 1MB, request 10MB) | 같은 문구의 `INVALID_ARGUMENT` problem, request 한도 10 MiB(file 한도 없음) | 오류가 problem 형식이다 | `shared_lib_rest_follows_protean_shared_lib_admin` |

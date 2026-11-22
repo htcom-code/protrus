@@ -53,9 +53,9 @@
 | key | tier | Protean 기본 | 분류 | Protrus 소비자 / 메모 |
 |---|---|---|---|---|
 | gate.tests-enabled | LIVE | true | P\* | test gate |
-| gate.review-enabled | LIVE | true | P (D1/D4) | false면 capability policy gate를 건너뛴다 |
+| gate.review-enabled | LIVE | true | P (D1/D4) | false면 capability policy gate를 건너뛴다. 세 토폴로지에서 bound(`GateSwitches`, 배포마다 읽음). worker·OCI는 launch 때도 같은 값을 읽는다 |
 | module.shared-lib.eager-invalidation | LIVE | true | P | 바뀐·지워진 lib을 쓰는 module을 새 revision으로 재배포(설계 17 §4.4 「무효화」). 세 토폴로지에서 bound |
-| gate.signature.required | LIVE | false → **Protrus true** | P (D1, non-parity 기본값) | false면 서명 검증을 건너뛴다 |
+| gate.signature.required | LIVE | false → **Protrus true** | P (D1, non-parity 기본값) | false면 서명 없는 artifact를 받는다. 서명이 있으면 늘 검증한다(설계 03 §4). 세 토폴로지에서 bound(`GateSwitches`). worker·OCI는 launch 때도 같은 값을 읽는다 |
 | gate.signature.shared-lib-required | LIVE | false | P | shared-lib store의 서명 gate(설계 17 §4.4). 세 토폴로지에서 bound |
 | gate.signature.keys | LIVE | {} | P | trusted signers (live 교체) |
 | gate.approval.required | LIVE | false | P | `DeploymentService::set_approval_required` (#10). 세 토폴로지 모두 bound |
@@ -124,6 +124,20 @@
   보안 경계 안에 내장되는 라이브러리이고, Protrus host는 단독 프로세스로 `/platform`을 직접 노출한다. 사용자
   영향: 서명 없는 배포를 받으려면 명시적으로 false로 둬야 한다. `gate.review-enabled=false`는 Protean처럼
   정적 검사 gate(Protrus에서는 capability policy)를 건너뛴다.
+  구현(2026-11-21): 두 key는 `protrus_gate::GateSwitches`에 bound이고 `SignatureGate`·`CapabilityPolicyGate`가 배포마다
+  읽는다(Java `PromotionPipeline.runGates`가 `props.getGate()`를 매번 읽는 것과 같다). 서명 없는 artifact는 envelope의
+  `signer_key_id`와 `signature`가 둘 다 빈 것이다. 서명 없는 artifact가 거부되면 사유는 Java 문구
+  `signature missing (signerKeyId/signature required) — module <id>`다.
+  non-parity 두 가지. ① `gate.signature.required=false`여도 서명이 붙어 있으면 검증한다(설계 03 §4). Java는 꺼져
+  있으면 서명을 보지 않는다. 사유: 잘못된 서명을 unsigned로 낮춰 받지 않는다. 사용자 영향: 신뢰하지 않는 key로
+  서명한 artifact는 key가 꺼져 있어도 `GATE_FAILED`(`signature`)다. 서명을 떼고 보내면 받는다. ② worker·OCI는
+  worker를 띄울 때마다(재시작·reconcile·auto-restart 포함) 그때의 두 값을 다시 적용한다. Java는 배포 때만 gate를
+  돈다. 사유: launch resolver의 서명·capability 재검증은 변조된 store를 막는 기존 방어선이고, 기본 설정에서 이를
+  약하게 하지 않는다. 사용자 영향: key를 끈 동안 배포한 서명 없는 module이나 허용 목록 밖 capability를 쓰는
+  module은 key를 다시 켠 뒤에는 worker·OCI에서 다시 뜨지 않는다(DEGRADED, 사유 기록). async-wasm은 launch 재검증이
+  없어 그대로 뜬다. migration: key를 다시 켜기 전에 서명한 artifact로 다시 배포한다. 검증: 단위 테스트
+  `the_gate_switches_are_read_at_each_deploy`, `a_launch_applies_the_gate_switches_current_at_that_launch`,
+  configuration 시나리오 C2·C33.
 - **D2 request timeout.** 기본 0은 Protean과 같이 요청 watchdog이 없다는 뜻이다. 0보다 크면 epoch deadline이
   되고, 넘기면 503을 낸다(Protean과 같은 status). 0일 때도 호출당 fuel 한도는 내부 안전망으로 남아 guest가
   host를 무한히 점유하지 못한다. fuel 한도는 config key가 아니다.
@@ -181,7 +195,7 @@
      problem을 result `_meta["org.htcom.protean/problem"]`에, abort 시 `outcomes` 확장)가 Java와 같다. set은 `ControlAction::Configure`로
      인가하고, 거부되면 `PERMISSION_DENIED`(`action: CUSTOM`, `tool`)다. Java처럼 MCP가 켜져 있을 때만 보인다.
    - 세 `execution_mode` 모두 `/platform/config`를 마운트하고 부트스트랩 `config` map으로 레지스트리를 초기화한다.
-   - bound key: `gate.approval.required`(세 토폴로지), `worker.auto-restart`(worker), `worker.container.auto-restart`(OCI),
+   - bound key: `gate.approval.required`·`gate.signature.required`·`gate.review-enabled`(세 토폴로지), `worker.auto-restart`(worker), `worker.container.auto-restart`(OCI),
      `worker.db.allow-destroy`(DB provisioning이 있는 worker·OCI), `gate.signature.shared-lib-required`(세 토폴로지), `module.shared-lib.eager-invalidation`(세 토폴로지),
      `mcp.strict-schema`(MCP가 켜졌을 때), `mcp.authorization.*` 세 목록(`mcp.authorization.resource`가 있을 때),
      `module.request-timeout-ms`(세 토폴로지), `worker.container.image`·`memory`·`pids-limit`·`seccomp`·`db-host`·`network`(OCI).

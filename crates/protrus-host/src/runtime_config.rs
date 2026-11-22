@@ -75,6 +75,30 @@ where
     })
 }
 
+/// Binds `gate.signature.required` and `gate.review-enabled` to the switches the promotion
+/// gates and the launch resolvers read (design 30 D1/D4).
+pub fn bind_gate_switches(
+    switches: &Arc<protrus_gate::GateSwitches>,
+    registry: &mut ConfigRegistry,
+) -> Result<(), String> {
+    let (get, set) = (switches.clone(), switches.clone());
+    registry.bind(
+        "gate.signature.required",
+        Arc::new(FnCell {
+            get: move || json!(get.signature_required()),
+            set: move |value: &Value| set.set_signature_required(value.as_bool().unwrap_or(true)),
+        }),
+    )?;
+    let (get, set) = (switches.clone(), switches.clone());
+    registry.bind(
+        "gate.review-enabled",
+        Arc::new(FnCell {
+            get: move || json!(get.review_enabled()),
+            set: move |value: &Value| set.set_review_enabled(value.as_bool().unwrap_or(true)),
+        }),
+    )
+}
+
 /// `module.request-timeout-ms` for worker and container topologies: the watchdog the proxy
 /// applies on the host leg, as Protean's `ModuleTimeoutFilter` wraps its reverse proxy.
 pub fn worker_request_timeout_cell(

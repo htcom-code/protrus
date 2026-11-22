@@ -16,11 +16,14 @@
     "cfg-approval-1": {"module": "cfg-approval", "version": "1", "component": "ip-echo", "revision": 1,
                        "routes": [{"method": "POST", "path": "/ip/echo"}]},
     "wk-unsigned-1": {"module": "wk-unsigned", "version": "1", "component": "wk-calc", "revision": 1,
-                      "unsigned": true, "routes": [{"method": "POST", "path": "/sig/ping"}]}
+                      "unsigned": true, "routes": [{"method": "POST", "path": "/sig/ping"}]},
+    "cfg-review-1": {"module": "cfg-review", "version": "1", "component": "ip-echo", "revision": 1,
+                     "capabilities": ["observe"], "routes": [{"method": "POST", "path": "/ip/echo"}]},
+    "wk-unsigned-2": {"module": "wk-unsigned", "version": "1", "component": "wk-calc", "revision": 1,
+                      "unsigned": true, "routes": [{"method": "POST", "path": "/wk/square"}]}
   },
   "not_applicable": [
     {"id": "C1, C9", "reason": "The unit-test gate and its captured output are not ported (gate.tests-enabled, mcp.capture-test-output: design 30, P*)."},
-    {"id": "C2", "reason": "The bytecode review gate is Java-only; Protrus gates components by capability policy (design 12)."},
     {"id": "C4 timeout", "reason": "A module cannot block for seconds: components have no clock or sleep import and run under fuel, so a long request ends on fuel first. The run checks the key is live and requests run under it; the 503 mapping is unit-tested (protrus-runtime-wasm, protrus-web)."},
     {"id": "C10", "reason": "Java's /__admin/* surface has no Protrus counterpart; the control plane is /platform (AGENTS.md)."},
     {"id": "C15, C16", "reason": "Internal tuning without a black-box signal, as in the runbook."},
@@ -44,6 +47,32 @@
       {"id": "C5 off", "note": "metrics are off by default",
        "do": {"mcp": "protean.module_metrics", "arguments": {}},
        "expect": {"is_error": false, "structured": {"enabled": false}, "structured_len": {"metrics": 0}}}
+    ]},
+    {"id": "C2", "steps": [
+      {"id": "C2", "note": "the review gate is Protrus's capability policy (design 30 D4): a capability the host does not allow is rejected (Java: gate=review)",
+       "do": {"mcp": "protean.deploy_module", "deploy": "cfg-review-1"},
+       "expect": {"is_error": true, "text_contains": "[GATE_FAILED] promotion gate policy failed",
+                  "problem": {"code": "GATE_FAILED", "gate": "policy"}}},
+      {"id": "C2", "note": "gate.review-enabled is LIVE",
+       "do": {"mcp": "config.set", "arguments": {"changes": {"gate.review-enabled": false}}},
+       "expect": {"is_error": false}},
+      {"id": "C2", "note": "with the review gate off the same module deploys",
+       "do": {"mcp": "protean.deploy_module", "deploy": "cfg-review-1"},
+       "expect": {"is_error": false}},
+      {"id": "C2", "do": {"http": "POST", "path": "/ip/echo", "body": "reviewed"},
+       "expect": {"status": 200, "body": "echo=reviewed"}}
+    ]},
+    {"id": "C33 off", "config": {"gate.signature.required": false}, "steps": [
+      {"id": "C33", "note": "with gate.signature.required=false an unsigned deploy is accepted (Java's default)",
+       "do": {"mcp": "protean.deploy_module", "deploy": "wk-unsigned-2"},
+       "expect": {"is_error": false}},
+      {"id": "C33", "do": {"http": "POST", "path": "/wk/square", "body": "9"},
+       "expect": {"status": 200}},
+      {"id": "C33", "note": "the key is LIVE: turned back on, the next unsigned deploy is rejected",
+       "do": {"mcp": "config.set", "arguments": {"changes": {"gate.signature.required": true}}},
+       "expect": {"is_error": false}},
+      {"id": "C33", "do": {"mcp": "protean.deploy_module", "deploy": "wk-unsigned-1"},
+       "expect": {"is_error": true, "problem": {"code": "GATE_FAILED", "gate": "signature"}}}
     ]},
     {"id": "C3", "config": {"gate.approval.required": true}, "steps": [
       {"id": "C3", "note": "deploy waits for approval",

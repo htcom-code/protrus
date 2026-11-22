@@ -313,6 +313,11 @@ impl SignedArtifact {
             signature,
         })
     }
+    /// Names no signer and carries no signature: what `gate.signature.required=false` admits.
+    /// An artifact with either one set is signed and must verify (design 03 §4).
+    pub fn is_unsigned(&self) -> bool {
+        self.signer_key_id.is_empty() && self.signature.is_empty()
+    }
     pub fn verify(&self, key: &VerifyingKey) -> Result<(), ArtifactError> {
         let signature = self
             .signature

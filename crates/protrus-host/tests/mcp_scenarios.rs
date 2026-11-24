@@ -90,6 +90,9 @@ struct ArtifactSpec {
     /// Protean's descriptor `isolationMode` (`in-process`, `worker`, `container`).
     #[serde(default)]
     isolation_mode: Option<String>,
+    /// Host services the module reaches (`service@version`, Protean `bridgedInterfaces`).
+    #[serde(default)]
+    bridged_services: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -596,7 +599,7 @@ fn deploy_arguments(spec: &ArtifactSpec, key: &SigningKey, idempotency_key: &str
                 exports: spec.exports.clone(),
                 uses: spec.uses.clone(),
                 isolation_mode: spec.isolation_mode.clone(),
-                bridged_services: Vec::new(),
+                bridged_services: spec.bridged_services.clone(),
                 api_version: "protrus/v1".into(),
                 kind: "module".into(),
                 id: module_id.clone(),

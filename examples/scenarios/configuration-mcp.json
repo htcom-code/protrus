@@ -23,10 +23,10 @@
                       "unsigned": true, "routes": [{"method": "POST", "path": "/wk/square"}]}
   },
   "not_applicable": [
-    {"id": "C1, C9", "reason": "The unit-test gate and its captured output are not ported (gate.tests-enabled, mcp.capture-test-output: design 30, P*)."},
+    {"id": "C1, C9", "reason": "The unit-test gate runs in inprocess-mcp.json (S3 turns gate.tests-enabled on and checks C1 and C9 there)."},
     {"id": "C4 timeout", "reason": "A module cannot block for seconds: components have no clock or sleep import and run under fuel, so a long request ends on fuel first. The run checks the key is live and requests run under it; the 503 mapping is unit-tested (protrus-runtime-wasm, protrus-web)."},
     {"id": "C15, C16", "reason": "Internal tuning without a black-box signal, as in the runbook."},
-    {"id": "C17-C23", "reason": "Worker packing, warm pool, RPC bridge, and shared-lib-dir are not ported (P*) or JVM-only; C19 auto-restart runs in worker-mcp.json."},
+    {"id": "C17-C23", "reason": "The worker track runs in worker-mcp.json: C17/C18 as S16 and S16 min-warm, C19 as S7 opt-in, C20's refusal with the bridge off as C20 (the bridged call itself needs a host service the embedding application registers: modules_reach_declared_host_services_in_process_and_over_the_worker_rpc_bridge, design 30 D12). C21/C22 bridge auth is replaced by private socket permissions (design 30 D5, X). C23 shared-lib-dir is JVM classpath (X); shared libs run in shared-lib-mcp.json."},
     {"id": "C24-C32", "reason": "Container and DB provisioning need Docker; they belong to the container and shared-lib runbooks."}
   ],
   "runs": [

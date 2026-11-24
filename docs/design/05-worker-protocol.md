@@ -315,7 +315,15 @@ worker에 SIGTERM을 보내고, `worker.shutdown-grace-ms`(그 시점의 값, �
 반드시 reap한다. 0이면 바로 SIGKILL이다. worker는 병렬로 정리하고 control socket과 debug secret 파일도 지운다.
 결과는 stderr `{"event":"protrus_worker_shutdown","workers":N,"grace_ms":G}`다. 자식 프로세스는 부모가 끝나도
 죽지 않으므로 이 정리가 없으면 worker가 고아로 남는다. host가 비정상 종료(SIGKILL·crash)하면 이 경로를 타지
-않는다(Java도 같다). OCI pair의 종료 정리(Java `ContainerWorkerIsolation.shutdown`)는 아직 이식하지 않았다.
+않는다(Java도 같다).
+
+OCI host도 정상 종료하면 Protean `ContainerWorkerIsolation.shutdown`(`@PreDestroy`)처럼 소유한 pair를 모두 retire한다.
+pair-watch scheduler를 먼저 멈추고, 등록된 pair를 모두 retiring으로 fence해 그 exit가 crash로 잡히지 않게 한 뒤,
+worker와 gateway container를 drain 없이 `docker rm -f`한다(Java `retire`와 같다). 결과는 stderr
+`{"event":"protrus_oci_shutdown","pairs":N,"failed":[{"runtime_id":…,"error":…}]}`다. detached container는 host가 끝나도
+남으므로 이 정리가 없으면 다음 기동이 남은 container를 상대해야 한다(그 경우의 안전망은 위의 spawn 전 same-name 제거다).
+scope 자격증명 사본은 revision을 넘어 재사용하므로 지우지 않는다. 검증은 container 시나리오 `Shutdown` 단계(Docker):
+graceful stop 뒤 module container가 없고, 재기동이 stored module을 새 container로 다시 서비스한다.
 
 container profile의 최소값은 non-root user, read-only rootfs, 명시된 writable tmpfs, dropped Linux
 capabilities, resource limit, seccomp, private control network다. 네트워크 egress 차단은 profile 이름만으로

@@ -179,6 +179,15 @@
     {"id": "debug", "do": {"http": "POST", "path": "/ip/echo", "body": "free"},
      "expect": {"status": 200, "body": "echo=free"}},
 
+    {"id": "Shutdown", "note": "Java ContainerWorkerIsolation.shutdown: a graceful host stop retires every container it owns",
+     "do": {"stop_host": true}, "expect": {}},
+    {"id": "Shutdown", "do": {"container": "wk-calc"}, "expect": {"status": 404}},
+    {"id": "Shutdown", "do": {"container": "ip-echo"}, "expect": {"status": 404}},
+    {"id": "Shutdown", "note": "the next start reconciles the stored modules onto fresh containers without a name collision",
+     "do": {"restart_host": true}, "expect": {}},
+    {"id": "Shutdown", "do": {"http": "POST", "path": "/wk/square", "body": "9"}, "until_ms": 30000,
+     "expect": {"status": 200, "body": "square=81"}},
+
     {"id": "Cleanup", "do": {"mcp": "protean.uninstall_module", "arguments": {"id": "ip-echo"}},
      "expect": {"is_error": false}},
     {"id": "Cleanup", "do": {"mcp": "protean.uninstall_module", "arguments": {"id": "wk-calc"}},

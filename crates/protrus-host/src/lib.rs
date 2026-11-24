@@ -2928,16 +2928,15 @@ where
 /// Registry-aware production watcher. A successful stored reconciliation has
 /// created a replacement pair through the deployment owner; this wrapper
 /// swaps the consumed one-shot watcher for that replacement identity.
+type OciServiceReconcileTrigger = ReapingDeploymentReconcileTrigger<
+    HostModuleStore,
+    DockerCliEngine,
+    VerifiedOciLaunchPolicy,
+    ModeRoutedBackend<Arc<OciFactory>>,
+>;
+
 struct RegisteredOciFactoryWatch {
-    inner: OciCrashWatcher<
-        DockerCliEngine,
-        ReapingDeploymentReconcileTrigger<
-            HostModuleStore,
-            DockerCliEngine,
-            VerifiedOciLaunchPolicy,
-            ModeRoutedBackend<Arc<OciFactory>>,
-        >,
-    >,
+    inner: OciCrashWatcher<DockerCliEngine, OciServiceReconcileTrigger>,
     runtime_id: String,
     record: ModuleRecord,
     factory: Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,

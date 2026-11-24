@@ -101,8 +101,9 @@ Non-parity:
 
 Rust has no Java controller FQCN, Spring shared-bean wiring, or Java RPC bridge. `ModuleStatus`
 therefore sets `controllerFqcn=null`, `needsSharedBeans=false`, and `bridgedInterfaces=[]`.
-`mode` is the topology's isolation mode (`in-process` for Wasm, `worker`, `container`), which
-`list_modules`' `mode` filter and `/platform/runtimes` use. Earlier builds reported the constant
+`mode` is the isolation mode the module runs under (`in-process`, `worker`, `container`; design 30 D10). A worker
+host runs a module whose manifest names `in-process` on `main` and the rest in workers, so one host reports both.
+`list_modules`' `mode` filter and `/platform/runtimes` use it. Earlier builds reported the constant
 `"rust"`, which matched none of Java's mode names. Every Protrus artifact is signature-gated, so `trustTier="TRUSTED"`. Its `version`
 is the durable numeric revision rather than Java's author-supplied version string; Rust-specific
 `observedState`, `artifactDigest`, `dependencyGenerations`, and `stickyReason` are additive fields.
@@ -137,8 +138,9 @@ worker, warm and retiring ones included. The platform then fills `moduleIds` by 
   record each runtime when it is prepared (start time, the record's scope) and report it `RETIRING` while
   `drain_and_stop` runs, then drop it. `DeploymentService::runtimes()` adds `main` (`in-process`, the service's start
   time) and fills `moduleIds` from the active modules whose status `runtimeId` it is.
-- `RuntimeBackend::isolation_mode()` names the topology's mode (`in-process`, `worker`, `container`); module status
-  reports it as `mode`.
+- `RuntimeBackend::isolation_mode()` names the topology's mode (`in-process`, `worker`, `container`). Module status
+  reports `DeploymentService::isolation_mode_of`: the mode the module was routed to (design 30 D10), which on a
+  single-mode host is the topology's.
 - REST returns the list in platform order; reads are not authorized, as for the other `GET /platform/*` routes.
 - The OCI control plane now forwards `runtimeId` from the deployment service. It previously dropped it, so OCI module
   status reported no `runtimeId`.

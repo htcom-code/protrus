@@ -87,6 +87,9 @@ struct ArtifactSpec {
     exports: Vec<String>,
     #[serde(default)]
     uses: Vec<String>,
+    /// Protean's descriptor `isolationMode` (`in-process`, `worker`, `container`).
+    #[serde(default)]
+    isolation_mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -332,6 +335,7 @@ fn oci_setup(
                 module_kind: None,
                 exports: Vec::new(),
                 uses: Vec::new(),
+                isolation_mode: None,
                 api_version: "protrus/v1".into(),
                 kind: "gateway-profile".into(),
                 id: ModuleId::parse("gateway-profile").unwrap(),
@@ -590,6 +594,7 @@ fn deploy_arguments(spec: &ArtifactSpec, key: &SigningKey, idempotency_key: &str
                 module_kind: spec.module_kind.clone(),
                 exports: spec.exports.clone(),
                 uses: spec.uses.clone(),
+                isolation_mode: spec.isolation_mode.clone(),
                 api_version: "protrus/v1".into(),
                 kind: "module".into(),
                 id: module_id.clone(),

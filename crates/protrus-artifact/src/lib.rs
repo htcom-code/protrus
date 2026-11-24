@@ -57,6 +57,11 @@ pub struct ManifestV1 {
     /// The LIBRARY modules this module links, by module id (Protean's `uses`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uses: Vec<String>,
+    /// Protean's descriptor `isolationMode`: `in-process`, `worker` or `container`. Absent runs
+    /// the module under the host's live `isolation.mode` and keeps older artifact digests
+    /// unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation_mode: Option<String>,
 }
 
 /// Protean `ModuleKind.LIBRARY`.
@@ -423,6 +428,7 @@ mod tests {
                 module_kind: None,
                 exports: Vec::new(),
                 uses: Vec::new(),
+                isolation_mode: None,
                 api_version: "protrus.io/v1alpha1".into(),
                 kind: "Module".into(),
                 id: ModuleId::parse("hello").unwrap(),

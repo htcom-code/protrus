@@ -92,8 +92,8 @@ async fn serve_worker(
         scopes.bind_config(&mut registry)?;
     }
     // Workers report guest traps through the proxy (design 17 §5.1), as reconcile may already
-    // serve requests.
-    let trace_store = Arc::new(TraceStore::new(1));
+    // serve requests; in-process modules record into the same store.
+    let trace_store = deployment.traces.clone();
     deployment
         .worker_proxy
         .record_traps_into(trace_store.traps().clone());
@@ -112,10 +112,11 @@ async fn serve_worker(
     let mount = mcp.mount(&mut registry, move |listener| service.add_change_listener(listener))?;
     let application = with_scopes(
         protrus_web::with_debug_surface(
-            protrus_web::router_with_worker_dispatch_and_mcp(
+            protrus_web::router_with_mixed_dispatch_and_mcp(
                 deployment.service.clone(),
                 deployment.router.clone(),
                 deployment.worker_proxy.clone(),
+                deployment.invocations.clone(),
                 mount,
                 authorizer.clone(),
             ),

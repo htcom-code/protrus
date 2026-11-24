@@ -632,6 +632,11 @@ pub struct DeploymentService<S: ModuleStore, B: RuntimeBackend> {
     shared_libs: Option<Arc<dyn SharedLibCatalog>>,
     /// Whether LIBRARY modules and `uses` are served (the in-process topology, design 01 §6).
     libraries: bool,
+    /// Per-module isolation routing (Protean `strategies` + `moduleMode`). `None` serves every
+    /// module under the backend's one mode, as a single-topology host does.
+    isolation: Option<Arc<protrus_core::IsolationModes>>,
+    /// Live `worker.db.auto-provision`, for Protean's in-process scope guard.
+    auto_provision: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     candidate_probe: Option<Arc<dyn CandidateProbe>>,
     active_leases: Mutex<BTreeMap<ModuleId, Vec<GenerationLease>>>,
     draining_leases: Mutex<BTreeMap<(ModuleId, protrus_core::Revision), Vec<GenerationLease>>>,
@@ -712,6 +717,8 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
             dependencies,
             artifacts,
             data_plane: None,
+            isolation: None,
+            auto_provision: None,
             shared_libs: None,
             libraries: false,
             candidate_probe: None,
@@ -748,6 +755,90 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
         self.data_plane = Some(data_plane);
         self
     }
+    /// Routes each module to the isolation mode its manifest names (else the live default), as
+    /// Protean's `ModulePlatform` does over its strategies. The backend and data plane read the
+    /// routed mode from `modes`.
+    pub fn with_isolation_modes(mut self, modes: Arc<protrus_core::IsolationModes>) -> Self {
+        self.isolation = Some(modes);
+        self
+    }
+    /// The live `worker.db.auto-provision`: while on, an in-process module that declares a scope
+    /// is refused, as Protean's `InProcessIsolation.checkScope` does.
+    pub fn with_auto_provision(mut self, enabled: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.auto_provision = Some(enabled);
+        self
+    }
+    pub fn isolation_modes(&self) -> Option<&Arc<protrus_core::IsolationModes>> {
+        self.isolation.as_ref()
+    }
+    /// Protean `effectiveMode`: the mode a module is deployed under, else the one its manifest
+    /// would resolve to now; a single-topology host answers its backend's mode.
+    pub fn isolation_mode_of(&self, record: &ModuleRecord) -> String {
+        let Some(modes) = &self.isolation else {
+            return self.backend.isolation_mode().to_owned();
+        };
+        modes.mode_of(&record.module_id).unwrap_or_else(|| {
+            let requested = self
+                .artifacts
+                .load(&ArtifactDigest(record.artifact_digest.clone()))
+                .ok()
+                .flatten()
+                .and_then(|signed| signed.bundle.manifest.isolation_mode);
+            modes.resolve(requested.as_deref())
+        })
+    }
+    /// Protean's mode routing ahead of the gates: the mode the request runs under, or `None` on
+    /// a single-topology host. `inherit` is set for the server's own redeploys (propagation,
+    /// rollback, crash restart), which keep the mode the module runs under as Java's
+    /// `moduleMode.getOrDefault` does.
+    fn route_isolation_mode(
+        &self,
+        request: &DeployRequest,
+        inherit: bool,
+    ) -> Result<Option<String>, DeploymentError> {
+        let Some(modes) = &self.isolation else {
+            return Ok(None);
+        };
+        let manifest = request.signed_artifact.as_ref().map(|signed| &signed.bundle.manifest);
+        let module_id = &request.record.module_id;
+        let current = modes.mode_of(module_id);
+        let mode = match (&current, inherit) {
+            (Some(current), true) => current.clone(),
+            _ => modes.resolve(manifest.and_then(|manifest| manifest.isolation_mode.as_deref())),
+        };
+        if !modes.is_available(&mode) {
+            return Err(DeploymentError::Conflict(format!(
+                "unknown isolation mode: {mode} (available: {})",
+                modes.available_list()
+            )));
+        }
+        if let Some(current) = current
+            && current != mode
+        {
+            return Err(DeploymentError::Conflict(format!(
+                "cannot change the isolation mode of module '{module_id}' via update ({current} -> {mode}); uninstall and install to change the mode"
+            )));
+        }
+        let scope = request
+            .record
+            .scope
+            .clone()
+            .or_else(|| manifest.and_then(|manifest| manifest.scope.clone()))
+            .filter(|scope| !scope.trim().is_empty());
+        if mode == protrus_core::IN_PROCESS_MODE
+            && let Some(scope) = scope
+        {
+            if self.auto_provision.as_ref().is_some_and(|enabled| enabled()) {
+                return Err(DeploymentError::Conflict(format!(
+                    "module '{module_id}' declares scope '{scope}' but is routed to in-process isolation, which cannot bind to a per-scope database — deploy it with worker or container isolation (isolation.mode / the module's isolation_mode)"
+                )));
+            }
+            eprintln!(
+                "{{\"event\":\"protrus_in_process_scope_ignored\",\"module_id\":\"{module_id}\",\"scope\":\"{scope}\"}}"
+            );
+        }
+        Ok(Some(mode))
+    }
     /// Binds the shared libs a signed manifest declares to `catalog`'s current generations.
     pub fn with_shared_lib_catalog(mut self, catalog: Arc<dyn SharedLibCatalog>) -> Self {
         self.shared_libs = Some(catalog);
@@ -762,8 +853,12 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
     /// Shared-lib generations are the server's to choose: whatever the caller put in the record
     /// is replaced by the current generation of each lib the signed manifest declares, in its
     /// order. A record without a signed artifact keeps its generations.
-    fn bind_shared_libs(&self, request: &mut DeployRequest) -> Result<(), DeploymentError> {
-        self.bind_libraries(request)?;
+    fn bind_shared_libs(
+        &self,
+        request: &mut DeployRequest,
+        mode: Option<&str>,
+    ) -> Result<(), DeploymentError> {
+        self.bind_libraries(request, mode)?;
         let Some(signed) = &request.signed_artifact else {
             return Ok(());
         };
@@ -787,7 +882,11 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
     /// LIBRARY modules (design 01 §6, Protean `ModuleKind.LIBRARY`): a LIBRARY publishes the
     /// generation `library:<id>@<revision>:<digest>`; a module's signed `uses` binds each named
     /// library's current generation, as Protean's `resolveParentTier` does. Messages are Protean's.
-    fn bind_libraries(&self, request: &mut DeployRequest) -> Result<(), DeploymentError> {
+    fn bind_libraries(
+        &self,
+        request: &mut DeployRequest,
+        mode: Option<&str>,
+    ) -> Result<(), DeploymentError> {
         let Some(signed) = &request.signed_artifact else {
             return Ok(());
         };
@@ -801,11 +900,22 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
             )));
         }
         let library = manifest.is_library();
-        if (library || !manifest.uses.is_empty()) && !self.libraries {
-            return Err(DeploymentError::Conflict(
-                "LIBRARY modules and `uses` run on the in-process (async-wasm) topology (design 01 §6)"
-                    .into(),
-            ));
+        if library || !manifest.uses.is_empty() {
+            match mode {
+                Some(mode) if !self.libraries || mode != protrus_core::IN_PROCESS_MODE => {
+                    return Err(DeploymentError::Conflict(format!(
+                        "LIBRARY modules and `uses` run on in-process isolation (design 01 §6); module '{}' is routed to {mode}",
+                        request.record.module_id
+                    )));
+                }
+                None if !self.libraries => {
+                    return Err(DeploymentError::Conflict(
+                        "LIBRARY modules and `uses` run on the in-process (async-wasm) topology (design 01 §6)"
+                            .into(),
+                    ));
+                }
+                _ => {}
+            }
         }
         if library && !request.routes.is_empty() {
             return Err(DeploymentError::InvalidState(
@@ -1136,7 +1246,7 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
                     .artifacts
                     .load(&ArtifactDigest(consumer.artifact_digest.clone()))
                     .map_err(|error| DeploymentError::ArtifactRepository(error.to_string()))?;
-                self.deploy(DeployRequest {
+                self.redeploy(DeployRequest {
                     idempotency_key: idempotency_key(&module_id, &expected),
                     expected_revision: Some(expected),
                     record: consumer,
@@ -1327,7 +1437,12 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
     }
 
     pub fn deploy(&self, request: DeployRequest) -> Result<DeploymentOutcome, DeploymentError> {
-        self.deploy_with_approval(request, false, &NoDeployProgress)
+        self.deploy_with_approval(request, false, &NoDeployProgress, false)
+    }
+    /// `deploy` for the server's own redeploy of an installed module (propagation, rollback,
+    /// crash restart): the module keeps the isolation mode it runs under.
+    fn redeploy(&self, request: DeployRequest) -> Result<DeploymentOutcome, DeploymentError> {
+        self.deploy_with_approval(request, false, &NoDeployProgress, true)
     }
     /// `deploy`, telling `progress` each stage: gates, prepare, and verification are checkpoints;
     /// awaiting approval and active are reported after the fact.
@@ -1336,7 +1451,7 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
         request: DeployRequest,
         progress: &dyn DeployProgress,
     ) -> Result<DeploymentOutcome, DeploymentError> {
-        self.deploy_with_approval(request, false, progress)
+        self.deploy_with_approval(request, false, progress, false)
     }
     /// Protean `ModulePlatform.addChangeListener`: after a deploy (install, update, rollback,
     /// propagation), approval, rejection, or uninstall succeeds, the listener is told the module
@@ -1364,8 +1479,28 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
         request: DeployRequest,
         approved: bool,
         progress: &dyn DeployProgress,
+        inherit_mode: bool,
     ) -> Result<DeploymentOutcome, DeploymentError> {
-        let outcome = self.deploy_unobserved(request, approved, progress)?;
+        // A failed install leaves no mode behind; an update keeps the one it already had.
+        let module_id = request.record.module_id.clone();
+        let mode_before = self
+            .isolation
+            .as_ref()
+            .map(|modes| modes.mode_of(&module_id));
+        let outcome = self
+            .deploy_unobserved(request, approved, progress, inherit_mode)
+            .inspect_err(|_| {
+                if let (Some(modes), Some(before)) = (&self.isolation, mode_before) {
+                    match before {
+                        Some(mode) => {
+                            modes.assign(&module_id, &mode);
+                        }
+                        None => {
+                            modes.release(&module_id);
+                        }
+                    }
+                }
+            })?;
         if outcome.disposition != DeploymentDisposition::Duplicate {
             self.notify_changed(&outcome.record.module_id);
         }
@@ -1376,11 +1511,14 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
         mut request: DeployRequest,
         approved: bool,
         progress: &dyn DeployProgress,
+        inherit_mode: bool,
     ) -> Result<DeploymentOutcome, DeploymentError> {
         request.record.routes = Self::route_specs(&request.routes);
         request.record.sticky_reason = None;
+        // Protean routes the mode first: mode -> compatibility -> gates.
+        let mode = self.route_isolation_mode(&request, inherit_mode)?;
         if !approved {
-            self.bind_shared_libs(&mut request)?;
+            self.bind_shared_libs(&mut request, mode.as_deref())?;
         }
         let mut keys = self
             .idempotency
@@ -1467,6 +1605,9 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
         progress
             .checkpoint("prepare")
             .map_err(DeploymentError::Cancelled)?;
+        if let (Some(modes), Some(mode)) = (&self.isolation, &mode) {
+            modes.assign(&request.record.module_id, mode);
+        }
         let mut preparing = request.record.clone();
         preparing.observed_state = ObservedState::Preparing;
         self.store.save(&preparing).map_err(Self::store_error)?;
@@ -1641,7 +1782,7 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
         }
         active_request.record = pending;
         active_request.record.desired_state = DesiredState::Active;
-        self.deploy_with_approval(active_request, true, &NoDeployProgress)
+        self.deploy_with_approval(active_request, true, &NoDeployProgress, false)
     }
     pub fn approve_pending(
         &self,
@@ -1764,6 +1905,9 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
             .expect("active lease lock is not poisoned")
             .remove(module_id);
         self.dependencies.unbind(module_id);
+        if let Some(modes) = &self.isolation {
+            modes.release(module_id);
+        }
         self.audit_event(operation, &record, "absent");
         self.notify_changed(module_id);
         Ok(())
@@ -1772,7 +1916,7 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
     /// The caller resolves the historical artifact and routes, then submits it as
     /// a normal active candidate. This keeps storage independent of artifact IO.
     pub fn rollback(&self, request: DeployRequest) -> Result<DeploymentOutcome, DeploymentError> {
-        self.deploy(request)
+        self.redeploy(request)
     }
     pub fn rollback_stored(
         &self,
@@ -1879,7 +2023,7 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
                 .map_err(|error| DeploymentError::Runtime(error.to_string()))?;
         }
         self.deactivate_data_plane(&record);
-        let result = self.deploy(self.stored_request(
+        let result = self.redeploy(self.stored_request(
             &record,
             format!(
                 "restart:{}:{}:{attempt}",
@@ -2043,6 +2187,7 @@ mod tests {
                 module_kind: None,
                 exports: Vec::new(),
                 uses: Vec::new(),
+                isolation_mode: None,
             },
             files: BTreeMap::new(),
             },
@@ -2456,6 +2601,7 @@ mod tests {
                 module_kind: None,
                 exports: Vec::new(),
                 uses: Vec::new(),
+                isolation_mode: None,
                 api_version: "protrus.io/v1alpha1".into(),
                 kind: "Module".into(),
                 id: request.record.module_id.clone(),
@@ -2510,6 +2656,167 @@ mod tests {
                 runtime("worker-0", protrus_core::RuntimeState::Retiring),
             ]
         }
+    }
+
+    /// A signed request whose manifest names `mode` and `scope`, re-signed so the digest holds.
+    fn mode_request(
+        key: &str,
+        revision: u64,
+        mode: Option<&str>,
+        scope: Option<&str>,
+    ) -> DeployRequest {
+        let signing_key = SigningKey::from_bytes(&[5; 32]);
+        let mut request = signed_request(key, revision, "/mode", vec![], &signing_key);
+        let mut bundle = request.signed_artifact.take().unwrap().bundle;
+        bundle.manifest.isolation_mode = mode.map(str::to_owned);
+        bundle.manifest.scope = scope.map(str::to_owned);
+        let signed = SignedArtifact::sign(bundle, "release", &signing_key).unwrap();
+        request.record.artifact_digest = signed.bundle.digest().unwrap().0;
+        request.signed_artifact = Some(signed);
+        request
+    }
+    /// Records the routed mode each prepare sees, as a mode-routing backend reads it.
+    struct ModeBackend {
+        modes: Arc<protrus_core::IsolationModes>,
+        prepared: Arc<Mutex<Vec<String>>>,
+        fail_verify: bool,
+    }
+    impl RuntimeBackend for ModeBackend {
+        fn prepare(&self, record: &ModuleRecord) -> Result<(), RuntimeError> {
+            self.prepared
+                .lock()
+                .unwrap()
+                .push(self.modes.mode_of(&record.module_id).unwrap_or_default());
+            Ok(())
+        }
+        fn verify(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            if self.fail_verify {
+                return Err(RuntimeError { phase: "verify", message: "fixture".into() });
+            }
+            Ok(())
+        }
+        fn activate(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn drain_and_stop(&self, _: &ModuleRecord) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+    }
+    type ModeService = DeploymentService<MemoryStore, ModeBackend>;
+    fn mixed_service(
+        fail_verify: bool,
+    ) -> (ModeService, Arc<protrus_core::IsolationModes>, Arc<Mutex<Vec<String>>>) {
+        let modes = Arc::new(
+            protrus_core::IsolationModes::new(["in-process", "worker"], "worker").unwrap(),
+        );
+        let prepared = Arc::new(Mutex::new(Vec::new()));
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            ModeBackend {
+                modes: modes.clone(),
+                prepared: prepared.clone(),
+                fail_verify,
+            },
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        )
+        .with_isolation_modes(modes.clone());
+        (service, modes, prepared)
+    }
+
+    #[test]
+    fn each_module_runs_under_its_manifest_mode_or_the_live_default() {
+        let (service, modes, prepared) = mixed_service(false);
+        let hello = ModuleId::parse("hello").unwrap();
+        service.deploy(mode_request("default", 1, None, None)).unwrap();
+        assert_eq!(*prepared.lock().unwrap(), ["worker"]);
+        let record = service.module_record(&hello).unwrap().unwrap();
+        assert_eq!(service.isolation_mode_of(&record), "worker");
+
+        // isolation.mode is FUTURE: the deployed module keeps its mode, and an update that
+        // resolves to the new default is Protean's mode change, refused before any work.
+        modes.set_default("in-process");
+        let refused = service.deploy(mode_request("update", 2, None, None)).unwrap_err();
+        assert!(matches!(refused, DeploymentError::Conflict(_)), "{refused}");
+        assert_eq!(
+            refused.to_string(),
+            "cannot change the isolation mode of module 'hello' via update (worker -> in-process); uninstall and install to change the mode"
+        );
+        assert_eq!(prepared.lock().unwrap().len(), 1);
+        assert_eq!(modes.mode_of(&hello).as_deref(), Some("worker"));
+
+        // The server's own redeploys keep the mode the module runs under.
+        service.rollback(mode_request("rollback", 2, None, None)).unwrap();
+        assert_eq!(*prepared.lock().unwrap(), ["worker", "worker"]);
+
+        // Uninstall frees the id; the next install resolves afresh.
+        service.uninstall(&hello).unwrap();
+        assert_eq!(modes.mode_of(&hello), None);
+        service.deploy(mode_request("again", 3, None, None)).unwrap();
+        assert_eq!(*prepared.lock().unwrap(), ["worker", "worker", "in-process"]);
+    }
+
+    #[test]
+    fn a_mode_the_host_does_not_serve_and_a_failed_install_leave_no_mode_behind() {
+        let (service, modes, prepared) = mixed_service(false);
+        let hello = ModuleId::parse("hello").unwrap();
+        let refused = service
+            .deploy(mode_request("container", 1, Some("container"), None))
+            .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "unknown isolation mode: container (available: [in-process, worker])"
+        );
+        assert!(prepared.lock().unwrap().is_empty());
+        assert_eq!(modes.mode_of(&hello), None);
+
+        let (failing, modes, _) = mixed_service(true);
+        assert!(failing.deploy(mode_request("broken", 1, Some("in-process"), None)).is_err());
+        assert_eq!(modes.mode_of(&hello), None);
+    }
+
+    #[test]
+    fn an_in_process_module_with_a_scope_is_refused_while_auto_provision_is_on() {
+        let (service, _, _) = mixed_service(false);
+        let service = service.with_auto_provision(Arc::new(|| true));
+        let refused = service
+            .deploy(mode_request("scoped", 1, Some("in-process"), Some("tenant-a")))
+            .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "module 'hello' declares scope 'tenant-a' but is routed to in-process isolation, which cannot bind to a per-scope database — deploy it with worker or container isolation (isolation.mode / the module's isolation_mode)"
+        );
+        // A worker module keeps its scope; with auto-provision off the scope is inert.
+        service.deploy(mode_request("worker", 1, Some("worker"), Some("tenant-a"))).unwrap();
+        let (lenient, _, _) = mixed_service(false);
+        lenient
+            .with_auto_provision(Arc::new(|| false))
+            .deploy(mode_request("inert", 1, Some("in-process"), Some("tenant-a")))
+            .unwrap();
+    }
+
+    #[test]
+    fn library_modules_run_in_process_only_on_a_host_that_mixes_modes() {
+        let (service, _, _) = mixed_service(false);
+        let service = service.with_libraries();
+        let library = |key: &str, mode: &str| {
+            let signing_key = SigningKey::from_bytes(&[5; 32]);
+            let mut request = mode_request(key, 1, Some(mode), None);
+            request.routes.clear();
+            let mut bundle = request.signed_artifact.take().unwrap().bundle;
+            bundle.manifest.routes.clear();
+            bundle.manifest.module_kind = Some(protrus_artifact::LIBRARY_KIND.into());
+            let signed = SignedArtifact::sign(bundle, "release", &signing_key).unwrap();
+            request.record.artifact_digest = signed.bundle.digest().unwrap().0;
+            request.signed_artifact = Some(signed);
+            request
+        };
+        let refused = service.deploy(library("worker-lib", "worker")).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "LIBRARY modules and `uses` run on in-process isolation (design 01 §6); module 'hello' is routed to worker"
+        );
+        service.deploy(library("in-process-lib", "in-process")).unwrap();
     }
 
     #[test]

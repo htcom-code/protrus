@@ -134,6 +134,9 @@ fn artifact(key: &SigningKey, version: &str, capabilities: &[&str]) -> SignedArt
             manifest: ManifestV1 {
                 verification: None,
                 tests: Vec::new(),
+                module_kind: None,
+                exports: Vec::new(),
+                uses: Vec::new(),
                 api_version: "protrus/v1".into(),
                 kind: "module".into(),
                 id: ModuleId::parse("hello").unwrap(),
@@ -175,6 +178,9 @@ fn scoped_worker_artifact(key: &SigningKey, module_id: &ModuleId) -> SignedArtif
             manifest: ManifestV1 {
                 verification: None,
                 tests: Vec::new(),
+                module_kind: None,
+                exports: Vec::new(),
+                uses: Vec::new(),
                 api_version: "protrus/v1".into(),
                 kind: "module".into(),
                 id: module_id.clone(),
@@ -202,6 +208,9 @@ fn dependency_worker_artifact(key: &SigningKey, version: &str) -> SignedArtifact
             manifest: ManifestV1 {
                 verification: None,
                 tests: Vec::new(),
+                module_kind: None,
+                exports: Vec::new(),
+                uses: Vec::new(),
                 api_version: "protrus/v1".into(),
                 kind: "module".into(),
                 id: ModuleId::parse("library").unwrap(),
@@ -959,6 +968,9 @@ async fn wasm_provider_update_rebinds_dependent_route(provisioning_on: bool) {
                 manifest: ManifestV1 {
                     verification: None,
                     tests: Vec::new(),
+                    module_kind: None,
+                    exports: Vec::new(),
+                    uses: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "module".into(),
                     id: ModuleId::parse(id).unwrap(),
@@ -1270,6 +1282,9 @@ async fn signed_worker_dependency_update_keeps_old_route_on_failed_consumer() {
                 manifest: ManifestV1 {
                     verification: None,
                     tests: Vec::new(),
+                    module_kind: None,
+                    exports: Vec::new(),
+                    uses: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "module".into(),
                     id: ModuleId::parse(id).unwrap(),
@@ -1608,6 +1623,9 @@ async fn signed_worker_stream_component_reads_registered_host_service() {
             manifest: ManifestV1 {
                 verification: None,
                 tests: Vec::new(),
+                module_kind: None,
+                exports: Vec::new(),
+                uses: Vec::new(),
                 api_version: "protrus/v1".into(),
                 kind: "module".into(),
                 id: ModuleId::parse("hello").unwrap(),
@@ -2228,6 +2246,9 @@ fn oci_fixture(with_postgres: bool) -> OciFixture {
             manifest: ManifestV1 {
                 verification: None,
                 tests: Vec::new(),
+                module_kind: None,
+                exports: Vec::new(),
+                uses: Vec::new(),
                 api_version: "protrus/v1".into(),
                 kind: "gateway-profile".into(),
                 id: ModuleId::parse("gateway-profile").unwrap(),

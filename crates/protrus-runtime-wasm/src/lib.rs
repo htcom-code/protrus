@@ -691,6 +691,9 @@ mod tests {
                 manifest: ManifestV1 {
                     verification: None,
                     tests: Vec::new(),
+                    module_kind: None,
+                    exports: Vec::new(),
+                    uses: Vec::new(),
                     api_version: "protrus.io/v1alpha1".into(),
                     kind: "Module".into(),
                     id: ModuleId::parse("hello").unwrap(),

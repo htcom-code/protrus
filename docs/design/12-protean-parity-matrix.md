@@ -23,7 +23,7 @@
 | worker→host RPC bridge | 대체(기본 왕복) | 07 | P4 private frame/registry; P7 stream ABI |
 | reverse proxy routing | 이식 | 04, 05 | M3/M4 |
 | shared-lib generation/invalidation | 이식(ABI로 대체) | 00, 01, 04, 07, 17 §4.4 | M2/M5. store·REST·MCP·서명 gate 이식, 선언 lib의 component 링크·무효화(새 revision 재배포)·blob GC를 세 토폴로지에 이식(17 §4.4) |
-| LIBRARY module typed sharing | 대체 | 01, 07 | WIT package/interface version |
+| LIBRARY module typed sharing | 대체 | 01 §6.1, 07 | WIT interface. kind·exports·uses·generation·전파·DAG 이식(in-process), worker·OCI 의존은 후속 |
 | DB scopes/auto provisioning | 이식 | 09 | M5 (P4 matrix required) |
 | DB dialect SPI | 이식 | 09, 11 | optional provisioner crate |
 | module transactions/data access | 대체 | 07, 09 | DB capability |

@@ -1326,6 +1326,9 @@ mod tests {
             manifest: protrus_artifact::ManifestV1 {
                 verification: None,
                 tests: Vec::new(),
+                module_kind: None,
+                exports: Vec::new(),
+                uses: Vec::new(),
                 api_version: "v1".into(),
                 kind: "wasm".into(),
                 id: ModuleId::parse("hello").unwrap(),
@@ -1555,6 +1558,9 @@ mod tests {
             manifest: protrus_artifact::ManifestV1 {
                 verification: None,
                 tests: Vec::new(),
+                module_kind: None,
+                exports: Vec::new(),
+                uses: Vec::new(),
                 api_version: "v1".into(),
                 kind: "wasm".into(),
                 id: module_id,

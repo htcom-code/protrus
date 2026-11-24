@@ -583,6 +583,10 @@ pub enum DeploymentError {
     Superseded,
     #[error("invalid lifecycle operation: {0}")]
     InvalidState(String),
+    /// A state conflict reported in Protean's own words (its `IllegalStateException`, which the
+    /// boundary answers as `STATE_CONFLICT`), such as a `uses` cycle or an inactive library.
+    #[error("{0}")]
+    Conflict(String),
     /// The caller cancelled at a safe point (Protean's `McpCancellation.Cancelled`); the text is
     /// the cancellation message.
     #[error("{0}")]
@@ -626,6 +630,8 @@ pub struct DeploymentService<S: ModuleStore, B: RuntimeBackend> {
     artifacts: Arc<dyn ArtifactRepository>,
     data_plane: Option<Arc<dyn DataPlaneActivation>>,
     shared_libs: Option<Arc<dyn SharedLibCatalog>>,
+    /// Whether LIBRARY modules and `uses` are served (the in-process topology, design 01 §6).
+    libraries: bool,
     candidate_probe: Option<Arc<dyn CandidateProbe>>,
     active_leases: Mutex<BTreeMap<ModuleId, Vec<GenerationLease>>>,
     draining_leases: Mutex<BTreeMap<(ModuleId, protrus_core::Revision), Vec<GenerationLease>>>,
@@ -707,6 +713,7 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
             artifacts,
             data_plane: None,
             shared_libs: None,
+            libraries: false,
             candidate_probe: None,
             active_leases: Mutex::new(BTreeMap::new()),
             draining_leases: Mutex::new(BTreeMap::new()),
@@ -756,6 +763,7 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
     /// is replaced by the current generation of each lib the signed manifest declares, in its
     /// order. A record without a signed artifact keeps its generations.
     fn bind_shared_libs(&self, request: &mut DeployRequest) -> Result<(), DeploymentError> {
+        self.bind_libraries(request)?;
         let Some(signed) = &request.signed_artifact else {
             return Ok(());
         };
@@ -775,6 +783,146 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
             generations.push(generation);
         }
         Ok(())
+    }
+    /// LIBRARY modules (design 01 §6, Protean `ModuleKind.LIBRARY`): a LIBRARY publishes the
+    /// generation `library:<id>@<revision>:<digest>`; a module's signed `uses` binds each named
+    /// library's current generation, as Protean's `resolveParentTier` does. Messages are Protean's.
+    fn bind_libraries(&self, request: &mut DeployRequest) -> Result<(), DeploymentError> {
+        let Some(signed) = &request.signed_artifact else {
+            return Ok(());
+        };
+        let manifest = &signed.bundle.manifest;
+        if let Some(kind) = manifest.module_kind.as_deref()
+            && kind != "NORMAL"
+            && kind != protrus_artifact::LIBRARY_KIND
+        {
+            return Err(DeploymentError::InvalidState(format!(
+                "unknown module kind {kind} (NORMAL or LIBRARY)"
+            )));
+        }
+        let library = manifest.is_library();
+        if (library || !manifest.uses.is_empty()) && !self.libraries {
+            return Err(DeploymentError::Conflict(
+                "LIBRARY modules and `uses` run on the in-process (async-wasm) topology (design 01 §6)"
+                    .into(),
+            ));
+        }
+        if library && !request.routes.is_empty() {
+            return Err(DeploymentError::InvalidState(
+                "a LIBRARY module serves no routes".into(),
+            ));
+        }
+        let module_id = request.record.module_id.clone();
+        self.check_uses_cycle(&module_id, &manifest.uses)?;
+        let generations = &mut request.record.dependency_generations;
+        generations.retain(|generation| generation.as_library().is_none());
+        let mut exported: BTreeMap<String, String> = BTreeMap::new();
+        for used in &manifest.uses {
+            let inactive = || {
+                DeploymentError::Conflict(format!(
+                    "module uses library '{used}', which is not an active library module (deploy it first)"
+                ))
+            };
+            let used_id = ModuleId::parse(used).map_err(|_| inactive())?;
+            let provider = self
+                .store
+                .load(&used_id)
+                .map_err(Self::store_error)?
+                .filter(|record| {
+                    record.desired_state == DesiredState::Active
+                        && record.observed_state == ObservedState::Active
+                })
+                .ok_or_else(inactive)?;
+            let generation = provider
+                .provided_generation
+                .clone()
+                .filter(|generation| generation.as_library().is_some())
+                .ok_or_else(inactive)?;
+            let library_artifact = self
+                .artifacts
+                .load(&ArtifactDigest(provider.artifact_digest.clone()))
+                .map_err(|error| DeploymentError::ArtifactRepository(error.to_string()))?
+                .ok_or_else(inactive)?;
+            for export in &library_artifact.bundle.manifest.exports {
+                if let Some(other) = exported.insert(export.clone(), used.clone())
+                    && other != *used
+                {
+                    return Err(DeploymentError::Conflict(format!(
+                        "libraries used together export the same package '{export}' — ambiguous shared type route"
+                    )));
+                }
+            }
+            self.dependencies.publish(generation.clone());
+            generations.push(generation);
+        }
+        if library {
+            request.record.provided_generation = Some(protrus_core::GenerationId::library(
+                &module_id,
+                request.record.revision.0,
+                &request.record.artifact_digest,
+            ));
+        }
+        Ok(())
+    }
+    /// Protean `assertNoUsesCycle`: the `uses` graph over the active modules plus the incoming
+    /// one must stay a DAG.
+    fn check_uses_cycle(&self, module_id: &ModuleId, uses: &[String]) -> Result<(), DeploymentError> {
+        if uses.is_empty() {
+            return Ok(());
+        }
+        let mut graph: BTreeMap<String, Vec<String>> = self
+            .store
+            .list_active()
+            .map_err(Self::store_error)?
+            .into_iter()
+            .map(|record| {
+                let used = record
+                    .dependency_generations
+                    .iter()
+                    .filter_map(|generation| generation.as_library().map(|(id, _, _)| id.to_owned()))
+                    .collect();
+                (record.module_id.as_str().to_owned(), used)
+            })
+            .collect();
+        graph.insert(module_id.as_str().to_owned(), uses.to_vec());
+        for used in uses {
+            let mut stack = vec![used.clone()];
+            let mut seen = std::collections::BTreeSet::new();
+            while let Some(next) = stack.pop() {
+                if next == module_id.as_str() {
+                    return Err(DeploymentError::Conflict(format!(
+                        "module '{module_id}' declares a cyclic `uses` dependency (via '{used}') — library dependencies must form a DAG"
+                    )));
+                }
+                if seen.insert(next.clone()) {
+                    stack.extend(graph.get(&next).cloned().unwrap_or_default());
+                }
+            }
+        }
+        Ok(())
+    }
+    /// The WIT interfaces a LIBRARY record's signed manifest lends (Protean `exports`); empty for
+    /// any other record or when the artifact cannot be read.
+    pub fn library_exports(&self, record: &ModuleRecord) -> Vec<String> {
+        if record
+            .provided_generation
+            .as_ref()
+            .and_then(|generation| generation.as_library())
+            .is_none()
+        {
+            return Vec::new();
+        }
+        self.artifacts
+            .load(&ArtifactDigest(record.artifact_digest.clone()))
+            .ok()
+            .flatten()
+            .map(|artifact| artifact.bundle.manifest.exports)
+            .unwrap_or_default()
+    }
+    /// Lets this deployment run LIBRARY modules and resolve `uses` (the in-process topology).
+    pub fn with_libraries(mut self) -> Self {
+        self.libraries = true;
+        self
     }
     fn activate_data_plane(
         &self,
@@ -1892,6 +2040,9 @@ mod tests {
                 dependencies: Vec::new(),
                 verification: None,
                 tests: Vec::new(),
+                module_kind: None,
+                exports: Vec::new(),
+                uses: Vec::new(),
             },
             files: BTreeMap::new(),
             },
@@ -2302,6 +2453,9 @@ mod tests {
             manifest: ManifestV1 {
                 verification: None,
                 tests: Vec::new(),
+                module_kind: None,
+                exports: Vec::new(),
+                uses: Vec::new(),
                 api_version: "protrus.io/v1alpha1".into(),
                 kind: "Module".into(),
                 id: request.record.module_id.clone(),
@@ -2356,6 +2510,48 @@ mod tests {
                 runtime("worker-0", protrus_core::RuntimeState::Retiring),
             ]
         }
+    }
+
+    #[test]
+    fn library_modules_and_uses_need_a_deployment_that_serves_them() {
+        let signing_key = SigningKey::from_bytes(&[3; 32]);
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            PooledBackend,
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        );
+        let mut library = signed_request("library", 1, "/unused", vec![], &signing_key);
+        library.routes.clear();
+        if let Some(signed) = library.signed_artifact.as_mut() {
+            signed.bundle.manifest.module_kind = Some(protrus_artifact::LIBRARY_KIND.into());
+        }
+        let refused = service.deploy(library).unwrap_err();
+        assert!(matches!(refused, DeploymentError::Conflict(_)), "{refused}");
+        assert!(refused.to_string().contains("in-process (async-wasm) topology"), "{refused}");
+
+        let mut consumer = signed_request("consumer", 1, "/shop", vec![], &signing_key);
+        if let Some(signed) = consumer.signed_artifact.as_mut() {
+            signed.bundle.manifest.uses = vec!["library".into()];
+        }
+        assert!(matches!(service.deploy(consumer).unwrap_err(), DeploymentError::Conflict(_)));
+
+        // With libraries on, the same consumer gets Protean's resolveParentTier message.
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            PooledBackend,
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        )
+        .with_libraries();
+        let mut consumer = signed_request("consumer", 1, "/shop", vec![], &signing_key);
+        if let Some(signed) = consumer.signed_artifact.as_mut() {
+            signed.bundle.manifest.uses = vec!["library".into()];
+        }
+        assert_eq!(
+            service.deploy(consumer).unwrap_err().to_string(),
+            "module uses library 'library', which is not an active library module (deploy it first)"
+        );
     }
 
     #[test]

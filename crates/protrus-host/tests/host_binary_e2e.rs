@@ -102,6 +102,9 @@ fn host_binary_defaults_to_oci_and_binds_its_listener_without_launching_a_worker
             manifest: ManifestV1 {
                 verification: None,
                 tests: Vec::new(),
+                module_kind: None,
+                exports: Vec::new(),
+                uses: Vec::new(),
                 api_version: "protrus/v1".into(),
                 kind: "gateway-profile".into(),
                 id: ModuleId::parse("gateway-profile").unwrap(),

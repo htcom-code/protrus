@@ -98,6 +98,8 @@ pub trait ModuleStatusSource: Send + Sync {
     fn isolation_mode(&self) -> &'static str { protrus_core::IN_PROCESS_MODE }
     /// Protean `ModulePlatform.runtimes()`, behind `GET /platform/runtimes` and `list_runtimes`.
     fn runtimes(&self) -> Result<Vec<protrus_core::RuntimeInfo>, String> { Ok(vec![]) }
+    /// Protean `ModuleStatus.exports`: the WIT interfaces a LIBRARY's signed manifest lends.
+    fn library_exports(&self, _record: &ModuleRecord) -> Vec<String> { vec![] }
 }
 pub trait ModuleListSource: Send + Sync {
     fn active_modules(&self) -> Result<Vec<ModuleRecord>, String>;
@@ -411,6 +413,9 @@ impl<S: ModuleStatusSource> ModuleStatusSource for ControlPlane<S> {
     fn runtimes(&self) -> Result<Vec<protrus_core::RuntimeInfo>, String> {
         self.status.runtimes()
     }
+    fn library_exports(&self, record: &ModuleRecord) -> Vec<String> {
+        self.status.library_exports(record)
+    }
 }
 
 impl<S, B> ModuleStatusSource for DeploymentService<S, B>
@@ -432,6 +437,9 @@ where
     }
     fn runtimes(&self) -> Result<Vec<protrus_core::RuntimeInfo>, String> {
         DeploymentService::runtimes(self).map_err(|error| error.to_string())
+    }
+    fn library_exports(&self, record: &ModuleRecord) -> Vec<String> {
+        DeploymentService::library_exports(self, record)
     }
 }
 impl<S, B> ModuleListSource for DeploymentService<S, B>
@@ -3633,7 +3641,21 @@ impl ModuleStatus {
         runtime_id: Option<String>,
         bound_generation: Option<u64>,
         mode: &'static str,
+        exports: Vec<String>,
     ) -> Self {
+        // Protean's LIBRARY fields come from the generations the record publishes and binds
+        // (design 01 §6): a library's generation number is the revision that published it.
+        let library_generation = record
+            .provided_generation
+            .as_ref()
+            .and_then(|generation| generation.as_library())
+            .map(|(_, revision, _)| revision);
+        let libraries: Vec<(String, u64)> = record
+            .dependency_generations
+            .iter()
+            .filter_map(|generation| generation.as_library())
+            .map(|(id, revision, _)| (id.to_owned(), revision))
+            .collect();
         let desired_state = match record.desired_state {
             protrus_core::DesiredState::Inactive => "INACTIVE",
             protrus_core::DesiredState::PendingApproval => "PENDING_APPROVAL",
@@ -3649,11 +3671,11 @@ impl ModuleStatus {
             needs_shared_beans: false,
             bridged_interfaces: vec![],
             bound_generation,
-            kind: "NORMAL",
-            exports: vec![],
-            uses: vec![],
-            bound_library_generations: vec![],
-            library_generation: None,
+            kind: if library_generation.is_some() { "LIBRARY" } else { "NORMAL" },
+            exports: if library_generation.is_some() { exports } else { vec![] },
+            uses: libraries.iter().map(|(id, _)| id.clone()).collect(),
+            bound_library_generations: libraries.iter().map(|(_, revision)| *revision).collect(),
+            library_generation,
             scope: record.scope.clone(),
             runtime_id: if record.observed_state == protrus_core::ObservedState::Active {
                 runtime_id
@@ -3671,7 +3693,8 @@ impl ModuleStatus {
 fn module_status(source: &dyn ModuleStatusSource, record: ModuleRecord) -> ModuleStatus {
     let runtime_id = source.runtime_id(&record);
     let bound_generation = source.bound_generation(&record);
-    ModuleStatus::from_record(record, runtime_id, bound_generation, source.isolation_mode())
+    let exports = source.library_exports(&record);
+    ModuleStatus::from_record(record, runtime_id, bound_generation, source.isolation_mode(), exports)
 }
 
 async fn modules(
@@ -4274,6 +4297,9 @@ mod tests {
                     manifest: protrus_artifact::ManifestV1 {
                         verification: None,
                         tests: Vec::new(),
+                        module_kind: None,
+                        exports: Vec::new(),
+                        uses: Vec::new(),
                         api_version: "v1".into(),
                         kind: "wasm".into(),
                         id: ModuleId::parse("hello").unwrap(),
@@ -5267,6 +5293,9 @@ mod tests {
             manifest: protrus_artifact::ManifestV1 {
                 verification: None,
                 tests: Vec::new(),
+                module_kind: None,
+                exports: Vec::new(),
+                uses: Vec::new(),
                 api_version: "v1".into(),
                 kind: "wasm".into(),
                 id: ModuleId::parse("hello").unwrap(),
@@ -5322,6 +5351,9 @@ mod tests {
             manifest: protrus_artifact::ManifestV1 {
                 verification: None,
                 tests: Vec::new(),
+                module_kind: None,
+                exports: Vec::new(),
+                uses: Vec::new(),
                 api_version: "v1".into(),
                 kind: "wasm".into(),
                 id: ModuleId::parse("hello").unwrap(),
@@ -5676,6 +5708,9 @@ mod tests {
                 manifest: protrus_artifact::ManifestV1 {
                     verification: None,
                     tests: Vec::new(),
+                    module_kind: None,
+                    exports: Vec::new(),
+                    uses: Vec::new(),
                     api_version: "v1".into(),
                     kind: "wasm".into(),
                     id: ModuleId::parse("hello").unwrap(),
@@ -5871,6 +5906,9 @@ mod tests {
             manifest: protrus_artifact::ManifestV1 {
                 verification: None,
                 tests: Vec::new(),
+                module_kind: None,
+                exports: Vec::new(),
+                uses: Vec::new(),
                 api_version: "v1".into(),
                 kind: "wasm".into(),
                 id: ModuleId::parse("hello").unwrap(),
@@ -5916,6 +5954,9 @@ mod tests {
             manifest: protrus_artifact::ManifestV1 {
                 verification: None,
                 tests: Vec::new(),
+                module_kind: None,
+                exports: Vec::new(),
+                uses: Vec::new(),
                 api_version: "v1".into(),
                 kind: "wasm".into(),
                 id: ModuleId::parse("hello").unwrap(),
@@ -6115,6 +6156,7 @@ mod tests {
             None,
             None,
             protrus_core::IN_PROCESS_MODE,
+            vec![],
         )];
         let events = console_initial_events(
             &traces,

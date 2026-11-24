@@ -113,8 +113,11 @@ against, as `RuntimeCompiler.boundGeneration` records the parent-tier generation
 against: `0` before any lib is published (Java gen0), unchanged by a rebind that went sticky (Plan B),
 re-learned by reconcile after a restart (the store republishes as generation 1, Java `load`), and `null`
 when the module is not serving or the host links no shared libs. `scope` echoes the record's scope.
-LIBRARY modules are not ported (design 30 P*), so `kind` is always `NORMAL`, `exports`, `uses` and
-`boundLibraryGenerations` are empty, and `libraryGeneration` is `null`.
+LIBRARY modules (design 01 §6) fill Java's fields from the record: `kind` is `LIBRARY` when the record
+publishes a library generation, `exports` is that library's signed `exports` (WIT interface names),
+`libraryGeneration` is the revision that published it, and a consumer's `uses` and
+`boundLibraryGenerations` list each bound library and its generation number. Other modules keep
+`NORMAL` with empty lists and `null`.
 
 ## Runtime admin surface
 

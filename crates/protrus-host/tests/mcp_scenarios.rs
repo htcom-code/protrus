@@ -77,6 +77,13 @@ struct ArtifactSpec {
     /// Unit tests the signed manifest bundles, by name (promotion gate 1, design 04 §3.2).
     #[serde(default)]
     tests: Vec<String>,
+    /// Protean's module `kind` (`LIBRARY`), `exports` and `uses` (design 01 §6).
+    #[serde(default)]
+    module_kind: Option<String>,
+    #[serde(default)]
+    exports: Vec<String>,
+    #[serde(default)]
+    uses: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -321,6 +328,9 @@ fn oci_setup(
             manifest: ManifestV1 {
                 verification: None,
                 tests: Vec::new(),
+                module_kind: None,
+                exports: Vec::new(),
+                uses: Vec::new(),
                 api_version: "protrus/v1".into(),
                 kind: "gateway-profile".into(),
                 id: ModuleId::parse("gateway-profile").unwrap(),
@@ -576,6 +586,9 @@ fn deploy_arguments(spec: &ArtifactSpec, key: &SigningKey, idempotency_key: &str
             manifest: ManifestV1 {
                 verification: None,
                 tests: spec.tests.clone(),
+                module_kind: spec.module_kind.clone(),
+                exports: spec.exports.clone(),
+                uses: spec.uses.clone(),
                 api_version: "protrus/v1".into(),
                 kind: "module".into(),
                 id: module_id.clone(),
@@ -1039,6 +1052,11 @@ fn java_mcp_container_scenario() {
 #[test]
 fn java_mcp_module_store_scenario() {
     run("module-store-mcp.json");
+}
+
+#[test]
+fn java_mcp_shared_module_scenario() {
+    run("shared-module-mcp.json");
 }
 
 #[test]

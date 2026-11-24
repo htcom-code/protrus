@@ -72,7 +72,28 @@ impl GenerationId {
             .strip_prefix(SHARED_LIB_GENERATION_PREFIX)?
             .rsplit_once('@')
     }
+    /// The generation a LIBRARY module publishes when `revision` of it activates on the artifact
+    /// `artifact_digest`: `library:<id>@<revision>:<digest>` (design 01 §6). The revision is
+    /// Protean's per-library generation number (`libraryGeneration`).
+    pub fn library(module_id: &ModuleId, revision: u64, artifact_digest: &str) -> Self {
+        Self(format!(
+            "{LIBRARY_GENERATION_PREFIX}{module_id}@{revision}:{artifact_digest}"
+        ))
+    }
+    /// The library module id, its generation number and artifact digest; `None` for any other
+    /// generation.
+    pub fn as_library(&self) -> Option<(&str, u64, &str)> {
+        let (module_id, rest) = self
+            .0
+            .strip_prefix(LIBRARY_GENERATION_PREFIX)?
+            .split_once('@')?;
+        let (revision, digest) = rest.split_once(':')?;
+        Some((module_id, revision.parse().ok()?, digest))
+    }
 }
+
+/// Prefix of a LIBRARY module's generation id (design 01 §6).
+const LIBRARY_GENERATION_PREFIX: &str = "library:";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservedBinding {

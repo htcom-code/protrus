@@ -331,6 +331,35 @@ struct AsyncWasmActivation {
     executor: Option<Arc<dyn AsyncDbExecutor>>,
     stream_bridges: AsyncStreamBridgeRegistry,
     shared_libs: Option<Arc<shared_lib::SharedLibStore>>,
+    /// Where a dependent finds the component of each LIBRARY it `uses` (design 01 §6).
+    artifacts: Arc<dyn ArtifactRepository>,
+}
+
+impl AsyncWasmActivation {
+    /// The components of the LIBRARY generations `record` is bound to, linked like shared libs.
+    fn linked_libraries(&self, record: &ModuleRecord) -> Result<Vec<protrus_runtime_wasm::shared_lib::LinkedSharedLib>, String> {
+        record
+            .dependency_generations
+            .iter()
+            .filter_map(|generation| generation.as_library())
+            .map(|(module_id, _, digest)| {
+                let library = self
+                    .artifacts
+                    .load(&protrus_artifact::ArtifactDigest(digest.to_owned()))
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| format!("library {module_id} artifact {digest} is not stored"))?;
+                let bytes = library
+                    .bundle
+                    .files
+                    .get("component.wasm")
+                    .ok_or_else(|| format!("library {module_id} is missing component.wasm"))?;
+                Ok(protrus_runtime_wasm::shared_lib::LinkedSharedLib {
+                    name: module_id.to_owned(),
+                    bytes: bytes.clone().into(),
+                })
+            })
+            .collect()
+    }
 }
 
 impl protrus_gate::DataPlaneActivation for AsyncWasmActivation {
@@ -340,10 +369,22 @@ impl protrus_gate::DataPlaneActivation for AsyncWasmActivation {
             .files
             .get("component.wasm")
             .ok_or_else(|| "signed artifact is missing component.wasm".to_owned())?;
-        let shared_libs = match &self.shared_libs {
-            Some(store) => store.linked_libs(&record.dependency_generations)?,
-            None => Vec::new(),
-        };
+        let manifest = &artifact.bundle.manifest;
+        if manifest.is_library() {
+            // A LIBRARY serves nothing: activating it publishes its generation (Protean). Check
+            // now that dependents will be able to link it.
+            return protrus_runtime_wasm::shared_lib::preflight_library(
+                &protrus_runtime_wasm::shared_lib::LinkedSharedLib {
+                    name: record.module_id.as_str().to_owned(),
+                    bytes: component.clone().into(),
+                },
+                &manifest.exports,
+            );
+        }
+        let mut shared_libs = self.linked_libraries(record)?;
+        if let Some(store) = &self.shared_libs {
+            shared_libs.extend(store.linked_libs(&record.dependency_generations)?);
+        }
         match artifact.bundle.manifest.component_abi_version {
             1 => protrus_runtime_wasm::async_component_host::preflight_async_component_linked(
                 component,
@@ -558,6 +599,7 @@ impl AsyncWasmDeployment {
             executor,
             stream_bridges: stream_bridges.clone(),
             shared_libs: shared_libs.clone(),
+            artifacts: Arc::new(FsArtifactRepository::new(&config.artifact_root)),
         });
         let routes = Arc::new(RouteRegistry::default());
         let gate_switches = Arc::new(GateSwitches::default());
@@ -578,6 +620,7 @@ impl AsyncWasmDeployment {
             Arc::new(FsArtifactRepository::new(config.artifact_root)),
         )
         .with_data_plane_activation(activation)
+        .with_libraries()
         .with_candidate_probe(Arc::new(
             protrus_web::DispatchCandidateProbe::for_async_components(invocations.clone()),
         ));
@@ -3396,6 +3439,9 @@ mod tests {
                 manifest: ManifestV1 {
                     verification: None,
                     tests: Vec::new(),
+                    module_kind: None,
+                    exports: Vec::new(),
+                    uses: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "component".into(),
                     id: ModuleId::parse("materializer-fixture").unwrap(),
@@ -3437,6 +3483,9 @@ mod tests {
                 manifest: ManifestV1 {
                     verification: None,
                     tests: Vec::new(),
+                    module_kind: None,
+                    exports: Vec::new(),
+                    uses: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "gateway-profile".into(),
                     id: ModuleId::parse("gateway-profile").unwrap(),
@@ -3770,6 +3819,9 @@ mod tests {
                 manifest: ManifestV1 {
                     verification: None,
                     tests: Vec::new(),
+                    module_kind: None,
+                    exports: Vec::new(),
+                    uses: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "component".into(),
                     id: ModuleId::parse("policy-fixture").unwrap(),
@@ -3857,6 +3909,9 @@ mod tests {
                 manifest: ManifestV1 {
                     verification: None,
                     tests: Vec::new(),
+                    module_kind: None,
+                    exports: Vec::new(),
+                    uses: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "component".into(),
                     id: ModuleId::parse("policy-denied").unwrap(),
@@ -3908,6 +3963,9 @@ mod tests {
                 manifest: ManifestV1 {
                     verification: None,
                     tests: Vec::new(),
+                    module_kind: None,
+                    exports: Vec::new(),
+                    uses: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "component".into(),
                     id: ModuleId::parse("unsigned").unwrap(),
@@ -3967,6 +4025,9 @@ mod tests {
                 manifest: ManifestV1 {
                     verification: None,
                     tests: Vec::new(),
+                    module_kind: None,
+                    exports: Vec::new(),
+                    uses: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "gateway-profile".into(),
                     id: ModuleId::parse("gateway-profile").unwrap(),
@@ -4016,6 +4077,9 @@ mod tests {
                 manifest: ManifestV1 {
                     verification: None,
                     tests: Vec::new(),
+                    module_kind: None,
+                    exports: Vec::new(),
+                    uses: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "gateway-profile".into(),
                     id: ModuleId::parse("gateway-profile").unwrap(),

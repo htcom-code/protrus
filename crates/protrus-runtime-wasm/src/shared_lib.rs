@@ -378,3 +378,21 @@ mod tests {
         );
     }
 }
+
+/// Checks a LIBRARY module's component before it is published (design 01 §6): it must compile,
+/// export each interface its manifest lists in `exports`, and pass the same rules as a shared lib
+/// (no host namespace, no resources), since dependents link it the same way.
+pub fn preflight_library(lib: &LinkedSharedLib, declared: &[String]) -> Result<(), String> {
+    let engine = Engine::default();
+    let component = compile(&engine, lib)?;
+    let exports = exported_interfaces(&engine, lib, &component)?;
+    for interface in declared {
+        if !exports.contains_key(interface) {
+            return Err(format!(
+                "library {} declares export {interface} but its component does not export it",
+                lib.name
+            ));
+        }
+    }
+    Ok(())
+}

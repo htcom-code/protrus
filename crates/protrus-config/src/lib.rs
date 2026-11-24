@@ -268,7 +268,8 @@ impl Default for ConfigRegistry {
 }
 
 impl ConfigRegistry {
-    /// The Protean key set with Protean defaults, except `gate.signature.required` (design 30 D1).
+    /// The Protean key set with Protean defaults, except `gate.signature.required` (design 30 D1)
+    /// and `gate.tests-enabled` (design 30 D9).
     pub fn protean() -> Self {
         use ConfigKind::*;
         use ConfigTier::*;
@@ -277,7 +278,7 @@ impl ConfigRegistry {
         let bridge = Support::Unsupported(SOCKET_BRIDGE);
         #[rustfmt::skip]
         let table: Vec<(&'static str, ConfigTier, ConfigKind, Value, bool, Support)> = vec![
-            ("gate.tests-enabled", Live, Bool, json!(true), false, pending),
+            ("gate.tests-enabled", Live, Bool, json!(false), false, pending),
             ("gate.review-enabled", Live, Bool, json!(true), false, pending),
             ("module.shared-lib.eager-invalidation", Live, Bool, json!(true), false, pending),
             ("gate.signature.required", Live, Bool, json!(true), false, pending),

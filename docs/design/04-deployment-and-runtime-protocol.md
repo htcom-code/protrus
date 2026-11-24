@@ -115,6 +115,35 @@ Protean `VerificationGate`를 이식한다. module이 plan을 선언하면 후�
 | probe는 server 전체로 가서 다른 module·`/platform`에도 닿는다 | probe는 후보 module에만 간다 | 다른 module의 route를 probe로 검사할 수 없다 | 같은 테스트 |
 | `maxHeapGrowthBytes`는 JVM heap | host RSS 증가 | 값의 의미가 프로세스 메모리다 | `memory_growth_over_the_limit_fails_verification` |
 
+### 3.2 promotion gate ① unit test (2026-11-24, 사용자 위임)
+
+Java `PromotionPipeline.enforceTestGate`는 descriptor에 번들된 test source를 main source와 함께 일회용 loader로 컴파일하고
+JUnit(`ModuleTestRunner`)으로 돌린다. test가 없으면 `unit tests are required (tests must be bundled)`, 하나라도 실패하면
+`unit tests failed <실패>/<전체> [<실패 목록>]`으로 `GATE_FAILED`(gate=`tests`)다. 순서는 signature → tests → review다.
+
+Protrus는 source를 컴파일하지 않으므로 test도 서명된 component 안에 있다.
+
+- **번들 형식.** component가 `protrus:module/tests` interface(`run: func(name: string) -> result<_, string>`)를 export하고
+  (`poc/module-component/wit/module.wit`의 `tested-module` world), 서명된 manifest `tests`가 test 이름을 나열한다(Java
+  descriptor `tests`의 key 목록에 해당). `tests`가 비면 digest에서 빠져 옛 artifact의 digest가 바뀌지 않는다.
+- **실행.** `UnitTestGate`(signature 다음, capability policy 앞)가 `UnitTestRunner`를 부른다. host 구현
+  `WasmUnitTestRunner`는 main process에서 test마다 component를 새 instance로 만든다(JUnit의 test마다 새 instance). manifest가
+  링크하는 shared lib은 store의 현재 generation으로 먼저 링크한다(Java `resolveParentTier`). host import는 stub이다:
+  `config.get`은 none, `control.cancelled`는 false, `observe.log`는 test output으로 모으고, 그 밖의 import(bridge, db,
+  stream)는 부르면 trap한다. unit test는 DB·bridge에 닿지 않는다. test마다 fuel 상한(`TEST_FUEL`)을 둬 끝나지 않는 test가
+  배포를 붙잡지 않게 한다. 실패 사유는 test의 `Err` 문자열 또는 trap과 Wasm backtrace다(Java는 stack trace).
+- **세 topology 공통.** Java처럼 placement 전에 main process에서 돈다. worker·OCI 모듈도 같다.
+- **설정.** `gate.tests-enabled`(LIVE)와 `mcp.capture-test-output`(LIVE)이 `GateSwitches`로 bound다. 끄면 배포마다
+  stderr `protrus_gate_skipped` 이벤트를 남긴다(Java의 WARN 로그). capture가 켜져 있고 실패했을 때만
+  `\n--- test output ---\n<로그>`를 덧붙인다.
+
+| Java | Protrus | 사용자 영향 | 검증 |
+| --- | --- | --- | --- |
+| `gate.tests-enabled` 기본 true | **기본 false**(설계 30 D9) | 켜기 전에는 test 없이 배포된다. 켜면 test를 번들하지 않은 artifact는 모두 거부된다 | `the_test_gate_follows_protean_messages_and_switches` |
+| test는 Java source, JUnit | component export `protrus:module/tests`의 이름별 호출 | test 작성 방식이 다르다(WIT export) | in-process 시나리오 S3·C1·C9 |
+| test가 stdout/stderr에 쓰면 capture | `observe.log` 줄을 `[level] message`로 capture | 출력 형식이 다르다 | C9 |
+| 시간 제한 없음 | test마다 fuel 상한 | 무한 루프 test는 trap으로 실패한다 | — |
+
 ## 4. route registry
 
 각 route key는 `(normalized_method, normalized_path, host_constraint)`다. 등록 전 후보 target 전체에

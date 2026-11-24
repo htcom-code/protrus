@@ -64,3 +64,16 @@ world module {
   use types.{request, response, module-error};
   export handle: func(request: request) -> result<response, module-error>;
 }
+
+/// Promotion gate 1 (Protean's unit-test gate, design 04 §3.2): a component bundles its unit
+/// tests by exporting this interface. The signed manifest's `tests` lists the names the host
+/// calls `run` with, each in a fresh instance before the candidate is prepared.
+interface tests {
+  run: func(name: string) -> result<_, string>;
+}
+
+/// The module world plus its bundled unit tests.
+world tested-module {
+  include module;
+  export tests;
+}

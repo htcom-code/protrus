@@ -206,11 +206,15 @@ pub struct DeployRequest {
 }
 
 /// Protean's live `protean.gate.*` switches, read at every deploy (`PromotionPipeline.runGates`).
-/// Both start on: Protean's default for the review gate, and Protrus's for signatures (design 30 D1).
+/// Signatures and review start on: Protean's default for the review gate, and Protrus's for
+/// signatures (design 30 D1). The test gate starts off, Protrus's default (design 30 D9), and
+/// `mcp.capture-test-output` starts off as in Protean.
 #[derive(Debug)]
 pub struct GateSwitches {
     signature_required: AtomicBool,
     review_enabled: AtomicBool,
+    tests_enabled: AtomicBool,
+    capture_test_output: AtomicBool,
 }
 
 impl Default for GateSwitches {
@@ -218,6 +222,8 @@ impl Default for GateSwitches {
         Self {
             signature_required: AtomicBool::new(true),
             review_enabled: AtomicBool::new(true),
+            tests_enabled: AtomicBool::new(false),
+            capture_test_output: AtomicBool::new(false),
         }
     }
 }
@@ -234,6 +240,101 @@ impl GateSwitches {
     }
     pub fn set_review_enabled(&self, enabled: bool) {
         self.review_enabled.store(enabled, Ordering::SeqCst);
+    }
+    pub fn tests_enabled(&self) -> bool {
+        self.tests_enabled.load(Ordering::SeqCst)
+    }
+    pub fn set_tests_enabled(&self, enabled: bool) {
+        self.tests_enabled.store(enabled, Ordering::SeqCst);
+    }
+    pub fn capture_test_output(&self) -> bool {
+        self.capture_test_output.load(Ordering::SeqCst)
+    }
+    pub fn set_capture_test_output(&self, capture: bool) {
+        self.capture_test_output.store(capture, Ordering::SeqCst);
+    }
+}
+
+/// What a module's bundled unit tests did (Protean `ModuleTestRunner.Result`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnitTestReport {
+    pub succeeded: u64,
+    pub failed: u64,
+    pub failures: Vec<String>,
+    pub output: String,
+}
+
+impl UnitTestReport {
+    /// Protean `Result.green`: nothing failed and something passed.
+    pub fn green(&self) -> bool {
+        self.failed == 0 && self.succeeded > 0
+    }
+}
+
+/// Runs the tests a signed artifact bundles. `Err` means they could not run at all.
+pub trait UnitTestRunner: Send + Sync {
+    fn run(
+        &self,
+        request: &DeployRequest,
+        artifact: &SignedArtifact,
+        capture_output: bool,
+    ) -> Result<UnitTestReport, String>;
+}
+
+const TESTS_GATE: &str = "tests";
+
+/// Protean promotion gate 1 (`PromotionPipeline.enforceTestGate`), following
+/// `gate.tests-enabled` and `mcp.capture-test-output` live. Messages are Protean's.
+pub struct UnitTestGate {
+    runner: Arc<dyn UnitTestRunner>,
+    switches: Arc<GateSwitches>,
+}
+
+impl UnitTestGate {
+    pub fn new(runner: Arc<dyn UnitTestRunner>, switches: Arc<GateSwitches>) -> Self {
+        Self { runner, switches }
+    }
+}
+
+impl Gate for UnitTestGate {
+    fn name(&self) -> &'static str {
+        TESTS_GATE
+    }
+    fn check(&self, request: &DeployRequest) -> Result<(), GateRejection> {
+        let reject = |reason: String| GateRejection {
+            gate: TESTS_GATE,
+            reason,
+        };
+        if !self.switches.tests_enabled() {
+            // Protean logs the skip so a disabled gate is never a silent bypass.
+            // Module ids are lowercase letters, digits and hyphens, so they need no escaping.
+            eprintln!(
+                "{{\"event\":\"protrus_gate_skipped\",\"gate\":\"{TESTS_GATE}\",\"key\":\"gate.tests-enabled\",\"module_id\":\"{}\"}}",
+                request.record.module_id
+            );
+            return Ok(());
+        }
+        let required = || reject("unit tests are required (tests must be bundled)".into());
+        let signed = request.signed_artifact.as_ref().ok_or_else(required)?;
+        if signed.bundle.manifest.tests.is_empty() {
+            return Err(required());
+        }
+        let capture = self.switches.capture_test_output();
+        let report = self.runner.run(request, signed, capture).map_err(reject)?;
+        if report.green() {
+            return Ok(());
+        }
+        let mut detail = format!(
+            "unit tests failed {}/{} [{}]",
+            report.failed,
+            report.succeeded + report.failed,
+            report.failures.join(", ")
+        );
+        if capture && !report.output.trim().is_empty() {
+            detail.push_str("\n--- test output ---\n");
+            detail.push_str(&report.output);
+        }
+        Err(reject(detail))
     }
 }
 
@@ -1740,6 +1841,107 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct FixedRunner(UnitTestReport);
+
+    impl UnitTestRunner for FixedRunner {
+        fn run(
+            &self,
+            _: &DeployRequest,
+            _: &SignedArtifact,
+            _: bool,
+        ) -> Result<UnitTestReport, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn tested_request(tests: Vec<String>) -> DeployRequest {
+        let mut request = DeployRequest {
+            idempotency_key: "tests".into(),
+            expected_revision: None,
+            record: ModuleRecord {
+                module_id: ModuleId::parse("tested").unwrap(),
+                revision: Revision(1),
+                scope: None,
+                artifact_digest: "sha256:tested".into(),
+                dependency_generations: vec![],
+                provided_generation: None,
+                observed_binding: None,
+                sticky_reason: None,
+                routes: vec![],
+                pending_cleanup: vec![],
+                desired_state: DesiredState::Active,
+                observed_state: ObservedState::Absent,
+            },
+            routes: Vec::new(),
+            signed_artifact: None,
+        };
+        let mut artifact = SignedArtifact {
+            signer_key_id: String::new(),
+            signature: Vec::new(),
+            bundle: protrus_artifact::ArtifactBundle {
+            manifest: protrus_artifact::ManifestV1 {
+                api_version: "protrus/v1".into(),
+                kind: "module".into(),
+                id: ModuleId::parse("tested").unwrap(),
+                version: "1".into(),
+                component_abi_version: 1,
+                scope: None,
+                routes: Vec::new(),
+                capabilities: Vec::new(),
+                dependencies: Vec::new(),
+                verification: None,
+                tests: Vec::new(),
+            },
+            files: BTreeMap::new(),
+            },
+        };
+        artifact.bundle.manifest.tests = tests;
+        request.signed_artifact = Some(artifact);
+        request
+    }
+
+    fn test_gate(report: UnitTestReport, enabled: bool, capture: bool) -> UnitTestGate {
+        let switches = Arc::new(GateSwitches::default());
+        switches.set_tests_enabled(enabled);
+        switches.set_capture_test_output(capture);
+        UnitTestGate::new(Arc::new(FixedRunner(report)), switches)
+    }
+
+    #[test]
+    fn the_test_gate_follows_protean_messages_and_switches() {
+        let failing = UnitTestReport {
+            succeeded: 1,
+            failed: 1,
+            failures: vec!["deliberately_false: boom".into()],
+            output: "[info] MARKER\n".into(),
+        };
+        let request = tested_request(vec!["a".into(), "b".into()]);
+        // Off by default (design 30 D9): nothing runs.
+        assert!(!GateSwitches::default().tests_enabled());
+        assert!(test_gate(failing.clone(), false, false).check(&request).is_ok());
+
+        let rejection = test_gate(failing.clone(), true, false).check(&request).unwrap_err();
+        assert_eq!(rejection.gate, "tests");
+        assert_eq!(rejection.reason, "unit tests failed 1/2 [deliberately_false: boom]");
+
+        let captured = test_gate(failing, true, true).check(&request).unwrap_err();
+        assert_eq!(
+            captured.reason,
+            "unit tests failed 1/2 [deliberately_false: boom]\n--- test output ---\n[info] MARKER\n"
+        );
+
+        let green = UnitTestReport { succeeded: 2, ..UnitTestReport::default() };
+        assert!(test_gate(green, true, true).check(&request).is_ok());
+        // Protean `green()` also needs something to have passed.
+        let nothing = test_gate(UnitTestReport::default(), true, false).check(&request).unwrap_err();
+        assert_eq!(nothing.reason, "unit tests failed 0/0 []");
+
+        let untested = test_gate(UnitTestReport::default(), true, false)
+            .check(&tested_request(Vec::new()))
+            .unwrap_err();
+        assert_eq!(untested.reason, "unit tests are required (tests must be bundled)");
+    }
     use ed25519_dalek::SigningKey;
     use protrus_artifact::{
         ArtifactBundle, FsArtifactRepository, ManifestV1, MemoryArtifactRepository, Route,
@@ -2099,6 +2301,7 @@ mod tests {
         let bundle = ArtifactBundle {
             manifest: ManifestV1 {
                 verification: None,
+                tests: Vec::new(),
                 api_version: "protrus.io/v1alpha1".into(),
                 kind: "Module".into(),
                 id: request.record.module_id.clone(),

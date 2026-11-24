@@ -15,6 +15,7 @@ wit-bindgen = "0.41"
 wk-calc = []
 wk-calc-v2 = []
 ip-echo = []
+wk-gatefail = []
 price-only = []
 acme-pricing = []
 acme-pricing-v2 = []

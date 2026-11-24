@@ -43,7 +43,7 @@
 
 범례
 - **P**: 지금 이식한다. 소비자가 있거나 이 작업에서 만든다.
-- **P\***: 이식하되, 소비자가 아키텍처 단계(혼재 isolation, packing, LIBRARY linking, test gate)에서 생긴다.
+- **P\***: 이식하되, 소비자가 아키텍처 단계(혼재 isolation, packing, LIBRARY linking)에서 생긴다.
   그 전까지는 `liveReadPending`이다.
 - **X**: JVM 고유라 구현 불가다. key는 목록에 남긴다. 변경 시도에 대한 응답은 등급에 따른다. LIVE/FUTURE key는
   `REJECTED_INVALID`로 batch를 중단하고, restart 등급 key는 Java와 같이 `REQUIRES_RESTART`를 받는다. 부트스트랩
@@ -52,14 +52,14 @@
 
 | key | tier | Protean 기본 | 분류 | Protrus 소비자 / 메모 |
 |---|---|---|---|---|
-| gate.tests-enabled | LIVE | true | P\* | test gate |
+| gate.tests-enabled | LIVE | true → **Protrus false** | P (D9, non-parity 기본값) | 세 토폴로지에서 bound(`GateSwitches`, 배포마다 읽음). 켜면 `UnitTestGate`가 component의 `protrus:module/tests` export로 manifest `tests`를 돌린다(설계 04 §3.2) |
 | gate.review-enabled | LIVE | true | P (D1/D4) | false면 capability policy gate를 건너뛴다. 세 토폴로지에서 bound(`GateSwitches`, 배포마다 읽음). worker·OCI는 launch 때도 같은 값을 읽는다 |
 | module.shared-lib.eager-invalidation | LIVE | true | P | 바뀐·지워진 lib을 쓰는 module을 새 revision으로 재배포(설계 17 §4.4 「무효화」). 세 토폴로지에서 bound |
 | gate.signature.required | LIVE | false → **Protrus true** | P (D1, non-parity 기본값) | false면 서명 없는 artifact를 받는다. 서명이 있으면 늘 검증한다(설계 03 §4). 세 토폴로지에서 bound(`GateSwitches`). worker·OCI는 launch 때도 같은 값을 읽는다 |
 | gate.signature.shared-lib-required | LIVE | false | P | shared-lib store의 서명 gate(설계 17 §4.4). 세 토폴로지에서 bound |
 | gate.signature.keys | LIVE | {} | P (D8) | Java 형식(key id → Base64 X.509 Ed25519 공개키). 신뢰 key는 bootstrap `trusted_signers_hex` ∪ 이 key이고 같은 id면 bootstrap이 이긴다. 세 토폴로지에서 bound(`protrus_gate::TrustStore`). module 배포 gate, worker·OCI launch 재검증, shared-lib 서명 gate가 같은 store를 매번 읽는다 |
 | gate.approval.required | LIVE | false | P | `DeploymentService::set_approval_required` (#10). 세 토폴로지 모두 bound |
-| mcp.capture-test-output | LIVE | false | P\* | test gate |
+| mcp.capture-test-output | LIVE | false | P | 세 토폴로지에서 bound. test gate가 실패할 때만 test의 `observe.log` 줄을 `--- test output ---` 뒤에 덧붙인다 |
 | mcp.strict-schema | LIVE | false | P | MCP input/output schema 검증(설계 17 §4.6). MCP가 켜진 세 토폴로지에서 bound |
 | module.request-timeout-ms | LIVE | 0 (없음) | P (D2) | >0이면 요청 deadline. 0이어도 fuel 한도는 남는다. async-wasm host에서 bound(`AsyncComponentInvocationRegistry::request_timeout`, 매 요청 읽음). worker·OCI는 host proxy 구간에 bound(`WorkerHttpProxy::set_request_timeout_millis`, Java main의 `ModuleTimeoutFilter`가 reverse proxy를 감싸는 것과 같다) |
 | trace.enabled | LIVE | true | P | `TraceStore::set_enabled`. 요청 기록 layer와 component 호출 기록이 함께 따른다. 세 토폴로지 모두 bound |
@@ -193,6 +193,12 @@
   (D1/D4의 launch 재검증과 같다). 검증: `signer_keys_take_java_base64_x509_ed25519_keys`,
   `configured_signers_join_the_bootstrap_signers_live`, `configured_signer_keys_reach_the_gate_and_the_worker_launch`,
   `signature_gate_is_off_by_default_and_verifies_when_required`.
+- **D9 test gate 기본값 (2026-11-24, 사용자 위임).** `gate.tests-enabled`의 Protrus 기본값은 false다. Java는 module을
+  source로 받아 test를 같은 descriptor에 번들하므로 기본으로 켜 둘 수 있다. Protrus artifact는 미리 빌드해 서명한 component라
+  test 번들은 새 export(`protrus:module/tests`)를 요구한다. 기본으로 켜면 지금까지 서명된 모든 artifact가 `unit tests are
+  required`로 거부된다. 사용자 영향: 켜기 전에는 gate ①이 돌지 않고 배포마다 `protrus_gate_skipped`가 남는다. 켜면 Java와 같은
+  문구·순서로 강제된다. migration: test를 export하는 component로 다시 빌드·서명한 뒤 켠다. 검증:
+  `the_test_gate_follows_protean_messages_and_switches`, in-process 시나리오 S3·C1·C9.
 - **D5 bridge.** private socket과 파일 권한이 token/HMAC의 목적(인증되지 않은 호출 차단)을 네트워크 노출 없이
   달성하므로, bridge key 5개는 X다(§3 X 규칙).
 

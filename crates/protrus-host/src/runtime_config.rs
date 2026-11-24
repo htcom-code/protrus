@@ -96,6 +96,22 @@ pub fn bind_gate_switches(
             get: move || json!(get.review_enabled()),
             set: move |value: &Value| set.set_review_enabled(value.as_bool().unwrap_or(true)),
         }),
+    )?;
+    let (get, set) = (switches.clone(), switches.clone());
+    registry.bind(
+        "gate.tests-enabled",
+        Arc::new(FnCell {
+            get: move || json!(get.tests_enabled()),
+            set: move |value: &Value| set.set_tests_enabled(value.as_bool().unwrap_or(false)),
+        }),
+    )?;
+    let (get, set) = (switches.clone(), switches.clone());
+    registry.bind(
+        "mcp.capture-test-output",
+        Arc::new(FnCell {
+            get: move || json!(get.capture_test_output()),
+            set: move |value: &Value| set.set_capture_test_output(value.as_bool().unwrap_or(false)),
+        }),
     )
 }
 

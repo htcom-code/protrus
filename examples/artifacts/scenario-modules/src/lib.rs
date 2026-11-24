@@ -9,6 +9,13 @@ wit_bindgen::generate!({
     world: "module",
 });
 
+// java_mcp `wk-gatefail`: a module whose bundled tests include a deliberately false assertion.
+#[cfg(feature = "wk-gatefail")]
+wit_bindgen::generate!({
+    path: "../../../poc/module-component/wit",
+    world: "tested-module",
+});
+
 #[cfg(feature = "price-only")]
 wit_bindgen::generate!({
     path: "wit",
@@ -72,6 +79,10 @@ mod module {
                 let suffix = if cfg!(feature = "wk-calc-v2") { " v2" } else { "" };
                 return Ok(ok(format!("square={}{suffix}", n * n)));
             }
+            #[cfg(feature = "wk-gatefail")]
+            if request.path == "/gf/ping" {
+                return Ok(ok("pong".into()));
+            }
             #[cfg(feature = "ip-echo")]
             if request.path == "/ip/echo" {
                 return Ok(ok(format!("echo={}", input.trim())));
@@ -90,7 +101,42 @@ mod module {
         }
     }
 
+    // java_mcp `GateFailControllerTest`: one passing test and one deliberately false assertion,
+    // which prints a marker first so `mcp.capture-test-output` has something to show.
+    #[cfg(feature = "wk-gatefail")]
+    impl exports::protrus::module::tests::Guest for Module {
+        fn run(name: String) -> Result<(), String> {
+            match name.as_str() {
+                "ping_answers_pong" => {
+                    let response = <Module as Guest>::handle(Request {
+                        method: "GET".into(),
+                        path: "/gf/ping".into(),
+                        headers: vec![],
+                        body: vec![],
+                    })
+                    .map_err(|error| format!("{error:?}"))?;
+                    if response.body == b"pong" {
+                        Ok(())
+                    } else {
+                        Err("expected pong".into())
+                    }
+                }
+                "deliberately_false" => {
+                    protrus::module::observe::log(
+                        protrus::module::observe::Level::Info,
+                        "CAPTURE_MARKER_XYZ",
+                    );
+                    Err("expected: <1> but was: <2>".into())
+                }
+                other => Err(format!("no test named {other}")),
+            }
+        }
+    }
+
+    #[cfg(not(feature = "wk-gatefail"))]
     export!(Module);
+    #[cfg(feature = "wk-gatefail")]
+    export!(Module with_types_in crate);
 }
 
 #[cfg(any(

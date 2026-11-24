@@ -1325,6 +1325,7 @@ mod tests {
         let bundle = protrus_artifact::ArtifactBundle {
             manifest: protrus_artifact::ManifestV1 {
                 verification: None,
+                tests: Vec::new(),
                 api_version: "v1".into(),
                 kind: "wasm".into(),
                 id: ModuleId::parse("hello").unwrap(),
@@ -1553,6 +1554,7 @@ mod tests {
         let bundle = protrus_artifact::ArtifactBundle {
             manifest: protrus_artifact::ManifestV1 {
                 verification: None,
+                tests: Vec::new(),
                 api_version: "v1".into(),
                 kind: "wasm".into(),
                 id: module_id,

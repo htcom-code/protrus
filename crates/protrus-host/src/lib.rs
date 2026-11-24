@@ -261,6 +261,57 @@ impl AsyncWasmBootstrapConfig {
     }
 }
 
+/// Runs the unit tests a component bundles (Protean promotion gate 1), linking the shared libs
+/// its manifest names at their current generation, as the deploy will bind them.
+pub struct WasmUnitTestRunner {
+    pub shared_libs: Option<Arc<shared_lib::SharedLibStore>>,
+}
+
+impl protrus_gate::UnitTestRunner for WasmUnitTestRunner {
+    fn run(
+        &self,
+        _request: &protrus_gate::DeployRequest,
+        artifact: &SignedArtifact,
+        capture_output: bool,
+    ) -> Result<protrus_gate::UnitTestReport, String> {
+        use protrus_gate::SharedLibCatalog;
+        let manifest = &artifact.bundle.manifest;
+        let component = artifact
+            .bundle
+            .files
+            .get("component.wasm")
+            .ok_or_else(|| "signed artifact is missing component.wasm".to_owned())?;
+        let libs = match (&self.shared_libs, manifest.dependencies.is_empty()) {
+            (_, true) => Vec::new(),
+            (None, false) => return Err("the module links shared libs but this host has no shared-lib store".into()),
+            (Some(store), false) => {
+                let generations = manifest
+                    .dependencies
+                    .iter()
+                    .map(|dependency| {
+                        store
+                            .current(&dependency.name)
+                            .ok_or_else(|| format!("shared lib {} is not stored", dependency.name))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                store.linked_libs(&generations)?
+            }
+        };
+        let run = protrus_runtime_wasm::unit_tests::run_component_tests(
+            component,
+            &libs,
+            &manifest.tests,
+            capture_output,
+        )?;
+        Ok(protrus_gate::UnitTestReport {
+            succeeded: run.succeeded,
+            failed: run.failed,
+            failures: run.failures,
+            output: run.output,
+        })
+    }
+}
+
 struct AsyncWasmActivation {
     invocations: Arc<AsyncComponentInvocationRegistry>,
     traces: Arc<TraceStore>,
@@ -501,6 +552,10 @@ impl AsyncWasmDeployment {
         let gate_switches = Arc::new(GateSwitches::default());
         let gates = GatePipeline::new(vec![
             Arc::new(SignatureGate::with_trust(trust.clone(), gate_switches.clone())),
+            Arc::new(protrus_gate::UnitTestGate::new(
+                Arc::new(WasmUnitTestRunner { shared_libs: shared_libs.clone() }),
+                gate_switches.clone(),
+            )),
             Arc::new(CapabilityPolicyGate::new(config.allowed_capabilities).following(gate_switches.clone())),
         ]);
         let service = DeploymentService::new_with_dependencies_and_artifacts(
@@ -1047,6 +1102,10 @@ impl DockerOciBootstrap {
         let gate_switches = self.gate_switches;
         let gates = GatePipeline::new(vec![
             Arc::new(SignatureGate::with_trust(trust.clone(), gate_switches.clone())),
+            Arc::new(protrus_gate::UnitTestGate::new(
+                Arc::new(WasmUnitTestRunner { shared_libs: shared_libs.clone() }),
+                gate_switches.clone(),
+            )),
             Arc::new(CapabilityPolicyGate::new(self.allowed_capabilities).following(gate_switches.clone())),
         ]);
         let service = DeploymentService::new_with_dependencies_and_artifacts(
@@ -1816,6 +1875,10 @@ impl WorkerProcessDeployment {
         ));
         let gates = GatePipeline::new(vec![
             Arc::new(SignatureGate::with_trust(trust.clone(), gate_switches.clone())),
+            Arc::new(protrus_gate::UnitTestGate::new(
+                Arc::new(WasmUnitTestRunner { shared_libs: shared_libs.clone() }),
+                gate_switches.clone(),
+            )),
             Arc::new(CapabilityPolicyGate::new(config.allowed_capabilities).following(gate_switches.clone())),
         ]);
         let service = DeploymentService::new_with_dependencies_and_artifacts(
@@ -3316,6 +3379,7 @@ mod tests {
             bundle: ArtifactBundle {
                 manifest: ManifestV1 {
                     verification: None,
+                    tests: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "component".into(),
                     id: ModuleId::parse("materializer-fixture").unwrap(),
@@ -3356,6 +3420,7 @@ mod tests {
             ArtifactBundle {
                 manifest: ManifestV1 {
                     verification: None,
+                    tests: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "gateway-profile".into(),
                     id: ModuleId::parse("gateway-profile").unwrap(),
@@ -3687,6 +3752,7 @@ mod tests {
             ArtifactBundle {
                 manifest: ManifestV1 {
                     verification: None,
+                    tests: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "component".into(),
                     id: ModuleId::parse("policy-fixture").unwrap(),
@@ -3773,6 +3839,7 @@ mod tests {
             ArtifactBundle {
                 manifest: ManifestV1 {
                     verification: None,
+                    tests: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "component".into(),
                     id: ModuleId::parse("policy-denied").unwrap(),
@@ -3823,6 +3890,7 @@ mod tests {
             ArtifactBundle {
                 manifest: ManifestV1 {
                     verification: None,
+                    tests: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "component".into(),
                     id: ModuleId::parse("unsigned").unwrap(),
@@ -3881,6 +3949,7 @@ mod tests {
             ArtifactBundle {
                 manifest: ManifestV1 {
                     verification: None,
+                    tests: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "gateway-profile".into(),
                     id: ModuleId::parse("gateway-profile").unwrap(),
@@ -3929,6 +3998,7 @@ mod tests {
             ArtifactBundle {
                 manifest: ManifestV1 {
                     verification: None,
+                    tests: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "gateway-profile".into(),
                     id: ModuleId::parse("gateway-profile").unwrap(),

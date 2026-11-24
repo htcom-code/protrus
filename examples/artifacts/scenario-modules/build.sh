@@ -3,7 +3,7 @@
 set -eu
 
 cd "$(dirname "$0")"
-for module in wk-calc wk-calc-v2 ip-echo price-only acme-pricing acme-pricing-v2 acme-pricing-incompatible; do
+for module in wk-calc wk-calc-v2 wk-gatefail ip-echo price-only acme-pricing acme-pricing-v2 acme-pricing-incompatible; do
   cargo build --release --target wasm32-unknown-unknown --no-default-features --features "$module"
   wasm-tools component new \
     target/wasm32-unknown-unknown/release/protrus_scenario_modules.wasm \

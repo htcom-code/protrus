@@ -41,6 +41,11 @@ pub struct ManifestV1 {
     /// (design 04 §3.1). Absent means no check, and keeps older artifact digests unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<VerificationPlan>,
+    /// Promotion gate 1: the unit tests the module bundles, by name (Protean's descriptor
+    /// `tests`). Each name is run through the component's `protrus:module/tests` export before
+    /// the candidate is prepared (design 04 §3.2). Empty keeps older artifact digests unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tests: Vec<String>,
 }
 
 /// Protean `VerificationPlan`, with its JSON names. Each omitted item skips that check.
@@ -394,6 +399,7 @@ mod tests {
         ArtifactBundle {
             manifest: ManifestV1 {
                 verification: None,
+                tests: Vec::new(),
                 api_version: "protrus.io/v1alpha1".into(),
                 kind: "Module".into(),
                 id: ModuleId::parse("hello").unwrap(),

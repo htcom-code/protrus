@@ -74,6 +74,9 @@ struct ArtifactSpec {
     /// Sends the artifact with no signer and no signature: an unsigned deploy (design 03 §4).
     #[serde(default)]
     unsigned: bool,
+    /// Unit tests the signed manifest bundles, by name (promotion gate 1, design 04 §3.2).
+    #[serde(default)]
+    tests: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -317,6 +320,7 @@ fn oci_setup(
         ArtifactBundle {
             manifest: ManifestV1 {
                 verification: None,
+                tests: Vec::new(),
                 api_version: "protrus/v1".into(),
                 kind: "gateway-profile".into(),
                 id: ModuleId::parse("gateway-profile").unwrap(),
@@ -571,6 +575,7 @@ fn deploy_arguments(spec: &ArtifactSpec, key: &SigningKey, idempotency_key: &str
         ArtifactBundle {
             manifest: ManifestV1 {
                 verification: None,
+                tests: spec.tests.clone(),
                 api_version: "protrus/v1".into(),
                 kind: "module".into(),
                 id: module_id.clone(),

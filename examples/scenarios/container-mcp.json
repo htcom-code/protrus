@@ -31,7 +31,7 @@
                        "capabilities": ["net"], "routes": [{"method": "POST", "path": "/gf/ping"}]}
   },
   "not_applicable": [
-    {"id": "S3", "reason": "Java's unit-test gate (gate.tests-enabled) is not ported yet (design 30, P*)."},
+    {"id": "S3", "reason": "The unit-test gate runs in the host process before placement in every topology; the in-process and worker scenarios cover it (design 04 §3.2)."},
     {"id": "S6 packing", "reason": "Containers are not packed (worker.modules-per-worker is P*, design 30): each module has its own worker/gateway pair, so a kill takes down only that module, as Java's modules-per-worker=1."},
     {"id": "S8", "reason": "Transport only; the in-process scenario covers it."}
   ],

@@ -7,6 +7,7 @@ pub mod request_db;
 pub mod shared_lib;
 mod trap;
 pub mod stream;
+pub mod unit_tests;
 use protrus_artifact::SignedArtifact;
 use protrus_core::{ModuleId, ModuleRecord, Revision, RuntimeBackend, RuntimeError};
 use protrus_observe::{TraceInput, TraceStore};
@@ -689,6 +690,7 @@ mod tests {
             bundle: ArtifactBundle {
                 manifest: ManifestV1 {
                     verification: None,
+                    tests: Vec::new(),
                     api_version: "protrus.io/v1alpha1".into(),
                     kind: "Module".into(),
                     id: ModuleId::parse("hello").unwrap(),

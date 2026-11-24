@@ -314,3 +314,95 @@ impl DebugBackend for WorkerDebugRelay {
         })
     }
 }
+
+/// The sessions of a host that mixes isolation modes (design 30 D10): `debug.launch` opens the
+/// session where the module runs, in this process for an `in-process` module and in its worker
+/// otherwise. Every later tool goes to the side that holds the session id (`wasm-…` in this
+/// process, `worker-…` relayed), so the two sets never collide.
+pub struct ModeRoutedDebugBackend {
+    modes: Arc<protrus_core::IsolationModes>,
+    in_process: Arc<dyn DebugBackend>,
+    worker: Arc<dyn DebugBackend>,
+}
+
+impl ModeRoutedDebugBackend {
+    pub fn new(
+        modes: Arc<protrus_core::IsolationModes>,
+        in_process: Arc<dyn DebugBackend>,
+        worker: Arc<dyn DebugBackend>,
+    ) -> Self {
+        Self {
+            modes,
+            in_process,
+            worker,
+        }
+    }
+
+    fn holding(&self, session_id: &str) -> &Arc<dyn DebugBackend> {
+        if self.in_process.has_session(session_id) {
+            &self.in_process
+        } else {
+            &self.worker
+        }
+    }
+}
+
+impl DebugBackend for ModeRoutedDebugBackend {
+    fn has_session(&self, session_id: &str) -> bool {
+        self.in_process.has_session(session_id) || self.worker.has_session(session_id)
+    }
+
+    fn launch<'a>(&'a self, module_id: &'a str) -> DebugFuture<'a, Result<String, String>> {
+        let mode = ModuleId::parse(module_id)
+            .ok()
+            .and_then(|id| self.modes.mode_of(&id));
+        if mode.as_deref() == Some(protrus_core::IN_PROCESS_MODE) {
+            self.in_process.launch(module_id)
+        } else {
+            self.worker.launch(module_id)
+        }
+    }
+
+    fn list(&self) -> DebugFuture<'_, Vec<DebugSessionSummary>> {
+        Box::pin(async move {
+            let mut sessions = self.in_process.list().await;
+            sessions.extend(self.worker.list().await);
+            sessions
+        })
+    }
+
+    fn set_breakpoint<'a>(
+        &'a self,
+        session_id: &'a str,
+        spec: BreakpointSpec,
+    ) -> DebugFuture<'a, Result<(), String>> {
+        self.holding(session_id).set_breakpoint(session_id, spec)
+    }
+
+    fn resume<'a>(
+        &'a self,
+        session_id: &'a str,
+        resume: Resume,
+    ) -> DebugFuture<'a, Result<bool, String>> {
+        self.holding(session_id).resume(session_id, resume)
+    }
+
+    fn await_stop<'a>(
+        &'a self,
+        session_id: &'a str,
+        timeout: Duration,
+    ) -> DebugFuture<'a, Result<Option<Arc<DebugStop>>, String>> {
+        self.holding(session_id).await_stop(session_id, timeout)
+    }
+
+    fn current<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> DebugFuture<'a, Result<Option<Arc<DebugStop>>, String>> {
+        self.holding(session_id).current(session_id)
+    }
+
+    fn terminate<'a>(&'a self, session_id: &'a str) -> DebugFuture<'a, ()> {
+        self.holding(session_id).terminate(session_id)
+    }
+}

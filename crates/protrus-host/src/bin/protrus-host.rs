@@ -97,13 +97,22 @@ async fn serve_worker(
     deployment
         .worker_proxy
         .record_traps_into(trace_store.traps().clone());
-    // Interactive sessions run in the module's worker (design 17 §5.4).
+    // Interactive sessions run where the module runs: in its worker (design 17 §5.4), or in this
+    // process for an in-process module (§5.3, design 30 D10).
+    let idle_timeout = session_idle_timeout(&registry)?;
     let relay = protrus_host::worker_debug::WorkerDebugRelay::new(
         deployment.worker_proxy.clone(),
         deployment.service.clone(),
-        session_idle_timeout(&registry)?,
+        idle_timeout,
     );
-    let debug = Arc::new(debug_surface(&registry, &trace_store).with_sessions(Arc::new(relay)));
+    let in_process_sessions = deployment.invocations.debug_sessions().clone();
+    in_process_sessions.set_idle_timeout(idle_timeout);
+    let sessions = protrus_host::worker_debug::ModeRoutedDebugBackend::new(
+        deployment.modes.clone(),
+        in_process_sessions,
+        Arc::new(relay),
+    );
+    let debug = Arc::new(debug_surface(&registry, &trace_store).with_sessions(Arc::new(sessions)));
     deployment.reconcile_stored()?;
     let crash_watch = deployment.start_crash_watch()?;
     let traces =

@@ -206,10 +206,12 @@
   mode 결정은 gate보다 먼저이고 문구는 Java와 같다(`unknown isolation mode: X (available: [...])`, `cannot change the
   isolation mode of module '…' via update (old -> new); uninstall and install to change the mode`, auto-provision이 켜진
   host에서 scope를 선언한 in-process module 거부). LIBRARY와 `uses`는 in-process mode에서만 받는다(worker LIBRARY는 후속).
-  worker host의 대화형 debug session도 module이 도는 곳에서 열린다. in-process module은 이 프로세스에서(설계 17 §5.3,
+  worker·OCI host의 대화형 debug session도 module이 도는 곳에서 열린다. in-process module은 이 프로세스에서(설계 17 §5.3,
   세션 id `wasm-…`), worker module은 그 worker에서(§5.4, `worker-…`) 열리고, 이후 도구는 세션 id를 가진 쪽으로 간다.
   non-parity 셋. ① Java는 세 strategy가 항상 있지만 Protrus host는 topology가 제공하는 mode만 받는다. worker host는
-  `in-process`·`worker`, async-wasm host는 `in-process`, OCI host는 `container`다(OCI host의 in-process 혼재는 후속).
+  `in-process`·`worker`, async-wasm host는 `in-process`, OCI host는 `in-process`·`container`다. worker host와 OCI host의
+  in-process module은 host 프로세스의 async component data plane에서 돌고, OCI host는 그 module에 container pair도
+  crash watch도 만들지 않는다.
   없는 mode는 `unknown isolation mode`로 거부된다. ② 기본값은 Java의 `in-process`가 아니라 host topology의 mode다(worker
   host는 `worker`, OCI host는 `container`). 부트스트랩 `config`에 `isolation.mode`가 있으면 그 값이고, host가 제공하지 않는
   값이면 Java `validateMode`와 같은 문구로 기동이 실패한다. ③ module status의 `mode`는 module이 실제로 배포된 mode다. Java
@@ -220,7 +222,8 @@
   `a_mode_the_host_does_not_serve_and_a_failed_install_leave_no_mode_behind`,
   `an_in_process_module_with_a_scope_is_refused_while_auto_provision_is_on`,
   `library_modules_run_in_process_only_on_a_host_that_mixes_modes`, `isolation_modes_validate_the_default_and_resolve_like_protean`,
-  worker 시나리오 S2(혼재·재기동·갱신 가드·알 수 없는 mode)와 S2 debug(in-process·worker 세션 동시), config-reload
+  worker 시나리오 S2(혼재·재기동·갱신 가드·알 수 없는 mode)와 S2 debug(in-process·worker 세션 동시), container
+  시나리오 S2 mixed(in-process module은 main에서 돌고 container 없음, 세션은 host에서, 갱신 가드), config-reload
   시나리오 S5.
 - **D5 bridge.** private socket과 파일 권한이 token/HMAC의 목적(인증되지 않은 호출 차단)을 네트워크 노출 없이
   달성하므로, bridge key 5개는 X다(§3 X 규칙).

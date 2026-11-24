@@ -20,7 +20,7 @@
 | worker process isolation | 이식 | 05 | M4 |
 | container isolation/hardening | 이식 | 05, 10 | M4 |
 | per-module isolation mode (`isolation.mode`, `isolationMode`) | 이식 | 30 D10 | manifest `isolation_mode`, 갱신 가드·알 수 없는 mode·in-process scope 거부. worker host는 in-process·worker, OCI host는 in-process·container 혼재(debug session 포함) |
-| worker pool/supervision/reaper | 이식 | 05 | M4 |
+| worker pool/supervision/reaper | 이식 | 05 §3.1, 30 D11 | process worker packing(`worker.modules-per-worker` 128·`worker.min-warm`), hot swap retire, scope 경계. container는 pair마다 module 하나 |
 | worker→host RPC bridge | 대체(기본 왕복) | 07 | P4 private frame/registry; P7 stream ABI |
 | reverse proxy routing | 이식 | 04, 05 | M3/M4 |
 | shared-lib generation/invalidation | 이식(ABI로 대체) | 00, 01, 04, 07, 17 §4.4 | M2/M5. store·REST·MCP·서명 gate 이식, 선언 lib의 component 링크·무효화(새 revision 재배포)·blob GC를 세 토폴로지에 이식(17 §4.4) |

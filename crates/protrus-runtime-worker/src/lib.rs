@@ -21,7 +21,7 @@ use std::{
     process::{Child, Command, ExitStatus},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -1288,6 +1288,77 @@ pub struct WorkerLaunch {
     pub control_secret_file: Option<PathBuf>,
 }
 
+/// One module as a pooled worker process loads it (Protean packing, `worker.modules-per-worker`):
+/// what `WorkerLaunch` passes a single-module worker in its environment. The worker brings the
+/// module up on its own control socket, handshake and loopback listener, so the host drives each
+/// module exactly as it drives a single-module worker; only the process is shared.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerModuleSpec {
+    pub module_id: ModuleId,
+    pub revision: Revision,
+    pub control_socket: PathBuf,
+    pub stream_socket: PathBuf,
+    pub artifact_directory: PathBuf,
+    pub artifact_digest: String,
+    pub component_digest: String,
+    pub component_abi_version: u32,
+    pub granted_capabilities: BTreeSet<String>,
+    pub dependency_generations: Vec<GenerationId>,
+    #[serde(default)]
+    pub database_scope: Option<String>,
+    #[serde(default)]
+    pub database_credential_file: Option<PathBuf>,
+    #[serde(default)]
+    pub shared_lib_directory: Option<PathBuf>,
+    #[serde(default)]
+    pub control_secret_file: Option<PathBuf>,
+}
+
+impl WorkerLaunch {
+    /// The module part of this launch, as a pooled worker loads it.
+    pub fn module_spec(&self) -> WorkerModuleSpec {
+        WorkerModuleSpec {
+            module_id: self.module_id.clone(),
+            revision: self.revision.clone(),
+            control_socket: self.control_socket.clone(),
+            stream_socket: self.control_socket.with_extension("streams.sock"),
+            artifact_directory: self.artifact_directory.clone(),
+            artifact_digest: self.artifact_digest.clone(),
+            component_digest: self.component_digest.clone(),
+            component_abi_version: self.component_abi_version,
+            granted_capabilities: self.granted_capabilities.clone(),
+            dependency_generations: self.dependency_generations.clone(),
+            database_scope: self.database_scope.clone(),
+            database_credential_file: self.database_credential_file.clone(),
+            shared_lib_directory: self.shared_lib_directory.clone(),
+            control_secret_file: self.control_secret_file.clone(),
+        }
+    }
+}
+
+/// A command on a pooled worker's private pool channel. Unloading needs no command: a module
+/// leaves its worker when the host ends that module's control session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkerPoolCommand {
+    Load { spec: WorkerModuleSpec },
+}
+
+/// `None` once the module's control socket is bound and the host may connect to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerPoolReply {
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// The environment variable that starts the worker binary as an empty pooled worker.
+pub const WORKER_POOL_SOCKET_ENV: &str = "PROTRUS_WORKER_POOL_SOCKET";
+
+struct PoolProcess {
+    pool_socket: PathBuf,
+    child: Child,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkerStatus {
     pub module_id: ModuleId,
@@ -1304,6 +1375,8 @@ struct ManagedWorker {
 #[derive(Default)]
 pub struct WorkerSupervisor {
     workers: Mutex<BTreeMap<(ModuleId, Revision), ManagedWorker>>,
+    /// Pooled worker processes, by the factory's key for each.
+    pool: Mutex<BTreeMap<String, PoolProcess>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1713,6 +1786,65 @@ impl WorkerSupervisor {
         Ok(status)
     }
 
+    /// Starts an empty pooled worker that listens on `pool_socket` for modules to load.
+    pub fn spawn_pool(
+        &self,
+        key: impl Into<String>,
+        program: &std::path::Path,
+        args: &[String],
+        pool_socket: PathBuf,
+    ) -> Result<(), SupervisorError> {
+        let child = Command::new(program)
+            .args(args)
+            .env_clear()
+            .env(WORKER_POOL_SOCKET_ENV, &pool_socket)
+            .spawn()?;
+        self.pool
+            .lock()
+            .expect("worker pool lock is not poisoned")
+            .insert(key.into(), PoolProcess { pool_socket, child });
+        Ok(())
+    }
+
+    /// Stops a pooled worker and every module it still holds.
+    pub fn stop_pool(&self, key: &str) -> Result<ExitStatus, SupervisorError> {
+        let mut process = self
+            .pool
+            .lock()
+            .expect("worker pool lock is not poisoned")
+            .remove(key)
+            .ok_or_else(|| SupervisorError::Io(std::io::Error::other(format!("no pooled worker {key}"))))?;
+        let _ = process.child.kill();
+        let status = process.child.wait()?;
+        remove_control_socket(&process.pool_socket);
+        Ok(status)
+    }
+
+    /// `shutdown_all` for the pooled workers: each gets SIGTERM, then SIGKILL after `grace`, in
+    /// parallel. Returns how many were stopped.
+    pub fn shutdown_pool(&self, grace: std::time::Duration) -> usize {
+        let pool = std::mem::take(&mut *self.pool.lock().expect("worker pool lock is not poisoned"));
+        let count = pool.len();
+        std::thread::scope(|scope| {
+            for (_, mut process) in pool {
+                scope.spawn(move || {
+                    let _ = terminate_gracefully(&mut process.child, grace);
+                    remove_control_socket(&process.pool_socket);
+                });
+            }
+        });
+        count
+    }
+
+    /// Whether a pooled worker exited on its own; an unknown key counts as exited.
+    pub fn pool_exited(&self, key: &str) -> bool {
+        self.pool
+            .lock()
+            .expect("worker pool lock is not poisoned")
+            .get_mut(key)
+            .is_none_or(|process| matches!(process.child.try_wait(), Ok(Some(_))))
+    }
+
     /// Protean `WorkerProcessIsolation.shutdown`: on host shutdown, stops every worker this
     /// supervisor spawned. Each gets SIGTERM, then SIGKILL if it has not exited within `grace`
     /// (zero kills at once), and is always reaped so no orphan outlives the host. Workers stop in
@@ -1879,40 +2011,94 @@ struct ActiveProcessRuntime {
     target: Arc<dyn WorkerHttpTarget>,
     record: ModuleRecord,
     runtime_id: String,
-    since_epoch_ms: u64,
+    /// The pooled worker that holds this module.
+    worker: String,
+    control_socket: PathBuf,
 }
 
 /// Protean's mode name for a worker-process runtime.
 pub const WORKER_MODE: &str = "worker";
 
+/// Protean's `worker.modules-per-worker` default.
+pub const DEFAULT_MODULES_PER_WORKER: usize = 128;
+
 fn process_runtime_info(
     runtime_id: &str,
-    record: &ModuleRecord,
+    scope: Option<String>,
     since_epoch_ms: u64,
     state: RuntimeState,
 ) -> RuntimeInfo {
     RuntimeInfo {
         runtime_id: runtime_id.to_owned(),
         mode: WORKER_MODE.into(),
-        scope: record.scope.clone(),
+        scope,
         state,
         since_epoch_ms,
         module_ids: vec![],
     }
 }
 
-/// Production process-backed `RuntimeBackend`. Prepare launches a host-selected worker,
-/// validates its private Unix-socket handshake against the signed deployment record, and
-/// retains the control session through verify/activate/drain. Public requests remain host
-/// routed through `WorkerHttpProxy`; a worker never owns the public listener.
+/// Protean `acquireWorker`'s choice: the first worker, in spawn order, that is alive, has room
+/// under `capacity`, does not already hold `module_id` (a hot swap lands on another worker) and,
+/// under the auto-provisioning scope `boundary`, serves `scope`. `None` means spawn a new one.
+fn choose_worker<'a>(
+    workers: impl IntoIterator<Item = (&'a BTreeSet<ProcessRuntimeKey>, &'a Option<String>, bool)>,
+    module_id: &ModuleId,
+    scope: &Option<String>,
+    capacity: usize,
+    boundary: bool,
+) -> Option<usize> {
+    workers.into_iter().position(|(modules, worker_scope, alive)| {
+        alive
+            && modules.len() < capacity.max(1)
+            && !modules.iter().any(|key| &key.0 == module_id)
+            && (!boundary || worker_scope == scope)
+    })
+}
+
+/// One worker process of the pool (Protean `WorkerProcessIsolation`'s pool entry).
+struct PooledWorker {
+    key: String,
+    channel: Arc<Mutex<std::os::unix::net::UnixStream>>,
+    /// The scope the worker was spawned for; it is the packing boundary while databases are
+    /// auto-provisioned.
+    scope: Option<String>,
+    /// The modules loaded or loading here.
+    modules: BTreeSet<ProcessRuntimeKey>,
+    /// The process's runtime id, learned from the first module's handshake.
+    runtime_id: Option<String>,
+    since_epoch_ms: u64,
+}
+
+impl PooledWorker {
+    fn runtime_id(&self) -> String {
+        self.runtime_id.clone().unwrap_or_else(|| self.key.clone())
+    }
+}
+
+/// Production process-backed `RuntimeBackend`. Modules are packed into pooled worker processes
+/// as Protean packs them (`worker.modules-per-worker`, `worker.min-warm`): prepare picks the first
+/// live worker with room that does not already hold the module (a hot swap lands elsewhere), or
+/// spawns one, and loads the module there. Each module keeps its own control socket, handshake
+/// (validated against the signed deployment record) and loopback listener; modules in one worker
+/// share its process, and so its fate. Public requests remain host routed through
+/// `WorkerHttpProxy`; a worker never owns the public listener.
 #[cfg(unix)]
 pub struct WorkerProcessRuntimeFactory<R: WorkerProcessResolver> {
     resolver: R,
     supervisor: Arc<WorkerSupervisor>,
     proxy: Arc<WorkerHttpProxy>,
     runtimes: Mutex<BTreeMap<ProcessRuntimeKey, ActiveProcessRuntime>>,
-    /// Runtimes pulled from service and still draining, reported as `RETIRING` until stopped.
-    retiring: Mutex<BTreeMap<ProcessRuntimeKey, RuntimeInfo>>,
+    workers: Mutex<Vec<PooledWorker>>,
+    /// Workers being retired, reported as `RETIRING` until stopped.
+    retiring: Mutex<BTreeMap<String, RuntimeInfo>>,
+    next_worker: AtomicU64,
+    /// `worker.modules-per-worker` (FUTURE): read at every placement.
+    modules_per_worker: AtomicUsize,
+    /// `worker.min-warm` (FUTURE): how many empty workers are kept instead of retired.
+    min_warm: AtomicUsize,
+    /// Under auto-provisioning a worker holds one scope's modules only.
+    scope_boundary: AtomicBool,
 }
 
 #[cfg(unix)]
@@ -1923,13 +2109,59 @@ impl<R: WorkerProcessResolver> WorkerProcessRuntimeFactory<R> {
             supervisor: Arc::new(WorkerSupervisor::default()),
             proxy,
             runtimes: Mutex::new(BTreeMap::new()),
+            workers: Mutex::new(Vec::new()),
             retiring: Mutex::new(BTreeMap::new()),
+            next_worker: AtomicU64::new(1),
+            modules_per_worker: AtomicUsize::new(DEFAULT_MODULES_PER_WORKER),
+            min_warm: AtomicUsize::new(0),
+            scope_boundary: AtomicBool::new(false),
         }
     }
 
-    /// Stops every worker on host shutdown (`WorkerSupervisor::shutdown_all`).
-    pub fn shutdown_workers(&self, grace: std::time::Duration) -> Vec<(WorkerStatus, ExitStatus)> {
-        self.supervisor.shutdown_all(grace)
+    pub fn modules_per_worker(&self) -> usize {
+        self.modules_per_worker.load(Ordering::SeqCst)
+    }
+
+    /// `worker.modules-per-worker`; values below 1 are taken as 1.
+    pub fn set_modules_per_worker(&self, capacity: usize) {
+        self.modules_per_worker.store(capacity.max(1), Ordering::SeqCst);
+    }
+
+    /// The effective `worker.min-warm`: always 0 under auto-provisioning, as in Protean.
+    pub fn min_warm(&self) -> usize {
+        if self.scope_boundary.load(Ordering::SeqCst) {
+            0
+        } else {
+            self.min_warm.load(Ordering::SeqCst)
+        }
+    }
+
+    pub fn configured_min_warm(&self) -> usize {
+        self.min_warm.load(Ordering::SeqCst)
+    }
+
+    pub fn set_min_warm(&self, warm: usize) {
+        self.min_warm.store(warm, Ordering::SeqCst);
+    }
+
+    /// Auto-provisioning: a worker only packs modules of the scope it was spawned for.
+    pub fn set_scope_boundary(&self, on: bool) {
+        self.scope_boundary.store(on, Ordering::SeqCst);
+    }
+
+    /// Stops every worker on host shutdown and returns how many were stopped.
+    pub fn shutdown_workers(&self, grace: std::time::Duration) -> usize {
+        if let Ok(mut workers) = self.workers.lock() {
+            workers.clear();
+        }
+        let stopped = self.supervisor.shutdown_all(grace).len() + self.supervisor.shutdown_pool(grace);
+        // The workers are gone; their modules' sockets and debug secrets go with them.
+        if let Ok(runtimes) = self.runtimes.lock() {
+            for runtime in runtimes.values() {
+                remove_control_socket(&runtime.control_socket);
+            }
+        }
+        stopped
     }
 
     pub fn proxy(&self) -> Arc<WorkerHttpProxy> {
@@ -1937,16 +2169,16 @@ impl<R: WorkerProcessResolver> WorkerProcessRuntimeFactory<R> {
     }
 
     /// The runtimes still in service whose worker process exited on its own (Protean's worker exit
-    /// callback for a worker that was not retiring), as their record and runtime id. A runtime
-    /// pulled for an intentional drain has already left this set.
+    /// callback for a worker that was not retiring), as their record and runtime id. Every module
+    /// of a dead worker is listed: they share its fate.
     pub fn exited_runtimes(&self) -> Vec<(ModuleRecord, String)> {
         let Ok(runtimes) = self.runtimes.lock() else {
             return Vec::new();
         };
         runtimes
-            .iter()
-            .filter(|(key, _)| self.supervisor.has_exited(&key.0, &key.1))
-            .map(|(_, runtime)| (runtime.record.clone(), runtime.runtime_id.clone()))
+            .values()
+            .filter(|runtime| self.supervisor.pool_exited(&runtime.worker))
+            .map(|runtime| (runtime.record.clone(), runtime.runtime_id.clone()))
             .collect()
     }
 
@@ -1959,6 +2191,146 @@ impl<R: WorkerProcessResolver> WorkerProcessRuntimeFactory<R> {
             phase,
             message: error.to_string(),
         }
+    }
+
+    /// Protean `acquireWorker`: first fit in spawn order among live workers with room that do not
+    /// hold this module (and, under auto-provisioning, serve its scope); otherwise a new worker.
+    /// The module is reserved on the chosen worker. Returns the worker and whether it was spawned.
+    fn acquire(
+        &self,
+        record: &ModuleRecord,
+        launch: &WorkerLaunch,
+    ) -> Result<(String, Arc<Mutex<std::os::unix::net::UnixStream>>, bool), String> {
+        let capacity = self.modules_per_worker().max(1);
+        let boundary = self.scope_boundary.load(Ordering::SeqCst);
+        {
+            let mut workers = self.workers.lock().map_err(|_| "worker pool lock poisoned")?;
+            let alive: Vec<bool> = workers
+                .iter()
+                .map(|worker| !self.supervisor.pool_exited(&worker.key))
+                .collect();
+            if let Some(index) = choose_worker(
+                workers
+                    .iter()
+                    .zip(&alive)
+                    .map(|(worker, alive)| (&worker.modules, &worker.scope, *alive)),
+                &record.module_id,
+                &record.scope,
+                capacity,
+                boundary,
+            ) {
+                let worker = &mut workers[index];
+                worker.modules.insert(Self::key(record));
+                return Ok((worker.key.clone(), worker.channel.clone(), false));
+            }
+        }
+        let number = self.next_worker.fetch_add(1, Ordering::SeqCst);
+        let key = format!("pool-{}-{number}", std::process::id());
+        let directory = launch
+            .control_socket
+            .parent()
+            .ok_or("worker control socket has no directory")?;
+        // Kept short: a Unix socket path has a small length limit.
+        let pool_socket = directory.join(format!("w{number}.sock"));
+        remove_control_socket(&pool_socket);
+        self.supervisor
+            .spawn_pool(&key, &launch.program, &launch.args, pool_socket.clone())
+            .map_err(|error| error.to_string())?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let channel = loop {
+            match std::os::unix::net::UnixStream::connect(&pool_socket) {
+                Ok(channel) => break channel,
+                Err(error) => {
+                    if std::time::Instant::now() >= deadline || self.supervisor.pool_exited(&key) {
+                        let _ = self.supervisor.stop_pool(&key);
+                        return Err(format!("pooled worker did not open its channel: {error}"));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        };
+        let _ = channel.set_read_timeout(Some(std::time::Duration::from_secs(120)));
+        let channel = Arc::new(Mutex::new(channel));
+        self.workers
+            .lock()
+            .map_err(|_| "worker pool lock poisoned")?
+            .push(PooledWorker {
+                key: key.clone(),
+                channel: channel.clone(),
+                scope: record.scope.clone(),
+                modules: BTreeSet::from([Self::key(record)]),
+                runtime_id: None,
+                since_epoch_ms: protrus_core::epoch_millis_now(),
+            });
+        Ok((key, channel, true))
+    }
+
+    fn load(
+        channel: &Mutex<std::os::unix::net::UnixStream>,
+        spec: WorkerModuleSpec,
+    ) -> Result<(), String> {
+        let mut channel = channel.lock().map_err(|_| "worker pool channel poisoned")?;
+        transport::write_frame(&mut *channel, &WorkerPoolCommand::Load { spec })
+            .map_err(|error| format!("pooled worker load: {error}"))?;
+        let reply: WorkerPoolReply = transport::read_frame(&mut *channel)
+            .map_err(|error| format!("pooled worker load: {error}"))?;
+        match reply.error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Takes a module off its worker and settles the worker: one left empty is retired when the
+    /// module moved to another worker (a hot swap, regardless of `worker.min-warm`), when the
+    /// prepare that spawned it failed, when it died, or when more empty workers than
+    /// `worker.min-warm` would remain; otherwise it stays warm (Protean `retireOrKeepWarm`).
+    fn release(&self, worker: &str, key: &ProcessRuntimeKey, force_retire: bool) -> Result<(), String> {
+        let retire = {
+            let Ok(mut workers) = self.workers.lock() else {
+                return Err("worker pool lock poisoned".into());
+            };
+            let Some(index) = workers.iter().position(|candidate| candidate.key == worker) else {
+                return Ok(());
+            };
+            workers[index].modules.remove(key);
+            if !workers[index].modules.is_empty() {
+                return Ok(());
+            }
+            let empty = workers.iter().filter(|candidate| candidate.modules.is_empty()).count();
+            if force_retire || self.supervisor.pool_exited(worker) || empty > self.min_warm() {
+                let retired = workers.remove(index);
+                if let Ok(mut retiring) = self.retiring.lock() {
+                    retiring.insert(
+                        retired.key.clone(),
+                        process_runtime_info(
+                            &retired.runtime_id(),
+                            retired.scope.clone(),
+                            retired.since_epoch_ms,
+                            RuntimeState::Retiring,
+                        ),
+                    );
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if !retire {
+            return Ok(());
+        }
+        let stopped = if self.supervisor.pool_exited(worker) {
+            let _ = self.supervisor.stop_pool(worker);
+            Ok(())
+        } else {
+            self.supervisor
+                .stop_pool(worker)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        };
+        if let Ok(mut retiring) = self.retiring.lock() {
+            retiring.remove(worker);
+        }
+        stopped
     }
 
     fn connect_worker(
@@ -2020,64 +2392,61 @@ impl<R: WorkerProcessResolver> RuntimeBackend for WorkerProcessRuntimeFactory<R>
                 "worker launch does not match the requested module revision and artifact",
             ));
         }
-        let runtime_id = format!("worker-{}-{}", record.module_id, record.revision.0);
-        // Every spawn gets a fresh debug secret, so a worker's channel dies with the worker.
+        let key = Self::key(record);
+        // Every load gets a fresh debug secret, so a module's channel dies with it.
         let secret = new_control_secret()
             .map_err(|error| Self::runtime_error("worker_spawn", error))?;
         let mut launch = config.launch.clone();
         let secret_file = control_secret_path(&launch.control_socket);
+        let _ = std::fs::remove_file(&secret_file);
         write_secret_file(&secret_file, &secret)
             .map_err(|error| Self::runtime_error("worker_spawn", error))?;
         launch.control_secret_file = Some(secret_file);
-        self.supervisor
-            .spawn(launch, runtime_id)
+        let (worker, channel, spawned) = self
+            .acquire(record, &launch)
             .map_err(|error| Self::runtime_error("worker_spawn", error))?;
+        let fail = |phase: &'static str, error: String| {
+            let _ = self.release(&worker, &key, spawned);
+            remove_control_socket(&launch.control_socket);
+            Self::runtime_error(phase, error)
+        };
+        if let Err(error) = Self::load(&channel, launch.module_spec()) {
+            return Err(fail("worker_load", error));
+        }
         let (control, data_plane_address, runtime_id) = match self.connect_worker(&config) {
             Ok(control) => control,
-            Err(error) => {
-                let _ = self
-                    .supervisor
-                    .stop_revision(&record.module_id, &record.revision);
-                return Err(Self::runtime_error("worker_handshake", error));
-            }
+            Err(error) => return Err(fail("worker_handshake", error)),
         };
+        if let Ok(mut workers) = self.workers.lock()
+            && let Some(pooled) = workers.iter_mut().find(|candidate| candidate.key == worker)
+        {
+            pooled.runtime_id.get_or_insert_with(|| runtime_id.clone());
+        }
         let target =
             match LoopbackHttpWorkerTarget::new(data_plane_address, config.max_response_body) {
                 Ok(target) => Arc::new(target.with_control_secret(&secret)) as Arc<dyn WorkerHttpTarget>,
-                Err(error) => {
-                    let _ = self
-                        .supervisor
-                        .stop_revision(&record.module_id, &record.revision);
-                    return Err(Self::runtime_error("worker_http_target", error));
-                }
+                Err(error) => return Err(fail("worker_http_target", error.to_string())),
             };
         let backend = WorkerRuntimeBackend::new(control);
         if let Err(error) = backend.prepare(record) {
-            let _ = self
-                .supervisor
-                .stop_revision(&record.module_id, &record.revision);
+            drop(backend);
+            let _ = self.release(&worker, &key, spawned);
+            remove_control_socket(&launch.control_socket);
             return Err(error);
         }
         let mut runtimes = match self.runtimes.lock() {
             Ok(runtimes) => runtimes,
-            Err(_) => {
-                let _ = self
-                    .supervisor
-                    .stop_revision(&record.module_id, &record.revision);
-                return Err(Self::runtime_error(
-                    "worker_runtime",
-                    "runtime map lock poisoned",
-                ));
-            }
+            Err(_) => return Err(fail("worker_runtime", "runtime map lock poisoned".into())),
         };
         runtimes.insert(
-            Self::key(record),
+            key,
             ActiveProcessRuntime {
                 backend,
                 target,
                 record: record.clone(),
                 runtime_id,
-                since_epoch_ms: protrus_core::epoch_millis_now(),
+                worker,
+                control_socket: launch.control_socket,
             },
         );
         Ok(())
@@ -2112,51 +2481,45 @@ impl<R: WorkerProcessResolver> RuntimeBackend for WorkerProcessRuntimeFactory<R>
     }
 
     fn drain_and_stop(&self, record: &ModuleRecord) -> Result<(), RuntimeError> {
-        let runtime = self
-            .runtimes
-            .lock()
-            .map_err(|_| Self::runtime_error("worker_runtime", "runtime map lock poisoned"))?
-            .remove(&Self::key(record));
-        if let (Some(runtime), Ok(mut retiring)) = (&runtime, self.retiring.lock()) {
-            retiring.insert(
-                Self::key(record),
-                process_runtime_info(
-                    &runtime.runtime_id,
-                    &runtime.record,
-                    runtime.since_epoch_ms,
-                    RuntimeState::Retiring,
-                ),
-            );
-        }
+        let key = Self::key(record);
+        let (runtime, moved) = {
+            let mut runtimes = self
+                .runtimes
+                .lock()
+                .map_err(|_| Self::runtime_error("worker_runtime", "runtime map lock poisoned"))?;
+            let runtime = runtimes.remove(&key);
+            // Another revision of the module is serving: this stop ends a hot swap.
+            let moved = runtimes.keys().any(|other| other.0 == record.module_id);
+            (runtime, moved)
+        };
         self.proxy.remove(&record.module_id, &record.revision);
+        let Some(runtime) = runtime else {
+            return self
+                .resolver
+                .retire(record)
+                .map_err(|error| Self::runtime_error("worker_retire", error));
+        };
         // A worker that already exited has nothing left to drain, as Protean's undeploy drops a
         // module whatever its worker's state; only a live worker's refusal fails the stop.
-        let control_result = runtime
-            .as_ref()
-            .map(|runtime| runtime.backend.drain_and_stop(record))
-            .unwrap_or(Ok(()))
-            .or_else(|error| {
-                if self
-                    .supervisor
-                    .has_exited(&record.module_id, &record.revision)
-                {
-                    Ok(())
-                } else {
-                    Err(error)
-                }
-            });
+        let worker = runtime.worker.clone();
+        let control_result = runtime.backend.drain_and_stop(record).or_else(|error| {
+            if self.supervisor.pool_exited(&worker) {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        });
+        // Ending the module's control session unloads it from the worker.
+        let control_socket = runtime.control_socket.clone();
+        drop(runtime);
+        remove_control_socket(&control_socket);
         let process_result = self
-            .supervisor
-            .stop_revision(&record.module_id, &record.revision)
-            .map(|_| ())
+            .release(&worker, &key, moved)
             .map_err(|error| Self::runtime_error("worker_stop", error));
         let retire_result = self
             .resolver
             .retire(record)
             .map_err(|error| Self::runtime_error("worker_retire", error));
-        if let Ok(mut retiring) = self.retiring.lock() {
-            retiring.remove(&Self::key(record));
-        }
         control_result.and(process_result).and(retire_result)
     }
 
@@ -2172,18 +2535,19 @@ impl<R: WorkerProcessResolver> RuntimeBackend for WorkerProcessRuntimeFactory<R>
         WORKER_MODE
     }
 
+    /// Every pooled worker, warm ones (holding nothing) included, and those being retired.
     fn runtimes(&self) -> Vec<RuntimeInfo> {
         let mut runtimes: Vec<_> = self
-            .runtimes
+            .workers
             .lock()
-            .map(|runtimes| {
-                runtimes
-                    .values()
-                    .map(|runtime| {
+            .map(|workers| {
+                workers
+                    .iter()
+                    .map(|worker| {
                         process_runtime_info(
-                            &runtime.runtime_id,
-                            &runtime.record,
-                            runtime.since_epoch_ms,
+                            &worker.runtime_id(),
+                            worker.scope.clone(),
+                            worker.since_epoch_ms,
                             RuntimeState::Live,
                         )
                     })
@@ -2200,13 +2564,17 @@ impl<R: WorkerProcessResolver> RuntimeBackend for WorkerProcessRuntimeFactory<R>
 #[cfg(unix)]
 impl<R: WorkerProcessResolver> Drop for WorkerProcessRuntimeFactory<R> {
     fn drop(&mut self) {
-        let Ok(runtimes) = self.runtimes.get_mut() else {
-            return;
-        };
-        for (key, runtime) in std::mem::take(runtimes) {
-            self.proxy.remove(&key.0, &key.1);
-            let _ = runtime.backend.drain_and_stop(&runtime.record);
-            let _ = self.supervisor.stop_revision(&key.0, &key.1);
+        if let Ok(runtimes) = self.runtimes.get_mut() {
+            for (key, runtime) in std::mem::take(runtimes) {
+                self.proxy.remove(&key.0, &key.1);
+                let _ = runtime.backend.drain_and_stop(&runtime.record);
+                remove_control_socket(&runtime.control_socket);
+            }
+        }
+        if let Ok(workers) = self.workers.get_mut() {
+            for worker in std::mem::take(workers) {
+                let _ = self.supervisor.stop_pool(&worker.key);
+            }
         }
     }
 }
@@ -2320,6 +2688,52 @@ impl WorkerSession {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn packing_takes_the_first_worker_with_room_that_does_not_hold_the_module() {
+        let key = |id: &str, revision: u64| {
+            ProcessRuntimeKey(ModuleId::parse(id).unwrap(), Revision(revision))
+        };
+        let calc = BTreeSet::from([key("calc", 1)]);
+        let full = BTreeSet::from([key("a", 1), key("b", 1)]);
+        let empty = BTreeSet::new();
+        let none: Option<String> = None;
+        let tenant_a = Some("tenant-a".to_owned());
+        let tenant_b = Some("tenant-b".to_owned());
+        let echo = ModuleId::parse("echo").unwrap();
+        let calc_id = ModuleId::parse("calc").unwrap();
+        // First fit in spawn order.
+        assert_eq!(
+            choose_worker([(&calc, &none, true), (&empty, &none, true)], &echo, &none, 128, false),
+            Some(0)
+        );
+        // A full worker (capacity 2) and a dead one are skipped; nothing fits: spawn.
+        assert_eq!(
+            choose_worker([(&full, &none, true), (&empty, &none, false)], &echo, &none, 2, false),
+            None
+        );
+        // Capacity 1 is one module per worker.
+        assert_eq!(choose_worker([(&calc, &none, true)], &echo, &none, 1, false), None);
+        // A new revision never lands beside the old one (hot swap).
+        assert_eq!(
+            choose_worker([(&calc, &none, true), (&empty, &none, true)], &calc_id, &none, 128, false),
+            Some(1)
+        );
+        // Under auto-provisioning the scope is the boundary.
+        assert_eq!(
+            choose_worker([(&calc, &tenant_a, true), (&empty, &tenant_b, true)], &echo, &tenant_b, 128, true),
+            Some(1)
+        );
+        assert_eq!(
+            choose_worker([(&calc, &tenant_a, true)], &echo, &tenant_b, 128, true),
+            None
+        );
+        // Without it, scopes do not split the pool.
+        assert_eq!(
+            choose_worker([(&calc, &tenant_a, true)], &echo, &tenant_b, 128, false),
+            Some(0)
+        );
+    }
+
     use super::*;
 
     #[test]

@@ -288,6 +288,31 @@ process mode는 host가 spawn마다 control socket 옆에 쓰는 owner-only `<so
 host가 재시도해도 worker가 같은 operation을 두 번 실행하지 않도록 최근 결과를 bounded journal에
 보관한다.
 
+## 3.1 packing (process worker)
+
+Protean `WorkerProcessIsolation`처럼 process worker는 pool로 운영한다(`worker.modules-per-worker` 기본 128,
+`worker.min-warm` 기본 0, 둘 다 FUTURE로 배치할 때마다 읽는다). host는 `PROTRUS_WORKER_POOL_SOCKET`만 주고 worker를 빈
+채로 띄운다. worker는 그 socket에서 host의 연결 하나를 받아 `WorkerPoolCommand::Load { spec: WorkerModuleSpec }`마다
+module을 하나 올리고 `WorkerPoolReply { error }`로 답한다. `WorkerModuleSpec`은 단일 module worker가 환경 변수로 받는 값과
+같다(module id·revision, module 제어 socket, stream socket, artifact directory와 digest, ABI, capability, dependency
+generation, DB scope와 자격증명 파일, shared-lib directory, debug secret 파일). 올라온 module은 지금과 똑같이 자기 제어
+socket·handshake(서명된 deployment record와 대조)·loopback listener·stream session·DB pool을 가진다. 그래서 host는
+module을 단일 module worker와 같은 명령으로 다루고, 바뀌는 것은 어느 프로세스에 올리느냐뿐이다. module 제어 session이
+끝나면 그 module은 worker에서 내려간다(별도 Unload 명령이 없다). pool 채널이 닫히면 worker 프로세스가 끝난다.
+
+- **배치(Protean `acquireWorker`)**: spawn 순서로 첫 worker 중 살아 있고, 용량이 남고, 같은 module id를 갖지 않은 것.
+  새 revision은 옛 revision 옆에 놓이지 않는다(hot swap). auto-provisioning 중에는 scope가 경계라 같은 scope의 worker에만
+  싣고, `worker.min-warm`은 0으로 본다. 맞는 것이 없으면 새 worker를 띄운다. warm worker를 미리 띄우지 않는다.
+- **비우기(Protean `retireOrKeepWarm`)**: module을 내려 worker가 비면, 그 module이 다른 worker로 옮겨 간 hot swap이거나,
+  그 worker를 띄운 prepare가 실패했거나, worker가 죽었거나, 빈 worker가 `worker.min-warm`보다 많으면 retire한다(그 동안
+  `RETIRING`). 아니면 warm으로 남아 `/platform/runtimes`에 module 없이 보인다.
+- **운명 공유**: 같은 worker의 module은 프로세스를 공유한다. worker가 죽으면 그 module이 모두 down이고, crash watch는
+  module마다 따로 처리한다(`(runtime id, module)` 단위). `runtimeId`는 프로세스의 id라 같은 worker의 module이 같은 값을
+  보고한다.
+- **socket 이름**: pool socket은 제어 socket 디렉터리의 `w<번호>.sock`이다(Unix socket 경로 길이 제한).
+
+container worker는 packing하지 않는다. pair마다 module 하나다(설계 30 D11 non-parity).
+
 ## 4. artifact 및 secret 전달
 
 artifact는 host가 검증한 digest를 기준으로 전달한다. v1은 worker가 host-owned read-only artifact

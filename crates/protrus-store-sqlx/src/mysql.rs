@@ -55,7 +55,8 @@ impl AsyncDbTransaction for MySqlTransaction {
         };
         let statement = statement.to_owned();
         Box::pin(async move {
-            let query = bind_parameters!(sqlx::query(&statement), parameters);
+            // Guest SQL by design: it runs on the module's own scoped login, bound parameters only.
+            let query = bind_parameters!(sqlx::query(sqlx::AssertSqlSafe(statement)), parameters);
             let row = query
                 .fetch_one(&mut **transaction)
                 .await

@@ -120,3 +120,29 @@ route target은 `Arc`로 참조된다. registry에서 제거된 old target은 �
 package digest로 모델링한다. Rust crate type identity를 런타임에 공유하는 방식은 사용하지 않는다.
 library module의 ABI 변경은 새 interface version으로 취급하며, 의존 모듈의 prepare와 테스트가
 통과할 때만 rebind한다.
+
+### 6.1 LIBRARY module 이식 (Protean `ModuleKind.LIBRARY`, 2026-11-24)
+
+- **선언.** 서명된 manifest에 `module_kind: "LIBRARY"`, `exports`(빌려주는 WIT interface 이름, Java의 export package),
+  `uses`(링크할 LIBRARY module id)를 둔다. 셋 다 비면 digest에서 빠진다. LIBRARY는 route를 갖지 않는다.
+- **게시.** LIBRARY의 활성화는 서비스가 아니라 generation 게시다. 서버가 `provided_generation =
+  library:<id>@<revision>:<digest>`를 정하고, host는 component가 선언한 `exports`를 실제로 export하는지(shared lib과 같은
+  규칙: host namespace·resource 금지) 확인만 한다. `libraryGeneration`은 그 revision이다(Java의 library별 단조 번호).
+- **해석.** 배포 때 `uses`의 각 id를 그 library의 현재 generation으로 묶어 `dependency_generations`에 넣는다(Java
+  `resolveParentTier`). 의존 모듈은 그 library의 component를 shared lib과 같은 linker로 링크한다. 문구는 Java와 같고
+  `STATE_CONFLICT`다: 활성 library가 아니면 `module uses library 'L', which is not an active library module (deploy it
+  first)`, 함께 쓰는 library가 같은 interface를 내면 `libraries used together export the same package '…' — ambiguous
+  shared type route`, `uses` 그래프가 순환하면 `module 'X' declares a cyclic \`uses\` dependency (via 'L') — library
+  dependencies must form a DAG`.
+- **전파.** library가 새 revision으로 바뀌면 generation이 바뀌고, 기존 `propagate_generation`이 활성 의존 모듈을 다음
+  revision으로 다시 배포한다. 실패한 모듈은 옛 revision으로 계속 서비스하고 sticky다(Java Plan B). 재기동 reconcile은
+  provider를 먼저 올린다(Java `topoSortLibraries`).
+- **topology.** Java runbook처럼 LIBRARY는 in-process에 둔다. 지금은 async-wasm host만 LIBRARY와 `uses`를 받고(`with_libraries`),
+  worker·OCI host는 `STATE_CONFLICT`로 거부한다. worker·OCI 의존 모듈에 library bytes를 싣는 것은 후속이다.
+
+| Java | Protrus | 사용자 영향 | 검증 |
+| --- | --- | --- | --- |
+| library 갱신 시 의존 모듈 `version` 유지, `boundLibraryGenerations`만 증가(Plan A1) | 의존 모듈을 같은 artifact의 다음 revision으로 재배포(shared lib과 같다) | 의존 모듈의 revision이 하나 오른다 | `shared-module-mcp.json` S4 |
+| export 단위는 Java package | WIT interface 이름 | ambiguous 판정 단위가 interface다 | 같은 시나리오 Ambiguity |
+| worker/container 의존 모듈에 library source를 밀어 넣음 | in-process(async-wasm)만, worker·OCI는 거부 | worker·OCI host에서 LIBRARY를 쓸 수 없다 | `library_modules_and_uses_need_a_deployment_that_serves_them` |
+| 제거 시 의존 모듈 검사 없음 | 같다 | — | — |

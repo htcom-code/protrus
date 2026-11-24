@@ -46,6 +46,26 @@ pub struct ManifestV1 {
     /// the candidate is prepared (design 04 §3.2). Empty keeps older artifact digests unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tests: Vec<String>,
+    /// Protean's module `kind`: `LIBRARY` for a module that serves no routes and lends the WIT
+    /// interfaces it lists in `exports` to modules naming it in `uses` (design 01 §6). Absent is
+    /// `NORMAL` and keeps older artifact digests unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_kind: Option<String>,
+    /// The WIT interfaces a LIBRARY lends (Protean's exported packages).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exports: Vec<String>,
+    /// The LIBRARY modules this module links, by module id (Protean's `uses`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<String>,
+}
+
+/// Protean `ModuleKind.LIBRARY`.
+pub const LIBRARY_KIND: &str = "LIBRARY";
+
+impl ManifestV1 {
+    pub fn is_library(&self) -> bool {
+        self.module_kind.as_deref() == Some(LIBRARY_KIND)
+    }
 }
 
 /// Protean `VerificationPlan`, with its JSON names. Each omitted item skips that check.
@@ -400,6 +420,9 @@ mod tests {
             manifest: ManifestV1 {
                 verification: None,
                 tests: Vec::new(),
+                module_kind: None,
+                exports: Vec::new(),
+                uses: Vec::new(),
                 api_version: "protrus.io/v1alpha1".into(),
                 kind: "Module".into(),
                 id: ModuleId::parse("hello").unwrap(),

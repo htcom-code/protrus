@@ -14,9 +14,7 @@
                      "routes": [{"method": "POST", "path": "/price/apply"}]}
   },
   "not_applicable": [
-    {"id": "S2", "reason": "kind=LIBRARY modules (exports/uses, libraryGeneration) are not ported: LIBRARY linking is P* (design 30), typed sharing maps to WIT interfaces (design 12)."},
-    {"id": "S3 (shared-module half)", "reason": "shop-consumer's geo.Point half needs a LIBRARY module (S2); the shared-lib half runs as the JAR-only price-only consumer."},
-    {"id": "S4", "reason": "Live-swapping a LIBRARY module needs S2."},
+    {"id": "S2/S3 (shared-module half)/S4", "reason": "LIBRARY modules run in shared-module-mcp.json (design 01 §6); this scenario keeps the shared-lib half."},
     {"id": "S6 (isolation modes)", "reason": "geo-consumer is a shared-module consumer (S2). Shared-lib linking under worker and OCI is covered by a_worker_links_its_declared_shared_lib_and_a_change_relaunches_it and shared_libs_are_mounted_read_only_and_named_to_the_worker; the restart half runs here."},
     {"id": "S7", "reason": "The scope model needs a PostgreSQL/MySQL admin and worker packing (worker.modules-per-worker, P*) plus LIBRARY modules; type identity per scope has no Wasm counterpart (each request instantiates the lib)."}
   ],

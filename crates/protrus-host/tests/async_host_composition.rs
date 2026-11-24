@@ -1,3 +1,6 @@
+#[path = "support/docker_sweep.rs"]
+mod docker_sweep;
+
 use axum::{
     body::Body,
     http::{Request, StatusCode},
@@ -2129,19 +2132,24 @@ fn oci_fixture(with_postgres: bool) -> OciFixture {
 
     let directory = TestDirectory::new();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // Both matrix cells run in one process and, with cached images, can start in the same
+    // millisecond: the counter keeps their network and container names apart.
+    static NEXT_FIXTURE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let nonce = format!(
-        "{}-{}",
+        "{}-{}-{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_millis()
+            .as_millis(),
+        NEXT_FIXTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
     let module_id = ModuleId::parse(format!("ocidb-{nonce}")).unwrap();
     let worker_container = format!("protrus-{module_id}-1");
     let gateway_container = format!("{worker_container}-gateway");
-    let worker_tag = format!("protrus-runtime-worker:{nonce}");
-    let gateway_tag = format!("protrus-runtime-gateway:{nonce}");
+    docker_sweep::sweep_dead_runs();
+    let worker_tag = "protrus-runtime-worker:fixture".to_owned();
+    let gateway_tag = "protrus-runtime-gateway:fixture".to_owned();
     for (tag, dockerfile, context) in [
         (
             &worker_tag,
@@ -2157,15 +2165,7 @@ fn oci_fixture(with_postgres: bool) -> OciFixture {
         if tag == &worker_tag && std::env::var_os("PROTRUS_OCI_WORKER_IMAGE").is_some() {
             continue;
         }
-        assert!(
-            Command::new("docker")
-                .args(["build", "-q", "-t", tag, "-f"])
-                .arg(dockerfile)
-                .arg(context)
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(docker_sweep::build_fixture_image(tag, &dockerfile, &context));
     }
     let image_id = |tag: &str| -> String {
         let output = Command::new("docker")

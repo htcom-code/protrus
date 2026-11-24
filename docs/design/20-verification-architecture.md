@@ -143,7 +143,7 @@ configuration처럼 launch 설정이 다른 항목은 manifest `runs`로 host를
 
 container manifest는 runner가 operator처럼 미리 준비한 값을 쓴다: worker·gateway image(`PROTRUS_OCI_WORKER_IMAGE`가
 있으면 그 worker image, 없으면 `poc/worker-container-fixture/Dockerfile.runtime`으로 빌드), `--internal` network,
-container 사용자(65532)가 읽는 control secret, host artifact store에 게시한 서명된 gateway profile. runner는 두 번째 `--internal` network(`${network_b}`)도 만들고, 이 placeholder들은 step의 action·expect에도 들어간다. `container` step은
+container 사용자(65532)가 읽는 control secret, host artifact store에 게시한 서명된 gateway profile. fixture image는 고정 태그(`protrus-runtime-worker:fixture`·`protrus-runtime-gateway:fixture`)와 label `protrus.test=fixture`로 빌드하고, 재빌드로 태그를 잃은 이전 image는 바로 prune한다. 테스트가 강제 종료되면 `Drop` 정리가 돌지 않으므로, 다음 실행이 시작할 때 소유 프로세스가 없는 test network(`protrus-scenario-psc-*`·`protrus-db-*`)와 거기 붙은 container를 지운다(`tests/support/docker_sweep.rs`). runner는 두 번째 `--internal` network(`${network_b}`)도 만들고, 이 placeholder들은 step의 action·expect에도 들어간다. `container` step은
 module의 최신 running container를 `docker inspect`하고(없으면 404), `kill_container`는 그것을 `docker kill`한다.
 실행: `PROTRUS_OCI_WORKER_IMAGE=<image> cargo test -p protrus-host --test mcp_scenarios java_mcp_container_scenario -- --ignored`.
 

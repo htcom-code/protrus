@@ -1,6 +1,9 @@
 //! MCP black-box scenarios (design 20 §6): the `java_mcp` runbooks as declarative manifests under
 //! `examples/scenarios`, run against the production `protrus-host` binary over HTTP. The runner only
 //! speaks MCP and HTTP; it builds signed deploy inputs the way a client would.
+#[path = "support/docker_sweep.rs"]
+mod docker_sweep;
+
 use ed25519_dalek::SigningKey;
 use protrus_artifact::{ArtifactBundle, ArtifactRepository, ManifestV1, SignedArtifact};
 use protrus_core::{DesiredState, ModuleId, ModuleRecord, ObservedState, Revision};
@@ -251,13 +254,10 @@ fn docker_image(tag: &str, dockerfile: &Path, context: &Path, prebuilt: Option<S
     let tag = match prebuilt {
         Some(prebuilt) => prebuilt,
         None => {
-            let status = Command::new("docker")
-                .args(["build", "-q", "-t", tag, "-f"])
-                .arg(dockerfile)
-                .arg(context)
-                .status()
-                .expect("run docker build");
-            assert!(status.success(), "docker build {tag}");
+            assert!(
+                docker_sweep::build_fixture_image(tag, dockerfile, context),
+                "docker build {tag}"
+            );
             tag.to_owned()
         }
     };
@@ -274,16 +274,17 @@ fn docker_image(tag: &str, dockerfile: &Path, context: &Path, prebuilt: Option<S
 fn oci_images() -> &'static (String, String) {
     static IMAGES: OnceLock<(String, String)> = OnceLock::new();
     IMAGES.get_or_init(|| {
+        docker_sweep::sweep_dead_runs();
         let root = repository_root();
         let fixture = root.join("poc/worker-container-fixture");
         let worker = docker_image(
-            &format!("protrus-runtime-worker:scenario-{}", std::process::id()),
+            "protrus-runtime-worker:fixture",
             &fixture.join("Dockerfile.runtime"),
             &root,
             std::env::var("PROTRUS_OCI_WORKER_IMAGE").ok(),
         );
         let gateway = docker_image(
-            &format!("protrus-runtime-gateway:scenario-{}", std::process::id()),
+            "protrus-runtime-gateway:fixture",
             &fixture.join("Dockerfile"),
             &fixture,
             None,

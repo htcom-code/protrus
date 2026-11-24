@@ -548,6 +548,9 @@ fn collect_shared_lib_garbage<S, B>(
 /// deployment service, signed artifact repository, route registry, and async invocation registry.
 pub struct AsyncWasmDeployment {
     service: Arc<AsyncWasmService>,
+    /// This host serves `in-process` only; a manifest naming another mode is refused.
+    modes: Arc<protrus_core::IsolationModes>,
+    isolation_mode_configured: bool,
     pub invocations: Arc<AsyncComponentInvocationRegistry>,
     pub stream_bridges: AsyncStreamBridgeRegistry,
     /// Where component invocations record their requests; the host's trace surface reads it.
@@ -602,6 +605,11 @@ impl AsyncWasmDeployment {
             artifacts: Arc::new(FsArtifactRepository::new(&config.artifact_root)),
         });
         let routes = Arc::new(RouteRegistry::default());
+        let (modes, isolation_mode_configured) = host_isolation_modes(
+            &[protrus_core::IN_PROCESS_MODE],
+            protrus_core::IN_PROCESS_MODE,
+            &config.config,
+        )?;
         let gate_switches = Arc::new(GateSwitches::default());
         let gates = GatePipeline::new(vec![
             Arc::new(SignatureGate::with_trust(trust.clone(), gate_switches.clone())),
@@ -620,6 +628,7 @@ impl AsyncWasmDeployment {
             Arc::new(FsArtifactRepository::new(config.artifact_root)),
         )
         .with_data_plane_activation(activation)
+        .with_isolation_modes(modes.clone())
         .with_libraries()
         .with_candidate_probe(Arc::new(
             protrus_web::DispatchCandidateProbe::for_async_components(invocations.clone()),
@@ -636,6 +645,8 @@ impl AsyncWasmDeployment {
         }
         Ok(Self {
             service,
+            modes,
+            isolation_mode_configured,
             invocations,
             stream_bridges,
             traces,
@@ -647,6 +658,7 @@ impl AsyncWasmDeployment {
     /// Binds the config keys this deployment consumes (design 30).
     pub fn bind_config(&self, registry: &mut protrus_config::ConfigRegistry) -> Result<(), String> {
         registry.bind("gate.approval.required", approval_cell(self.service.clone()))?;
+        bind_isolation_mode(&self.modes, self.isolation_mode_configured, registry)?;
         runtime_config::bind_gate_switches(&self.gate_switches, registry)?;
         runtime_config::bind_signer_keys(&self.trust_stores, registry)?;
         let (get, set) = (
@@ -1054,6 +1066,9 @@ pub struct DockerOciBootstrap {
     trust: Arc<protrus_gate::TrustStore>,
     allowed_capabilities: BTreeSet<String>,
     gate_switches: Arc<GateSwitches>,
+    /// This host serves `container` only; a manifest naming another mode is refused.
+    modes: Arc<protrus_core::IsolationModes>,
+    isolation_mode_configured: bool,
 }
 
 impl DockerOciBootstrap {
@@ -1124,7 +1139,14 @@ impl DockerOciBootstrap {
             database_credentials,
             shared_libs: None,
         };
+        let (modes, isolation_mode_configured) = host_isolation_modes(
+            &[protrus_runtime_oci::CONTAINER_MODE],
+            protrus_runtime_oci::CONTAINER_MODE,
+            &config.config,
+        )?;
         Ok(Self {
+            modes,
+            isolation_mode_configured,
             module_store: module_store::ModuleStoreSettings::resolve(&config.state_root, &config.config, config.module_store_url.as_deref())?.open()?,
             artifacts,
             engine,
@@ -1170,6 +1192,7 @@ impl DockerOciBootstrap {
             Arc::new(DependencyRegistry::default()),
             self.artifacts,
         )
+        .with_isolation_modes(self.modes.clone())
         .with_candidate_probe(Arc::new(protrus_web::DispatchCandidateProbe::for_workers(
             worker_proxy.clone(),
         )));
@@ -1182,6 +1205,8 @@ impl DockerOciBootstrap {
             collect_shared_lib_garbage(&service, store);
         }
         DockerOciDeployment {
+            modes: self.modes,
+            isolation_mode_configured: self.isolation_mode_configured,
             gate_switches,
             trust_stores,
             service,
@@ -1210,6 +1235,8 @@ pub struct DockerOciDeployment {
     pub database_credentials: Option<Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>,
     gate_switches: Arc<GateSwitches>,
     trust_stores: Vec<Arc<protrus_gate::TrustStore>>,
+    modes: Arc<protrus_core::IsolationModes>,
+    isolation_mode_configured: bool,
 }
 
 impl DockerOciDeployment {
@@ -1222,6 +1249,7 @@ impl DockerOciDeployment {
         )?;
         runtime_config::bind_gate_switches(&self.gate_switches, registry)?;
         runtime_config::bind_signer_keys(&self.trust_stores, registry)?;
+        bind_isolation_mode(&self.modes, self.isolation_mode_configured, registry)?;
         bind_spawn_settings(&self.engine.spawn, registry)?;
         registry.bind(
             "module.request-timeout-ms",
@@ -1752,12 +1780,143 @@ impl WorkerProcessResolver for VerifiedWorkerLaunchPolicy {
 }
 
 type ProcessWorkerFactory = WorkerProcessRuntimeFactory<VerifiedWorkerLaunchPolicy>;
-type ProcessWorkerService = DeploymentService<HostModuleStore, Arc<ProcessWorkerFactory>>;
+type ProcessWorkerService = DeploymentService<HostModuleStore, ModeRoutedWorkerBackend>;
+
+/// The worker host's isolation strategies (Protean's `strategies` map): a module routed to
+/// `in-process` runs in this process through the async component data plane, every other module
+/// in its own worker process.
+#[derive(Clone)]
+pub struct ModeRoutedWorkerBackend {
+    modes: Arc<protrus_core::IsolationModes>,
+    worker: Arc<ProcessWorkerFactory>,
+}
+
+impl ModeRoutedWorkerBackend {
+    fn in_process(&self, record: &ModuleRecord) -> bool {
+        self.modes.mode_of(&record.module_id).as_deref() == Some(protrus_core::IN_PROCESS_MODE)
+    }
+}
+
+impl RuntimeBackend for ModeRoutedWorkerBackend {
+    fn prepare(&self, record: &ModuleRecord) -> Result<(), RuntimeError> {
+        if self.in_process(record) {
+            return Ok(());
+        }
+        self.worker.prepare(record)
+    }
+    fn verify(&self, record: &ModuleRecord) -> Result<(), RuntimeError> {
+        if self.in_process(record) {
+            return Ok(());
+        }
+        self.worker.verify(record)
+    }
+    fn activate(&self, record: &ModuleRecord) -> Result<(), RuntimeError> {
+        if self.in_process(record) {
+            return Ok(());
+        }
+        self.worker.activate(record)
+    }
+    fn drain_and_stop(&self, record: &ModuleRecord) -> Result<(), RuntimeError> {
+        if self.in_process(record) {
+            return Ok(());
+        }
+        self.worker.drain_and_stop(record)
+    }
+    fn runtime_id(&self, record: &ModuleRecord) -> Option<String> {
+        if self.in_process(record) {
+            return Some(protrus_core::MAIN_RUNTIME_ID.into());
+        }
+        self.worker.runtime_id(record)
+    }
+    fn isolation_mode(&self) -> &'static str {
+        protrus_runtime_worker::WORKER_MODE
+    }
+    fn runtimes(&self) -> Vec<protrus_core::RuntimeInfo> {
+        self.worker.runtimes()
+    }
+}
+
+/// The in-process data plane of a host that mixes modes: only modules routed to `in-process`
+/// are activated here; the others are served by their own runtime.
+struct InProcessActivation {
+    modes: Arc<protrus_core::IsolationModes>,
+    inner: AsyncWasmActivation,
+}
+
+impl protrus_gate::DataPlaneActivation for InProcessActivation {
+    fn activate(&self, record: &ModuleRecord, artifact: &SignedArtifact) -> Result<(), String> {
+        if self.modes.mode_of(&record.module_id).as_deref() != Some(protrus_core::IN_PROCESS_MODE) {
+            return Ok(());
+        }
+        self.inner.activate(record, artifact)
+    }
+    fn deactivate(&self, record: &ModuleRecord) {
+        // Removing a target that is not in the registry is a no-op, so the mode need not be known
+        // (uninstall releases it before the data plane is torn down on some paths).
+        self.inner.deactivate(record);
+    }
+}
+
+/// The isolation modes a host serves, with `host_default` as `isolation.mode` unless the
+/// bootstrap `config` map names one (Protean's default is `in-process`; a Protrus host defaults to
+/// the mode of its topology, design 30). Returns whether the bootstrap named it.
+fn host_isolation_modes(
+    available: &[&str],
+    host_default: &str,
+    initial: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(Arc<protrus_core::IsolationModes>, bool), String> {
+    let configured = ["isolation.mode", "protean.isolation.mode"]
+        .iter()
+        .find_map(|key| initial.get(*key))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let named = configured.is_some();
+    let modes = protrus_core::IsolationModes::new(
+        available.iter().copied(),
+        configured.unwrap_or_else(|| host_default.to_owned()),
+    )?;
+    Ok((Arc::new(modes), named))
+}
+
+/// Binds `isolation.mode` to `modes`, seeding the registry with the host's default when the
+/// bootstrap named none.
+fn bind_isolation_mode(
+    modes: &Arc<protrus_core::IsolationModes>,
+    named: bool,
+    registry: &mut protrus_config::ConfigRegistry,
+) -> Result<(), String> {
+    if !named {
+        registry.initialize("isolation.mode", &serde_json::json!(modes.default_mode()))?;
+    }
+    registry.bind("isolation.mode", isolation_mode_cell(modes.clone()))?;
+    modes.validate_default()
+}
+
+/// `isolation.mode` (FUTURE): the default mode for a module whose manifest names none.
+fn isolation_mode_cell(modes: Arc<protrus_core::IsolationModes>) -> Arc<dyn protrus_config::ConfigCell> {
+    let (get, set) = (modes.clone(), modes);
+    Arc::new(protrus_config::FnCell {
+        get: move || serde_json::json!(get.default_mode()),
+        set: move |value: &serde_json::Value| {
+            if let Some(mode) = value.as_str() {
+                set.set_default(mode);
+            }
+        },
+    })
+}
 
 /// Signed deployment composition for local process workers. Its route registry and proxy are the
 /// same objects used by the `/platform` host router.
 pub struct WorkerProcessDeployment {
     pub service: Arc<ProcessWorkerService>,
+    /// The modes this host serves and each module's routed mode (`isolation.mode`).
+    pub modes: Arc<protrus_core::IsolationModes>,
+    /// The in-process data plane for modules routed to `in-process`.
+    pub invocations: Arc<AsyncComponentInvocationRegistry>,
+    /// Where in-process invocations record their requests; the host's trace surface reads it.
+    pub traces: Arc<TraceStore>,
+    /// Whether the bootstrap `config` map names `isolation.mode`.
+    isolation_mode_configured: bool,
     pub factory: Arc<ProcessWorkerFactory>,
     pub router: Arc<RouteRegistry>,
     pub worker_proxy: Arc<WorkerHttpProxy>,
@@ -1804,6 +1963,7 @@ impl WorkerProcessDeployment {
         runtime_config::bind_gate_switches(&self.gate_switches, registry)?;
         runtime_config::bind_signer_keys(&self.trust_stores, registry)?;
         registry.bind("worker.auto-restart", self.auto_restart.clone())?;
+        bind_isolation_mode(&self.modes, self.isolation_mode_configured, registry)?;
         let (get, set) = (self.shutdown_grace_ms.clone(), self.shutdown_grace_ms.clone());
         registry.bind(
             "worker.shutdown-grace-ms",
@@ -1931,6 +2091,28 @@ impl WorkerProcessDeployment {
             resolver,
             worker_proxy.clone(),
         ));
+        // Protean's strategies on this host: `in-process` and `worker`, `worker` by default.
+        let (modes, isolation_mode_configured) = host_isolation_modes(
+            &[protrus_core::IN_PROCESS_MODE, protrus_runtime_worker::WORKER_MODE],
+            protrus_runtime_worker::WORKER_MODE,
+            &config.config,
+        )?;
+        let invocations = Arc::new(AsyncComponentInvocationRegistry::default());
+        let traces = Arc::new(TraceStore::new(1));
+        let in_process = Arc::new(InProcessActivation {
+            modes: modes.clone(),
+            inner: AsyncWasmActivation {
+                invocations: invocations.clone(),
+                traces: traces.clone(),
+                limits: HttpLimits::default(),
+                module_scopes: BTreeMap::new(),
+                executor: None,
+                stream_bridges: stream_bridges.clone(),
+                shared_libs: shared_libs.clone(),
+                artifacts: artifacts.clone(),
+            },
+        });
+        let auto_provision = database_credentials.is_some();
         let gates = GatePipeline::new(vec![
             Arc::new(SignatureGate::with_trust(trust.clone(), gate_switches.clone())),
             Arc::new(protrus_gate::UnitTestGate::new(
@@ -1941,13 +2123,21 @@ impl WorkerProcessDeployment {
         ]);
         let service = DeploymentService::new_with_dependencies_and_artifacts(
             module_store::ModuleStoreSettings::resolve(&config.state_root, &config.config, config.module_store_url.as_deref())?.open()?,
-            factory.clone(),
+            ModeRoutedWorkerBackend {
+                modes: modes.clone(),
+                worker: factory.clone(),
+            },
             router.clone(),
             gates,
             Arc::new(DependencyRegistry::default()),
             artifacts,
         )
-        .with_candidate_probe(Arc::new(protrus_web::DispatchCandidateProbe::for_workers(
+        .with_isolation_modes(modes.clone())
+        .with_auto_provision(Arc::new(move || auto_provision))
+        .with_data_plane_activation(in_process)
+        .with_libraries()
+        .with_candidate_probe(Arc::new(protrus_web::DispatchCandidateProbe::for_mixed(
+            invocations.clone(),
             worker_proxy.clone(),
         )));
         let service = Arc::new(match &shared_libs {
@@ -1959,6 +2149,10 @@ impl WorkerProcessDeployment {
         }
         Ok(Self {
             service,
+            modes,
+            invocations,
+            traces,
+            isolation_mode_configured,
             factory,
             router,
             worker_proxy,
@@ -1994,11 +2188,28 @@ impl WorkerProcessDeployment {
     }
 
     pub fn application(&self) -> axum::Router {
+        protrus_web::router_with_mixed_dispatch(
+            self.service.clone(),
+            self.router.clone(),
+            self.worker_proxy.clone(),
+            self.invocations.clone(),
+        )
+    }
+
+    /// The control plane with request dispatch that follows each module's isolation mode.
+    pub fn application_with_mcp_and_authorizer(
+        &self,
+        mcp: impl Into<protrus_web::McpMount>,
+        authorizer: Arc<dyn protrus_web::ControlAuthorizer>,
+    ) -> axum::Router {
         let source: Arc<dyn ControlPlaneSource> = self.service.clone();
-        protrus_web::router_with_worker_dispatch(
+        protrus_web::router_with_mixed_dispatch_and_mcp(
             source,
             self.router.clone(),
             self.worker_proxy.clone(),
+            self.invocations.clone(),
+            mcp,
+            authorizer,
         )
     }
 
@@ -2036,14 +2247,7 @@ impl WorkerProcessDeployment {
         use axum::middleware::{self, Next};
         use axum::{extract::Request, response::Response};
 
-        let source: Arc<dyn ControlPlaneSource> = self.service.clone();
-        let app = protrus_web::router_with_worker_dispatch_and_mcp(
-            source,
-            self.router.clone(),
-            self.worker_proxy.clone(),
-            mcp,
-            authorizer,
-        );
+        let app = self.application_with_mcp_and_authorizer(mcp, authorizer);
         app.layer(middleware::from_fn(move |request: Request, next: Next| {
             let identity_provider = identity_provider.clone();
             async move {
@@ -2242,6 +2446,9 @@ impl ModuleStatusSource for DockerOciControlPlane {
     }
     fn isolation_mode(&self) -> &'static str {
         ModuleStatusSource::isolation_mode(self.service.as_ref())
+    }
+    fn isolation_mode_of(&self, record: &ModuleRecord) -> String {
+        ModuleStatusSource::isolation_mode_of(self.service.as_ref(), record)
     }
     fn runtimes(&self) -> Result<Vec<protrus_core::RuntimeInfo>, String> {
         ModuleStatusSource::runtimes(self.service.as_ref())
@@ -3442,6 +3649,7 @@ mod tests {
                     module_kind: None,
                     exports: Vec::new(),
                     uses: Vec::new(),
+                    isolation_mode: None,
                     api_version: "protrus/v1".into(),
                     kind: "component".into(),
                     id: ModuleId::parse("materializer-fixture").unwrap(),
@@ -3486,6 +3694,7 @@ mod tests {
                     module_kind: None,
                     exports: Vec::new(),
                     uses: Vec::new(),
+                    isolation_mode: None,
                     api_version: "protrus/v1".into(),
                     kind: "gateway-profile".into(),
                     id: ModuleId::parse("gateway-profile").unwrap(),
@@ -3822,6 +4031,7 @@ mod tests {
                     module_kind: None,
                     exports: Vec::new(),
                     uses: Vec::new(),
+                    isolation_mode: None,
                     api_version: "protrus/v1".into(),
                     kind: "component".into(),
                     id: ModuleId::parse("policy-fixture").unwrap(),
@@ -3912,6 +4122,7 @@ mod tests {
                     module_kind: None,
                     exports: Vec::new(),
                     uses: Vec::new(),
+                    isolation_mode: None,
                     api_version: "protrus/v1".into(),
                     kind: "component".into(),
                     id: ModuleId::parse("policy-denied").unwrap(),
@@ -3966,6 +4177,7 @@ mod tests {
                     module_kind: None,
                     exports: Vec::new(),
                     uses: Vec::new(),
+                    isolation_mode: None,
                     api_version: "protrus/v1".into(),
                     kind: "component".into(),
                     id: ModuleId::parse("unsigned").unwrap(),
@@ -4028,6 +4240,7 @@ mod tests {
                     module_kind: None,
                     exports: Vec::new(),
                     uses: Vec::new(),
+                    isolation_mode: None,
                     api_version: "protrus/v1".into(),
                     kind: "gateway-profile".into(),
                     id: ModuleId::parse("gateway-profile").unwrap(),
@@ -4080,6 +4293,7 @@ mod tests {
                     module_kind: None,
                     exports: Vec::new(),
                     uses: Vec::new(),
+                    isolation_mode: None,
                     api_version: "protrus/v1".into(),
                     kind: "gateway-profile".into(),
                     id: ModuleId::parse("gateway-profile").unwrap(),

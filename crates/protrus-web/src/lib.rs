@@ -96,6 +96,11 @@ pub trait ModuleStatusSource: Send + Sync {
     fn bound_generation(&self, _record: &ModuleRecord) -> Option<u64> { None }
     /// Protean's isolation mode for these modules, reported as `ModuleStatus.mode`.
     fn isolation_mode(&self) -> &'static str { protrus_core::IN_PROCESS_MODE }
+    /// Protean `effectiveMode`: the mode this module runs (or would run) under. A host that
+    /// mixes modes answers per module; otherwise every module has the host's mode.
+    fn isolation_mode_of(&self, _record: &ModuleRecord) -> String {
+        self.isolation_mode().to_owned()
+    }
     /// Protean `ModulePlatform.runtimes()`, behind `GET /platform/runtimes` and `list_runtimes`.
     fn runtimes(&self) -> Result<Vec<protrus_core::RuntimeInfo>, String> { Ok(vec![]) }
     /// Protean `ModuleStatus.exports`: the WIT interfaces a LIBRARY's signed manifest lends.
@@ -410,6 +415,9 @@ impl<S: ModuleStatusSource> ModuleStatusSource for ControlPlane<S> {
     fn isolation_mode(&self) -> &'static str {
         self.status.isolation_mode()
     }
+    fn isolation_mode_of(&self, record: &ModuleRecord) -> String {
+        self.status.isolation_mode_of(record)
+    }
     fn runtimes(&self) -> Result<Vec<protrus_core::RuntimeInfo>, String> {
         self.status.runtimes()
     }
@@ -434,6 +442,9 @@ where
     }
     fn isolation_mode(&self) -> &'static str {
         DeploymentService::isolation_mode(self)
+    }
+    fn isolation_mode_of(&self, record: &ModuleRecord) -> String {
+        DeploymentService::isolation_mode_of(self, record)
     }
     fn runtimes(&self) -> Result<Vec<protrus_core::RuntimeInfo>, String> {
         DeploymentService::runtimes(self).map_err(|error| error.to_string())
@@ -2564,7 +2575,7 @@ fn mcp_list_modules_page(
                         .controller_fqcn
                         .as_ref()
                         .is_some_and(|fqcn| fqcn.to_lowercase().contains(query))
-            }) && mode.as_ref().is_none_or(|mode| mode == status.mode)
+            }) && mode.as_ref().is_none_or(|mode| *mode == status.mode)
                 && trust.as_ref().is_none_or(|trust| trust == status.trust_tier)
         })
         .collect();
@@ -2708,6 +2719,20 @@ impl DispatchCandidateProbe {
             routes: Arc::default(),
             invocations: Arc::default(),
             async_invocations: None,
+            worker_proxy: Some(worker_proxy),
+        })
+    }
+
+    /// Probes a host that mixes isolation modes: an in-process candidate through the async
+    /// invocation registry, any other through the worker proxy.
+    pub fn for_mixed(
+        invocations: Arc<AsyncComponentInvocationRegistry>,
+        worker_proxy: Arc<WorkerHttpProxy>,
+    ) -> Self {
+        Self::new(ComponentDispatchState {
+            routes: Arc::default(),
+            invocations: Arc::default(),
+            async_invocations: Some(invocations),
             worker_proxy: Some(worker_proxy),
         })
     }
@@ -2873,6 +2898,46 @@ pub fn router_with_worker_dispatch_and_authorizer(
     )
 }
 
+/// `router_with_worker_dispatch` for a host that also runs modules in-process.
+pub fn router_with_mixed_dispatch(
+    source: Arc<dyn ControlPlaneSource>,
+    routes: Arc<protrus_router::RouteRegistry>,
+    worker_proxy: Arc<WorkerHttpProxy>,
+    async_invocations: Arc<AsyncComponentInvocationRegistry>,
+) -> Router {
+    router_with_mixed_dispatch_and_mcp(
+        source,
+        routes,
+        worker_proxy,
+        async_invocations,
+        false,
+        Arc::new(PermissiveControlAuthorizer),
+    )
+}
+
+/// `router_with_worker_dispatch_and_mcp` for a host that also runs modules in-process
+/// (Protean's per-module isolation mode): a route whose target the host activated in-process
+/// is served by `async_invocations`, every other through `worker_proxy`.
+pub fn router_with_mixed_dispatch_and_mcp(
+    source: Arc<dyn ControlPlaneSource>,
+    routes: Arc<protrus_router::RouteRegistry>,
+    worker_proxy: Arc<WorkerHttpProxy>,
+    async_invocations: Arc<AsyncComponentInvocationRegistry>,
+    mcp: impl Into<McpMount>,
+    authorizer: Arc<dyn ControlAuthorizer>,
+) -> Router {
+    router_with_mcp_and_authorizer(source, mcp, authorizer).merge(
+        Router::new()
+            .fallback(any(dispatch_component))
+            .with_state(ComponentDispatchState {
+                routes,
+                invocations: Arc::new(ComponentInvocationRegistry::default()),
+                async_invocations: Some(async_invocations),
+                worker_proxy: Some(worker_proxy),
+            }),
+    )
+}
+
 pub fn router_with_worker_dispatch_and_mcp(
     source: Arc<dyn ControlPlaneSource>,
     routes: Arc<protrus_router::RouteRegistry>,
@@ -2942,7 +3007,12 @@ async fn dispatch_to_target(
     body: Body,
     target: protrus_router::RouteTarget,
 ) -> Response {
-    if let Some(worker_proxy) = state.worker_proxy.as_ref() {
+    // On a host that mixes modes, a target activated in-process has an async invocation.
+    let in_process = state
+        .async_invocations
+        .as_ref()
+        .is_some_and(|registry| registry.resolve(&target.module_id, &target.revision).is_some());
+    if let Some(worker_proxy) = state.worker_proxy.as_ref().filter(|_| !in_process) {
         let body = match to_bytes(body, MAX_PROXY_BODY_BYTES).await {
             Ok(body) => body.to_vec(),
             Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
@@ -3322,7 +3392,7 @@ pub struct ModuleStatus {
     pub trust_tier: &'static str,
     pub desired_state: &'static str,
     pub controller_fqcn: Option<String>,
-    pub mode: &'static str,
+    pub mode: String,
     pub needs_shared_beans: bool,
     pub bridged_interfaces: Vec<String>,
     /// Protean's shared-lib parent-tier generation; here the shared-lib store generation.
@@ -3640,7 +3710,7 @@ impl ModuleStatus {
         record: ModuleRecord,
         runtime_id: Option<String>,
         bound_generation: Option<u64>,
-        mode: &'static str,
+        mode: String,
         exports: Vec<String>,
     ) -> Self {
         // Protean's LIBRARY fields come from the generations the record publishes and binds
@@ -3694,7 +3764,8 @@ fn module_status(source: &dyn ModuleStatusSource, record: ModuleRecord) -> Modul
     let runtime_id = source.runtime_id(&record);
     let bound_generation = source.bound_generation(&record);
     let exports = source.library_exports(&record);
-    ModuleStatus::from_record(record, runtime_id, bound_generation, source.isolation_mode(), exports)
+    let mode = source.isolation_mode_of(&record);
+    ModuleStatus::from_record(record, runtime_id, bound_generation, mode, exports)
 }
 
 async fn modules(
@@ -4300,6 +4371,7 @@ mod tests {
                         module_kind: None,
                         exports: Vec::new(),
                         uses: Vec::new(),
+                        isolation_mode: None,
                         api_version: "v1".into(),
                         kind: "wasm".into(),
                         id: ModuleId::parse("hello").unwrap(),
@@ -5296,6 +5368,7 @@ mod tests {
                 module_kind: None,
                 exports: Vec::new(),
                 uses: Vec::new(),
+                isolation_mode: None,
                 api_version: "v1".into(),
                 kind: "wasm".into(),
                 id: ModuleId::parse("hello").unwrap(),
@@ -5354,6 +5427,7 @@ mod tests {
                 module_kind: None,
                 exports: Vec::new(),
                 uses: Vec::new(),
+                isolation_mode: None,
                 api_version: "v1".into(),
                 kind: "wasm".into(),
                 id: ModuleId::parse("hello").unwrap(),
@@ -5711,6 +5785,7 @@ mod tests {
                     module_kind: None,
                     exports: Vec::new(),
                     uses: Vec::new(),
+                    isolation_mode: None,
                     api_version: "v1".into(),
                     kind: "wasm".into(),
                     id: ModuleId::parse("hello").unwrap(),
@@ -5909,6 +5984,7 @@ mod tests {
                 module_kind: None,
                 exports: Vec::new(),
                 uses: Vec::new(),
+                isolation_mode: None,
                 api_version: "v1".into(),
                 kind: "wasm".into(),
                 id: ModuleId::parse("hello").unwrap(),
@@ -5957,6 +6033,7 @@ mod tests {
                 module_kind: None,
                 exports: Vec::new(),
                 uses: Vec::new(),
+                isolation_mode: None,
                 api_version: "v1".into(),
                 kind: "wasm".into(),
                 id: ModuleId::parse("hello").unwrap(),
@@ -6155,7 +6232,7 @@ mod tests {
                 .unwrap(),
             None,
             None,
-            protrus_core::IN_PROCESS_MODE,
+            protrus_core::IN_PROCESS_MODE.into(),
             vec![],
         )];
         let events = console_initial_events(

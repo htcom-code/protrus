@@ -332,6 +332,100 @@ pub const IN_PROCESS_MODE: &str = "in-process";
 /// Protean's runtime id for the host process.
 pub const MAIN_RUNTIME_ID: &str = "main";
 
+/// Protean's per-module isolation routing (`ModulePlatform.strategies` + `moduleMode`): the modes
+/// this host serves, the live default (`isolation.mode`) for a module whose manifest names none,
+/// and the mode each deployed module actually runs under. The table is in memory, as Java's is;
+/// startup reconcile fills it again from each stored module's manifest and the default then.
+#[derive(Debug)]
+pub struct IsolationModes {
+    available: Vec<String>,
+    default_mode: Mutex<String>,
+    modules: Mutex<BTreeMap<ModuleId, String>>,
+}
+
+impl IsolationModes {
+    /// Protean `validateMode`: the default must be one of the available modes.
+    pub fn new(
+        available: impl IntoIterator<Item = impl Into<String>>,
+        default_mode: impl Into<String>,
+    ) -> Result<Self, String> {
+        let modes = Self {
+            available: available.into_iter().map(Into::into).collect(),
+            default_mode: Mutex::new(default_mode.into()),
+            modules: Mutex::new(BTreeMap::new()),
+        };
+        modes.validate_default()?;
+        Ok(modes)
+    }
+
+    /// Protean `validateMode`, as startup checks the configured default.
+    pub fn validate_default(&self) -> Result<(), String> {
+        let default_mode = self.default_mode();
+        if self.is_available(&default_mode) {
+            Ok(())
+        } else {
+            Err(format!(
+                "no strategy for default isolation.mode='{default_mode}' (available: {})",
+                self.available_list()
+            ))
+        }
+    }
+
+    /// Java's `Set.toString` of the strategy modes: `[in-process, worker]`.
+    pub fn available_list(&self) -> String {
+        format!("[{}]", self.available.join(", "))
+    }
+
+    pub fn available(&self) -> &[String] {
+        &self.available
+    }
+
+    pub fn is_available(&self, mode: &str) -> bool {
+        self.available.iter().any(|available| available == mode)
+    }
+
+    /// The live `isolation.mode`.
+    pub fn default_mode(&self) -> String {
+        self.default_mode.lock().expect("isolation default lock").clone()
+    }
+
+    /// Sets `isolation.mode` (FUTURE): the next deploy that names no mode resolves to it. As in
+    /// Protean, a mode this host does not serve is taken here and refused by that deploy.
+    pub fn set_default(&self, mode: &str) {
+        *self.default_mode.lock().expect("isolation default lock") = mode.to_owned();
+    }
+
+    /// Protean `resolveMode`: the manifest's mode, else the live default.
+    pub fn resolve(&self, requested: Option<&str>) -> String {
+        requested.map_or_else(|| self.default_mode(), str::to_owned)
+    }
+
+    /// The mode `module_id` is deployed under, when it is in the table.
+    pub fn mode_of(&self, module_id: &ModuleId) -> Option<String> {
+        self.modules
+            .lock()
+            .expect("isolation table lock")
+            .get(module_id)
+            .cloned()
+    }
+
+    /// Records the mode `module_id` runs under and returns the one it replaces.
+    pub fn assign(&self, module_id: &ModuleId, mode: &str) -> Option<String> {
+        self.modules
+            .lock()
+            .expect("isolation table lock")
+            .insert(module_id.clone(), mode.to_owned())
+    }
+
+    /// Drops `module_id` from the table (uninstall), returning its mode.
+    pub fn release(&self, module_id: &ModuleId) -> Option<String> {
+        self.modules
+            .lock()
+            .expect("isolation table lock")
+            .remove(module_id)
+    }
+}
+
 /// Protean's `RuntimeInfo.State`: `LIVE` accepts modules; `RETIRING` is draining before teardown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -454,6 +548,27 @@ impl AuditQuery for MemoryAuditSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn isolation_modes_validate_the_default_and_resolve_like_protean() {
+        assert_eq!(
+            IsolationModes::new(["container"], "in-process").unwrap_err(),
+            "no strategy for default isolation.mode='in-process' (available: [container])"
+        );
+        let modes = IsolationModes::new(["in-process", "worker"], "worker").unwrap();
+        assert_eq!(modes.resolve(None), "worker");
+        assert_eq!(modes.resolve(Some("in-process")), "in-process");
+        // A live change is taken as is; the deploy that resolves to it refuses it.
+        modes.set_default("container");
+        assert_eq!(modes.resolve(None), "container");
+        assert!(!modes.is_available("container"));
+        assert!(modes.validate_default().is_err());
+
+        let id = ModuleId::parse("hello").unwrap();
+        assert_eq!(modes.assign(&id, "worker"), None);
+        assert_eq!(modes.assign(&id, "worker").as_deref(), Some("worker"));
+        assert_eq!(modes.release(&id).as_deref(), Some("worker"));
+        assert_eq!(modes.mode_of(&id), None);
+    }
     #[test]
     fn module_id_is_strict() {
         assert!(ModuleId::parse("hello-1").is_ok());

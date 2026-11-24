@@ -13,7 +13,6 @@
                   "routes": [{"method": "POST", "path": "/wk/square"}]}
   },
   "not_applicable": [
-    {"id": "S5", "reason": "isolation.mode is P* (mixed isolation not ported, design 30); checked below only as a key that is not live."},
     {"id": "S10", "reason": "The audit line goes to the host's stderr (protrus_config_changed); the runner does not read the host log."},
     {"id": "S16", "reason": "Worker packing (worker.modules-per-worker) is not ported (P*): one module per worker."}
   ],
@@ -42,9 +41,14 @@
     {"id": "S4", "do": {"mcp": "config.set", "arguments": {"changes": {"trace.enabled": true}}},
      "expect": {"is_error": false, "structured": {"outcomes": [{"key": "trace.enabled", "outcome": "APPLIED_LIVE"}]}}},
 
-    {"id": "S5", "note": "isolation.mode is not live in Protrus (P*)",
+    {"id": "S5", "note": "isolation.mode is FUTURE and bound: it applies to the next deploy",
      "do": {"mcp": "config.get", "arguments": {"key": "isolation.mode"}},
-     "expect": {"is_error": false, "structured": {"tier": "FUTURE", "liveApplicable": false}}},
+     "expect": {"is_error": false, "structured": {"value": "in-process", "tier": "FUTURE", "liveApplicable": true}}},
+    {"id": "S5", "do": {"mcp": "config.set", "arguments": {"changes": {"isolation.mode": "worker"}}},
+     "expect": {"is_error": false, "structured": {"outcomes": [{"key": "isolation.mode", "outcome": "APPLIED_FUTURE"}]}}},
+    {"id": "S5", "note": "restore",
+     "do": {"mcp": "config.set", "arguments": {"changes": {"isolation.mode": "in-process"}}},
+     "expect": {"is_error": false, "structured": {"outcomes": [{"key": "isolation.mode", "outcome": "APPLIED_FUTURE"}]}}},
 
     {"id": "S6", "note": "a restart-only key is reported, not applied, and is not an error",
      "do": {"mcp": "config.set", "arguments": {"changes": {"mcp.enabled": false}}},

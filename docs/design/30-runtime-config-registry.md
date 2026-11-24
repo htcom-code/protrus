@@ -75,7 +75,7 @@
 | mcp.authorization.authorization-servers | LIVE | [] | P | 위와 같음 |
 | mcp.authorization.bearer-methods-supported | LIVE | ["header"] | P | 위와 같음. 기본값은 Java 필드 기본값 |
 | worker.db.scopes | LIVE | [] | P | `database_provisioning`이 있으면 scope registry의 seed로 bound(빈 목록은 `default`, 설계 29). 옛 부트스트랩 `allowed_scopes`는 기동 오류로 이전을 안내한다(2026-11-01) |
-| isolation.mode | FUTURE | in-process | P\* | 모듈별 isolation 혼재 |
+| isolation.mode | FUTURE | in-process | P | manifest `isolation_mode`가 없는 module의 mode. host 기본값은 topology의 mode(D10) |
 | module.executor.pool-size | FUTURE | 2 | X (D7) | Java는 module이 주입받는 백그라운드 작업 executor(`ProteanTaskExecutor`)의 크기다. Rust component에는 백그라운드 작업 API가 없다 |
 | worker.modules-per-worker | FUTURE | 128 | P\* | packing |
 | worker.min-warm | FUTURE | 0 | P\* | packing |
@@ -199,6 +199,27 @@
   required`로 거부된다. 사용자 영향: 켜기 전에는 gate ①이 돌지 않고 배포마다 `protrus_gate_skipped`가 남는다. 켜면 Java와 같은
   문구·순서로 강제된다. migration: test를 export하는 component로 다시 빌드·서명한 뒤 켠다. 검증:
   `the_test_gate_follows_protean_messages_and_switches`, in-process 시나리오 S3·C1·C9.
+- **D10 isolation mode (2026-11-24, 사용자 위임).** Java `ModulePlatform`처럼 module마다 isolation mode를 고른다.
+  서명된 manifest의 `isolation_mode`(Java descriptor `isolationMode`)가 있으면 그 mode, 없으면 배포 시점의
+  `isolation.mode`다. 배포 서비스가 Java `moduleMode`와 같은 메모리 표(id → mode)를 두고, 시스템 재배포(전파·rollback·crash
+  재시작)는 지금 mode를 이어받는다. 재기동 reconcile은 표가 비어 있으므로 Java처럼 manifest와 그때의 기본값으로 다시 정한다.
+  mode 결정은 gate보다 먼저이고 문구는 Java와 같다(`unknown isolation mode: X (available: [...])`, `cannot change the
+  isolation mode of module '…' via update (old -> new); uninstall and install to change the mode`, auto-provision이 켜진
+  host에서 scope를 선언한 in-process module 거부). LIBRARY와 `uses`는 in-process mode에서만 받는다(worker LIBRARY는 후속).
+  non-parity 넷. ① Java는 세 strategy가 항상 있지만 Protrus host는 topology가 제공하는 mode만 받는다. worker host는
+  `in-process`·`worker`, async-wasm host는 `in-process`, OCI host는 `container`다(OCI host의 in-process 혼재는 후속).
+  없는 mode는 `unknown isolation mode`로 거부된다. ② 기본값은 Java의 `in-process`가 아니라 host topology의 mode다(worker
+  host는 `worker`, OCI host는 `container`). 부트스트랩 `config`에 `isolation.mode`가 있으면 그 값이고, host가 제공하지 않는
+  값이면 Java `validateMode`와 같은 문구로 기동이 실패한다. ③ module status의 `mode`는 module이 실제로 배포된 mode다. Java
+  `effectiveMode`는 descriptor의 mode가 없으면 지금의 기본값을 보고해, 기본값을 바꾸면 이미 배포된 module의 보고가 달라진다.
+  ④ worker host에서 in-process module의 대화형 debug session은 아직 열리지 않는다(relay가 모든 module을 worker로 보낸다,
+  후속). 사용자 영향: 기존 bootstrap과 artifact는 이전과 같은 곳에 배치된다. `config.get isolation.mode`가 이제
+  `liveApplicable: true`이고 값은 host의 기본 mode다. migration: Java처럼 in-process를 기본으로 쓰려면 worker host
+  bootstrap `config`에 `"isolation.mode": "in-process"`를 둔다. 검증: `each_module_runs_under_its_manifest_mode_or_the_live_default`,
+  `a_mode_the_host_does_not_serve_and_a_failed_install_leave_no_mode_behind`,
+  `an_in_process_module_with_a_scope_is_refused_while_auto_provision_is_on`,
+  `library_modules_run_in_process_only_on_a_host_that_mixes_modes`, `isolation_modes_validate_the_default_and_resolve_like_protean`,
+  worker 시나리오 S2(혼재·재기동·갱신 가드·알 수 없는 mode), config-reload 시나리오 S5.
 - **D5 bridge.** private socket과 파일 권한이 token/HMAC의 목적(인증되지 않은 호출 차단)을 네트워크 노출 없이
   달성하므로, bridge key 5개는 X다(§3 X 규칙).
 

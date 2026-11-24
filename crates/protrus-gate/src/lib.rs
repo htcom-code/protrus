@@ -1513,6 +1513,23 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
         progress: &dyn DeployProgress,
         inherit_mode: bool,
     ) -> Result<DeploymentOutcome, DeploymentError> {
+        // Routes are part of the signed surface (design 03 §3): a deployment serves exactly the
+        // routes its signed manifest declares, never a different set supplied beside it.
+        if let Some(signed) = &request.signed_artifact {
+            let signed_routes = signed
+                .bundle
+                .manifest
+                .routes
+                .iter()
+                .map(|route| RouteKey::parse(&route.method, &route.path))
+                .collect::<Result<BTreeSet<_>, _>>()?;
+            let requested: BTreeSet<_> = request.routes.iter().cloned().collect();
+            if requested != signed_routes || requested.len() != request.routes.len() {
+                return Err(DeploymentError::InvalidState(
+                    "deployment routes must match the signed manifest routes".into(),
+                ));
+            }
+        }
         request.record.routes = Self::route_specs(&request.routes);
         request.record.sticky_reason = None;
         // Protean routes the mode first: mode -> compatibility -> gates.
@@ -2820,6 +2837,35 @@ mod tests {
     }
 
     #[test]
+    fn a_signed_deployment_serves_only_the_routes_its_manifest_signs() {
+        let signing_key = SigningKey::from_bytes(&[9; 32]);
+        let router = Arc::new(RouteRegistry::default());
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            Backend::default(),
+            router.clone(),
+            GatePipeline::default(),
+        );
+        // The envelope names a route the signature does not cover.
+        let mut extra = signed_request("extra", 1, "/signed", vec![], &signing_key);
+        extra.routes.push(RouteKey::parse("POST", "/admin").unwrap());
+        assert_eq!(
+            service.deploy(extra).unwrap_err().to_string(),
+            "invalid lifecycle operation: deployment routes must match the signed manifest routes"
+        );
+        // Or swaps the signed route for another.
+        let mut swapped = signed_request("swapped", 1, "/signed", vec![], &signing_key);
+        swapped.routes = vec![RouteKey::parse("GET", "/elsewhere").unwrap()];
+        assert!(service.deploy(swapped).is_err());
+        assert!(router.resolve(&RouteKey::parse("GET", "/elsewhere").unwrap()).is_none());
+        // The signed set deploys.
+        service
+            .deploy(signed_request("signed", 1, "/signed", vec![], &signing_key))
+            .unwrap();
+        assert!(router.resolve(&RouteKey::parse("GET", "/signed").unwrap()).is_some());
+    }
+
+    #[test]
     fn library_modules_and_uses_need_a_deployment_that_serves_them() {
         let signing_key = SigningKey::from_bytes(&[3; 32]);
         let service = DeploymentService::new(
@@ -2832,6 +2878,7 @@ mod tests {
         library.routes.clear();
         if let Some(signed) = library.signed_artifact.as_mut() {
             signed.bundle.manifest.module_kind = Some(protrus_artifact::LIBRARY_KIND.into());
+            signed.bundle.manifest.routes.clear();
         }
         let refused = service.deploy(library).unwrap_err();
         assert!(matches!(refused, DeploymentError::Conflict(_)), "{refused}");

@@ -703,7 +703,6 @@ async fn gate_three_checks_a_worker_candidate_before_it_is_routed() {
     .unwrap();
     let request = |signed, revision, expected, idempotency| {
         let mut request = deploy_request(signed, revision, expected, idempotency);
-        request.routes = vec![RouteKey::parse("GET", "/hello").unwrap()];
         request
     };
     let passing = verifying(
@@ -919,7 +918,6 @@ async fn a_worker_links_its_declared_shared_lib_and_a_change_relaunches_it() {
     bundle.manifest.dependencies = vec![protrus_artifact::ManifestDependency { name: "math".into() }];
     let declaring = SignedArtifact::sign(bundle, "host-test", &key).unwrap();
     let mut request = deploy_request(declaring, 1, None, "worker-lib");
-    request.routes = vec![RouteKey::parse("GET", "/hello").unwrap()];
     let outcome = deployment.service.deploy(request).unwrap();
     let sha1 = store.get("math").unwrap().unwrap().sha256;
     assert_eq!(outcome.record.dependency_generations, vec![GenerationId::shared_lib("math", &sha1)]);
@@ -1180,7 +1178,11 @@ async fn signed_worker_deployment_composes_ready_endpoint_into_host_route_and_dr
                 desired_state: DesiredState::Active,
                 observed_state: ObservedState::Absent,
             },
-            routes: vec![RouteKey::parse("GET", "/hello").unwrap()],
+            // The routes the artifact signs.
+            routes: ["/hello", "/db", "/db-unknown", "/db-deadline"]
+                .into_iter()
+                .map(|path| RouteKey::parse("GET", path).unwrap())
+                .collect(),
             signed_artifact: Some(signed),
         })
         .unwrap();

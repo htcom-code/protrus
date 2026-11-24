@@ -5777,7 +5777,7 @@ mod tests {
         );
         let bytes = std::fs::read("../../poc/module-component/target/protrus-async-fixture.wasm")
             .expect("WASI-free async fixture is built before this test");
-        let artifact = |version: &str| protrus_artifact::SignedArtifact {
+        let artifact = |version: &str, path: &str| protrus_artifact::SignedArtifact {
             bundle: protrus_artifact::ArtifactBundle {
                 manifest: protrus_artifact::ManifestV1 {
                     verification: None,
@@ -5792,7 +5792,7 @@ mod tests {
                     version: version.into(),
                     component_abi_version: 1,
                     scope: None,
-                    routes: vec![],
+                    routes: vec![protrus_artifact::Route { method: "GET".into(), path: path.into() }],
                     capabilities: vec![],
                     dependencies: Vec::new(),
                 },
@@ -5801,7 +5801,7 @@ mod tests {
             signer_key_id: "test".into(),
             signature: vec![],
         };
-        let initial_artifact = artifact("1");
+        let initial_artifact = artifact("1", "/db");
         let record = ModuleRecord {
             module_id: ModuleId::parse("hello").unwrap(),
             revision: Revision(1),
@@ -5854,7 +5854,7 @@ mod tests {
             .await
             .expect("guest should hold an open transaction while its query is pending");
 
-        let replacement_artifact = artifact("2");
+        let replacement_artifact = artifact("2", "/async");
         let mut next_record = record.clone();
         next_record.revision = Revision(2);
         next_record.artifact_digest = replacement_artifact.bundle.digest().unwrap().0;
@@ -5991,7 +5991,7 @@ mod tests {
                 version: "1".into(),
                 component_abi_version: 1,
                 scope: None,
-                routes: vec![],
+                routes: vec![protrus_artifact::Route { method: "POST".into(), path: "/component".into() }],
                 capabilities: vec![],
                 dependencies: Vec::new(),
             },
@@ -6040,7 +6040,7 @@ mod tests {
                 version: "2".into(),
                 component_abi_version: 1,
                 scope: None,
-                routes: vec![],
+                routes: vec![protrus_artifact::Route { method: "POST".into(), path: "/component".into() }],
                 capabilities: vec![],
                 dependencies: Vec::new(),
             },

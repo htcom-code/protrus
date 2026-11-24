@@ -17,6 +17,7 @@ protrus-runtime-worker = { path = "../protrus-runtime-worker" }
 protrus-runtime-wasm = { path = "../protrus-runtime-wasm" }
 protrus-store-sqlx = { path = "../protrus-store-sqlx", features = ["sqlite", "postgres"] }
 protrus-store-fs = { path = "../protrus-store-fs" }
+protrus-store-sql = { path = "../protrus-store-sql" }
 protrus-web = { path = "../protrus-web" }
 ed25519-dalek.workspace = true
 serde.workspace = true

@@ -71,6 +71,13 @@ async fn serve_worker(
             .map(|identity| identity.principal.clone()),
     ));
     let mut registry = protrus_host::config_registry(&config.config)?;
+    // module-store.* report the store the host opens (design 03 §5).
+    protrus_host::module_store::ModuleStoreSettings::resolve(
+        &config.state_root,
+        &config.config,
+        config.module_store_url.as_deref(),
+    )?
+    .report(&registry)?;
     let mcp = McpTransport::from_registry(&registry);
     let admin_enabled = protrus_host::config_flag(&registry, "admin.enabled");
     let metadata = protrus_host::protected_resource_metadata(&mut registry)?;
@@ -145,6 +152,13 @@ async fn serve_oci(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config = HostBootstrapConfig::from_json_file(config_path)?;
     let mut registry = protrus_host::config_registry(&config.config)?;
+    // module-store.* report the store the host opens (design 03 §5).
+    protrus_host::module_store::ModuleStoreSettings::resolve(
+        &config.state_root,
+        &config.config,
+        config.module_store_url.as_deref(),
+    )?
+    .report(&registry)?;
     let mcp = McpTransport::from_registry(&registry);
     let admin_enabled = protrus_host::config_flag(&registry, "admin.enabled");
     let metadata = protrus_host::protected_resource_metadata(&mut registry)?;
@@ -248,6 +262,13 @@ async fn serve_async_wasm(
             .map(|identity| identity.principal.clone()),
     ));
     let mut registry = protrus_host::config_registry(&config.config)?;
+    // module-store.* report the store the host opens (design 03 §5).
+    protrus_host::module_store::ModuleStoreSettings::resolve(
+        &config.state_root,
+        &config.config,
+        config.module_store_url.as_deref(),
+    )?
+    .report(&registry)?;
     let mcp = McpTransport::from_registry(&registry);
     let admin_enabled = protrus_host::config_flag(&registry, "admin.enabled");
     let metadata = protrus_host::protected_resource_metadata(&mut registry)?;

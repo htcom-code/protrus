@@ -1922,6 +1922,7 @@ dependencies = [
  "protrus-runtime-wasm",
  "protrus-runtime-worker",
  "protrus-store-fs",
+ "protrus-store-sql",
  "protrus-store-sqlx",
  "protrus-web",
  "serde",
@@ -2006,6 +2007,16 @@ dependencies = [
  "protrus-core",
  "serde_json",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "protrus-store-sql"
+version = "0.1.0"
+dependencies = [
+ "protrus-core",
+ "serde_json",
+ "sqlx",
+ "tokio",
 ]
 
 [[package]]

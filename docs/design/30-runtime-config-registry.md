@@ -89,9 +89,9 @@
 | worker.container.seccomp | FUTURE | "" | P | OCI host에서 bound. ""이면 Docker 기본 profile |
 | worker.container.db-host | FUTURE | host.docker.internal | P | OCI host에서 bound. 기본값이면 bootstrap `database_provisioning.container_db_host`를 쓴다 |
 | worker.db.dialect | FUTURE | "" | P | postgres 지원, mysql 미지원은 값 검증으로 거부 |
-| worker.db.admin-url | FUTURE | "" | P | `database_url` |
-| worker.db.admin-username | FUTURE | "" | P | `admin_user` |
-| worker.db.admin-password | FUTURE | "" (마스킹) | P | `admin_password_file`과 관계는 D3 |
+| worker.db.admin-url | FUTURE | "" | P | DB provisioning이 있는 worker·OCI에서 bound. provision·detach·destroy마다 읽는다(Java `DbScopeProvisioner`의 supplier). 비어 있으면 부트스트랩 `database_provisioning.database_url`로 시작하고, 둘 다 있으면 같아야 한다(다르면 기동 오류). scope가 보고하는 URL은 그 login을 만든 시점의 값이다 |
+| worker.db.admin-username | FUTURE | "" | P | admin-url과 같다. 부트스트랩 필드는 `admin_user` |
+| worker.db.admin-password | FUTURE | "" (마스킹) | P | admin-url과 같이 bound. 값이 있으면 그 값, 비어 있으면 부트스트랩 `admin_password_file`을 그 연산 때 읽는다(결정 2026-11-22). 둘 다 없으면 기동 오류. 읽을 때는 `***` |
 | worker.sidecar.jar | FUTURE | "" | X | JVM sidecar |
 | worker.sidecar.image | FUTURE | "" | X | JVM sidecar |
 | worker.sidecar.shared-api | FUTURE | "" | X | JVM sidecar |
@@ -107,7 +107,7 @@
 | worker.rpc-bridge | RESTART_CONDITIONAL | false | P\* | bridge service 등록 |
 | worker.runtime | RESTART_CONDITIONAL | embed | X | JVM `WorkerRuntimeProvider` (embed/sidecar) |
 | module-store.backend | RESTART_CONDITIONAL | filesystem | P | `protrus-store-fs` / `protrus-store-sqlx` |
-| worker.db.auto-provision | RESTART_CONDITIONAL | false | P | 지금은 `database_provisioning`이 있으면 켜짐 |
+| worker.db.auto-provision | RESTART_CONDITIONAL | false | P (non-parity 2건) | worker·OCI가 기동 때 읽는다. false면 `database_provisioning`이 있어도 scope provisioning을 만들지 않는다. true면 그 section이 있어야 한다(scope 자격증명을 쓰는 `secret_directory`는 Protean key가 없다). **non-parity**: 값을 주지 않으면 section 유무가 정한다(Java 기본 false와 다름, 기존 부트스트랩 호환). 응답 값은 기동 때 정해진 실제 상태다 |
 | module.shared-lib-dir | RESTART_ARTIFACT | "" | X | JAR classpath 디렉터리 |
 | module.shared-lib-store-dir | RESTART_ARTIFACT | "" | P | shared-lib store 디렉터리(설계 17 §4.4). 비면 `<state_root>/shared-libs`(non-parity: Java는 tmpdir) |
 | module-store.dir | RESTART_ARTIFACT | tmp/protean-modules | P | `state_root` |
@@ -214,10 +214,10 @@
      인가하고, 거부되면 `PERMISSION_DENIED`(`action: CUSTOM`, `tool`)다. Java처럼 MCP가 켜져 있을 때만 보인다.
    - 세 `execution_mode` 모두 `/platform/config`를 마운트하고 부트스트랩 `config` map으로 레지스트리를 초기화한다.
    - bound key: `gate.approval.required`·`gate.signature.required`·`gate.review-enabled`·`gate.signature.keys`(세 토폴로지), `worker.auto-restart`·`worker.shutdown-grace-ms`(worker), `worker.container.auto-restart`(OCI),
-     `worker.db.allow-destroy`(DB provisioning이 있는 worker·OCI), `gate.signature.shared-lib-required`(세 토폴로지), `module.shared-lib.eager-invalidation`(세 토폴로지),
+     `worker.db.allow-destroy`·`worker.db.admin-url`·`admin-username`·`admin-password`(DB provisioning이 있는 worker·OCI), `gate.signature.shared-lib-required`(세 토폴로지), `module.shared-lib.eager-invalidation`(세 토폴로지),
      `mcp.strict-schema`(MCP가 켜졌을 때), `mcp.authorization.*` 세 목록(`mcp.authorization.resource`가 있을 때),
      `module.request-timeout-ms`(세 토폴로지), `worker.container.image`·`memory`·`pids-limit`·`seccomp`·`db-host`·`network`(OCI).
-     기동 시 읽는 restart key: `admin.enabled`, `mcp.enabled`, `mcp.stdio`, `module.shared-lib-store-dir`, `mcp.authorization.resource`.
+     기동 시 읽는 restart key: `admin.enabled`, `mcp.enabled`, `mcp.stdio`, `module.shared-lib-store-dir`, `mcp.authorization.resource`, `worker.db.auto-provision`(worker·OCI).
    - audit: 적용된 batch마다 stderr에 `{"event":"protrus_config_changed","actor":…,"keys":[…]}`를 쓴다. actor는
      REST가 `rest`, MCP가 `mcp:<principal|anonymous>`다.
 3. **trace 표면.** 세 `execution_mode` 모두 `/platform/traces`, `/platform/traces/metrics`, `/platform/traces/stream`을

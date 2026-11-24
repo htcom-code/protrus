@@ -16,11 +16,31 @@ pub const POSTGRES_DIALECT_ID: &str = "postgresql";
 
 /// PostgreSQL schema + login implementation. The admin URL must omit embedded credentials;
 /// the privileged identity is supplied separately and is never returned to a worker.
+///
+/// The admin coordinates are the `worker.db.admin-*` keys and are read at each provision,
+/// detach and destroy, so a rotation applies to the next operation without a restart, as in
+/// Protean's `DbScopeProvisioner`. An empty password key falls back to the bootstrap
+/// `admin_password_file`, read at that moment too.
 pub struct PostgresDbScopeProvisioner {
-    database_url: String,
-    admin_user: String,
-    admin_password: String,
+    settings: RwLock<AdminSettings>,
+    password_file: Option<PathBuf>,
 }
+
+/// The `worker.db.admin-url`, `admin-username` and `admin-password` values.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdminSettings {
+    pub url: String,
+    pub username: String,
+    pub password: String,
+}
+
+type AdminField = (&'static str, fn(&AdminSettings) -> &String, fn(&mut AdminSettings) -> &mut String);
+
+const ADMIN_KEYS: [AdminField; 3] = [
+    ("worker.db.admin-url", |settings| &settings.url, |settings| &mut settings.url),
+    ("worker.db.admin-username", |settings| &settings.username, |settings| &mut settings.username),
+    ("worker.db.admin-password", |settings| &settings.password, |settings| &mut settings.password),
+];
 
 impl PostgresDbScopeProvisioner {
     pub fn new(
@@ -28,35 +48,118 @@ impl PostgresDbScopeProvisioner {
         admin_user: String,
         admin_password: String,
     ) -> Result<Self, String> {
-        if database_url.contains('@') && database_url.contains("://") {
-            let authority = database_url
-                .split("://")
-                .nth(1)
-                .unwrap_or_default()
-                .split('/')
-                .next()
-                .unwrap_or_default();
-            if authority.contains('@') {
-                return Err("PostgreSQL admin URL must not embed credentials".into());
-            }
-        }
+        Self::with_password_file(
+            AdminSettings {
+                url: database_url,
+                username: admin_user,
+                password: admin_password,
+            },
+            None,
+        )
+    }
+
+    /// `settings.password` may be empty when `password_file` holds the password.
+    pub fn with_password_file(
+        settings: AdminSettings,
+        password_file: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        reject_embedded_credentials(&settings.url)?;
         Ok(Self {
-            database_url,
-            admin_user,
-            admin_password,
+            settings: RwLock::new(settings),
+            password_file,
         })
     }
 
-    fn connect(&self) -> Result<postgres::Client, String> {
-        let mut config: postgres::Config = self
-            .database_url
+    pub fn settings(&self) -> AdminSettings {
+        self.settings
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Binds the three `worker.db.admin-*` keys (FUTURE) to this provisioner. A key the
+    /// bootstrap left empty starts from the provisioner's value; the password key is masked
+    /// on every surface by the registry.
+    pub fn bind_admin_keys(
+        self: &Arc<Self>,
+        registry: &mut protrus_config::ConfigRegistry,
+    ) -> Result<(), String> {
+        let current = self.settings();
+        for (key, get, set) in ADMIN_KEYS {
+            let configured = registry
+                .get(key)
+                .and_then(|entry| entry.value().as_str().map(str::to_owned))
+                .unwrap_or_default();
+            if configured.is_empty() {
+                registry.initialize(key, &serde_json::json!(get(&current)))?;
+            } else if &configured != get(&current) {
+                return Err(format!("{key} does not match the database provisioning settings"));
+            }
+            let (reader, writer) = (self.clone(), self.clone());
+            registry.bind(
+                key,
+                Arc::new(protrus_config::FnCell {
+                    get: move || serde_json::json!(get(&reader.settings())),
+                    set: move |value: &serde_json::Value| {
+                        *set(&mut writer
+                            .settings
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())) =
+                            value.as_str().unwrap_or_default().to_owned();
+                    },
+                }),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Connects with the admin settings of this moment and returns the URL it used, so a
+    /// provisioned scope reports the URL its login was created on.
+    fn connect(&self) -> Result<(postgres::Client, String), String> {
+        let settings = self.settings();
+        if settings.url.is_empty() || settings.username.is_empty() {
+            return Err(
+                "worker.db.admin-url and worker.db.admin-username are required for scope provisioning"
+                    .into(),
+            );
+        }
+        reject_embedded_credentials(&settings.url)?;
+        let password = if !settings.password.is_empty() {
+            settings.password
+        } else {
+            let path = self.password_file.as_ref().ok_or_else(|| {
+                "worker.db.admin-password is empty and no admin_password_file is configured"
+                    .to_owned()
+            })?;
+            fs::read_to_string(path)
+                .map_err(|error| format!("database admin password file: {error}"))?
+                .trim_end_matches(['\r', '\n'])
+                .to_owned()
+        };
+        let mut config: postgres::Config = settings
+            .url
             .parse()
             .map_err(|error| format!("invalid PostgreSQL URL: {error}"))?;
-        config.user(&self.admin_user).password(&self.admin_password);
-        config
+        config.user(&settings.username).password(&password);
+        let client = config
             .connect(postgres::NoTls)
-            .map_err(|error| describe_postgres_error(&error))
+            .map_err(|error| describe_postgres_error(&error))?;
+        Ok((client, settings.url))
     }
+}
+
+fn reject_embedded_credentials(database_url: &str) -> Result<(), String> {
+    let authority = database_url
+        .split("://")
+        .nth(1)
+        .unwrap_or_default()
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    if database_url.contains("://") && authority.contains('@') {
+        return Err("PostgreSQL admin URL must not embed credentials".into());
+    }
+    Ok(())
 }
 
 impl DbScopeProvisioner for PostgresDbScopeProvisioner {
@@ -72,7 +175,7 @@ impl DbScopeProvisioner for PostgresDbScopeProvisioner {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        let mut admin = self.connect()?;
+        let (mut admin, url) = self.connect()?;
         let role = quote_identifier(scope);
         let schema = quote_identifier(scope);
         let password_literal = quote_literal(&password);
@@ -88,7 +191,7 @@ impl DbScopeProvisioner for PostgresDbScopeProvisioner {
             .map_err(|error| describe_postgres_error(&error))?;
         Ok(ProvisionedDbCredentials {
             scope: scope.into(),
-            url: self.database_url.clone(),
+            url,
             username: scope.into(),
             password,
         })
@@ -99,6 +202,7 @@ impl DbScopeProvisioner for PostgresDbScopeProvisioner {
     fn detach(&self, scope: &str) -> Result<(), String> {
         validate_scope(scope)?;
         self.connect()?
+            .0
             .batch_execute(&format!(
                 "DO $$ BEGIN IF EXISTS (SELECT FROM pg_roles WHERE rolname = {}) THEN \
                  ALTER ROLE {} WITH NOLOGIN; END IF; END $$",
@@ -110,7 +214,7 @@ impl DbScopeProvisioner for PostgresDbScopeProvisioner {
 
     fn destroy(&self, scope: &str) -> Result<(), String> {
         validate_scope(scope)?;
-        let mut admin = self.connect()?;
+        let (mut admin, _) = self.connect()?;
         let role = quote_identifier(scope);
         admin
             .batch_execute(&format!(
@@ -195,6 +299,10 @@ impl<P: DbScopeProvisioner> DbScopeCredentialLifecycle<P> {
     /// The scope registry deployments consult before provisioning.
     pub fn registry(&self) -> &Arc<ScopeRegistry> {
         &self.registry
+    }
+
+    pub fn provisioner(&self) -> &Arc<P> {
+        &self.provisioner
     }
 
     pub fn is_detached(&self, scope: &str) -> bool {
@@ -1345,6 +1453,78 @@ mod postgres_integration_tests {
         );
         provisioner.destroy("p4-scope").unwrap();
         assert!(scoped.connect(postgres::NoTls).is_err());
+    }
+
+    /// Protean's `DbScopeProvisioner` re-reads the admin coordinates at each operation, so a
+    /// rotation through `worker.db.admin-*` applies to the next provision without a restart.
+    #[test]
+    fn rotated_admin_keys_apply_to_the_next_provision() {
+        if docker(&["info", "--format", "{{.ServerVersion}}"]).is_none() {
+            return;
+        }
+        let name = format!("protrus-pg-rotate-{}", std::process::id());
+        let Some(container_id) = docker(&[
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            &name,
+            "-e",
+            "POSTGRES_PASSWORD=protrus-test-admin",
+            "-p",
+            "127.0.0.1::5432",
+            "postgres:16-alpine",
+        ]) else {
+            return;
+        };
+        let _container = PostgresContainer(container_id);
+        let Some(port) = docker(&[
+            "inspect",
+            "--format",
+            "{{(index (index .NetworkSettings.Ports \"5432/tcp\") 0).HostPort}}",
+            &name,
+        ]) else {
+            return;
+        };
+        let provisioner = Arc::new(
+            PostgresDbScopeProvisioner::new(
+                format!("postgres://127.0.0.1:{port}/postgres"),
+                "postgres".into(),
+                "protrus-test-admin".into(),
+            )
+            .unwrap(),
+        );
+        let mut registry = protrus_config::ConfigRegistry::protean();
+        provisioner.bind_admin_keys(&mut registry).unwrap();
+        let service = protrus_config::ConfigService::new(registry);
+        let mut last_error = String::new();
+        (0..30)
+            .find_map(|_| match provisioner.provision("rotate-ready") {
+                Ok(credentials) => Some(credentials),
+                Err(error) => {
+                    last_error = error;
+                    thread::sleep(Duration::from_millis(300));
+                    None
+                }
+            })
+            .unwrap_or_else(|| panic!("PostgreSQL did not provision scope: {last_error}"));
+
+        let set = |patch: serde_json::Value| {
+            assert!(service.apply(&serde_json::from_value(patch).unwrap(), "test").applied);
+        };
+        set(serde_json::json!({"worker.db.admin-password": "wrong-admin-password"}));
+        let error = provisioner.provision("rotate-scope").unwrap_err();
+        assert!(!error.contains("wrong-admin-password"), "{error}");
+
+        set(serde_json::json!({
+            "worker.db.admin-password": "protrus-test-admin",
+            "worker.db.admin-url": format!("postgres://localhost:{port}/postgres")
+        }));
+        let credentials = provisioner.provision("rotate-scope").unwrap();
+        // The scope reports the URL its login was created on.
+        assert_eq!(credentials.url, format!("postgres://localhost:{port}/postgres"));
+        provisioner.destroy("rotate-scope").unwrap();
+        provisioner.destroy("rotate-ready").unwrap();
     }
 
     #[test]

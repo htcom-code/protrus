@@ -866,6 +866,17 @@ fn run(manifest: &str) {
                     let _ = host.0.wait();
                     (host, address) = spawn_host(&config_path);
                     Observed::default()
+                } else if action["stop_host"].as_bool() == Some(true) {
+                    // A graceful stop (SIGTERM): the host runs its shutdown hooks before exiting.
+                    let pid = host.0.id().to_string();
+                    let status = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+                    assert!(status.success(), "kill -TERM {pid}");
+                    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                    while host.0.try_wait().unwrap().is_none() {
+                        assert!(std::time::Instant::now() < deadline, "host did not stop on SIGTERM");
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                    Observed::default()
                 } else if let Some(module) = action["kill_worker"].as_str() {
                     kill_worker(&sockets, module);
                     Observed::default()

@@ -2008,6 +2008,28 @@ impl DockerOciDeployment {
 }
 
 impl DockerOciControlPlane {
+    /// Protean `ContainerWorkerIsolation.shutdown`: on host shutdown, fence every pair as
+    /// retiring so its exit is not taken for a crash, then remove each worker+gateway pair.
+    /// Stop the pair-watch scheduler first. Reports a `protrus_oci_shutdown` event on stderr.
+    pub fn shutdown_pairs(&self) -> usize {
+        for container in self.factory.containers() {
+            let _ = self.watches.mark_retiring(&container.runtime_id);
+        }
+        let (retired, failed) = self.factory.retire_all();
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "event": "protrus_oci_shutdown",
+                "pairs": retired.len(),
+                "failed": failed
+                    .iter()
+                    .map(|(runtime_id, error)| serde_json::json!({"runtime_id": runtime_id, "error": error}))
+                    .collect::<Vec<_>>(),
+            })
+        );
+        retired.len()
+    }
+
     fn fence(&self, module_id: &ModuleId) -> Result<Option<RetiringPair>, String> {
         let Some(record) = self
             .service
@@ -2260,6 +2282,37 @@ impl<E: OciEngine + Clone, R: OciLaunchResolver> OciRuntimeFactory<E, R> {
         if let Ok(mut listing) = self.listing.lock() {
             listing.remove(&RuntimeKey::from_record(record));
         }
+    }
+
+    /// Every pair this factory currently holds, worker and gateway identity together.
+    pub fn containers(&self) -> Vec<OciContainer> {
+        self.runtimes
+            .lock()
+            .map(|runtimes| runtimes.values().map(|runtime| runtime.container().clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Protean's `ContainerWorkerIsolation.shutdown` retire: forgets every pair and removes
+    /// its containers without a drain, as `docker rm -f` does there. Returns the pairs it
+    /// removed; a pair whose removal failed is reported by runtime id in the error list.
+    pub fn retire_all(&self) -> (Vec<OciContainer>, Vec<(String, String)>) {
+        let runtimes = match self.runtimes.lock() {
+            Ok(mut runtimes) => std::mem::take(&mut *runtimes),
+            Err(_) => return (Vec::new(), vec![("*".into(), "runtime factory lock poisoned".into())]),
+        };
+        if let Ok(mut listing) = self.listing.lock() {
+            listing.clear();
+        }
+        let mut retired = Vec::new();
+        let mut failed = Vec::new();
+        for runtime in runtimes.into_values() {
+            let container = runtime.container().clone();
+            match self.engine.stop(&container) {
+                Ok(()) => retired.push(container),
+                Err(error) => failed.push((container.runtime_id.clone(), error.to_string())),
+            }
+        }
+        (retired, failed)
     }
 
     fn runtime_error(phase: &'static str, error: impl ToString) -> RuntimeError {

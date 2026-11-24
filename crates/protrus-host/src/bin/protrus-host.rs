@@ -197,7 +197,8 @@ async fn serve_oci(
     }
     let traces = protrus_host::trace_surface(&mut registry, trace_store, control.clone())?;
     let metrics = Arc::new(PairWatchMetrics::default());
-    let _scheduler = OciPairWatchScheduler::start(
+    let shutdown_control = control.clone();
+    let scheduler = OciPairWatchScheduler::start(
         watches,
         auto_restart,
         watch_interval,
@@ -232,7 +233,11 @@ async fn serve_oci(
         identity,
     );
     let application = protrus_web::with_admin_rest(application, admin_enabled);
-    serve(application, listen_address, mcp).await
+    let served = serve(application, listen_address, mcp).await;
+    // Containers are detached and outlive the host; retire them as Protean's shutdown hook does.
+    drop(scheduler);
+    shutdown_control.shutdown_pairs();
+    served
 }
 
 async fn serve_async_wasm(

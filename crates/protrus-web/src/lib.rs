@@ -3788,7 +3788,7 @@ async fn deploy_from_manifest(
     principal: Option<axum::Extension<AuthenticatedPrincipal>>,
     body: String,
 ) -> Result<(StatusCode, HeaderMap, Json<ModuleStatus>), RestProblem> {
-    let input = serde_yaml::from_str::<DeployInput>(&body).map_err(|error| {
+    let input = serde_norway::from_str::<DeployInput>(&body).map_err(|error| {
         RestProblem::invalid_argument(error.to_string())
     })?;
     deploy(State(state), principal, Json(input)).await
@@ -5060,7 +5060,7 @@ mod tests {
             routes: vec![],
             signed_artifact: None,
         };
-        let yaml = serde_yaml::to_string(&input).unwrap();
+        let yaml = serde_norway::to_string(&input).unwrap();
         let (status, headers, Json(module)) =
             deploy_from_manifest(State(WebState::new(source)), None, yaml)
                 .await
@@ -5086,7 +5086,7 @@ mod tests {
             .oneshot(
                 Request::post("/platform/modules/from-manifest")
                     .header("content-type", "application/yaml")
-                    .body(Body::from(serde_yaml::to_string(&input).unwrap()))
+                    .body(Body::from(serde_norway::to_string(&input).unwrap()))
                     .unwrap(),
             )
             .await

@@ -20,7 +20,7 @@ protrus-runtime-wasm = { path = "../protrus-runtime-wasm" }
 protrus-runtime-worker = { path = "../protrus-runtime-worker" }
 serde.workspace = true
 serde_json.workspace = true
-serde_yaml = "0.9"
+serde_norway = "0.9.42"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 jsonschema = { version = "0.60.2", default-features = false }
 uuid = { version = "1", features = ["v4"] }

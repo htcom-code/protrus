@@ -183,8 +183,14 @@ startup from `<store>/blobs`, which an OCI container gets as a read-only mount
 at the same path, and a lib change relaunches the module's worker under the
 new revision.
 
-The scope tools and `/platform/scopes` manage DB scopes when the bootstrap
-has `database_provisioning` (Protrus's auto-provision; design 29). The REST
+The scope tools and `/platform/scopes` manage DB scopes when the host
+auto-provisions: the bootstrap has `database_provisioning` and
+`worker.db.auto-provision` is not `false` (unset follows the section; `true`
+without the section fails to start). The admin connection is the
+`worker.db.admin-url`, `admin-username` and `admin-password` keys, seeded
+from the section's `database_url`, `admin_user` and `admin_password_file`;
+rotate it with `config.set` and the next provision, detach or destroy uses
+the new values (an empty password key falls back to the file). The REST
 routes are mounted only then; the tools are always listed and answer
 `STATE_CONFLICT` without it. Known scopes are the seed `worker.db.scopes`
 (a live key, set in the bootstrap `config` map; empty means `default`) plus

@@ -1727,7 +1727,7 @@ fn signed_worker_postgres_scope_routes_and_reuses_data_after_host_restart() {
         database_provisioning: Some(DatabaseProvisioningBootstrapConfig {
             database_url: database_url.clone(),
             admin_user: "postgres".into(),
-            admin_password_file: password_file,
+            admin_password_file: Some(password_file),
             secret_directory: directory.0.join("scope-secrets"),
             container_db_host: "host.docker.internal".into(),
         }),
@@ -2269,7 +2269,7 @@ fn oci_fixture(with_postgres: bool) -> OciFixture {
             DatabaseProvisioningBootstrapConfig {
                 database_url,
                 admin_user: "postgres".into(),
-                admin_password_file: password_file,
+                admin_password_file: Some(password_file),
                 secret_directory: directory.0.join("scope-secrets"),
                 container_db_host: "pg".into(),
             }

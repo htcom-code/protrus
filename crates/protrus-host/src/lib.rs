@@ -1114,7 +1114,7 @@ impl DockerOciDeployment {
             "module.request-timeout-ms",
             runtime_config::worker_request_timeout_cell(self.worker_proxy.clone()),
         )?;
-        bind_scope_seed(self.database_credentials.as_ref(), registry)
+        bind_database_keys(self.database_credentials.as_ref(), registry)
     }
     /// Registers an already-activated pair for crash recovery. Intentional
     /// drain must call `mark_pair_retiring` before the deployment service
@@ -1170,12 +1170,17 @@ pub struct WorkerProcessBootstrapConfig {
     pub identity: Option<HostIdentityBootstrapConfig>,
 }
 
-/// Seed scopes are the `worker.db.scopes` key, not a field here (design 29).
+/// Seed scopes are the `worker.db.scopes` key, not a field here (design 29). The admin URL,
+/// user and password may come from the `worker.db.admin-*` keys instead of these fields; a
+/// key and a field that are both set must agree, and the password key wins over the file.
 #[derive(Clone, Debug, Deserialize)]
 pub struct DatabaseProvisioningBootstrapConfig {
+    #[serde(default)]
     pub database_url: String,
+    #[serde(default)]
     pub admin_user: String,
-    pub admin_password_file: PathBuf,
+    #[serde(default)]
+    pub admin_password_file: Option<PathBuf>,
     pub secret_directory: PathBuf,
     #[serde(default = "default_container_db_host")]
     pub container_db_host: String,
@@ -1269,26 +1274,105 @@ fn bind_spawn_settings(
 fn validate_database_provisioning(
     database: &DatabaseProvisioningBootstrapConfig,
 ) -> Result<(), String> {
-    if !database.admin_password_file.is_absolute() || !database.secret_directory.is_absolute() {
+    let password_file = database.admin_password_file.as_deref();
+    if !database.secret_directory.is_absolute()
+        || password_file.is_some_and(|path| !path.is_absolute())
+    {
         return Err("database provisioning paths must be absolute".into());
     }
-    if !database.admin_password_file.is_file() {
+    if password_file.is_some_and(|path| !path.is_file()) {
         return Err("database admin password file is missing".into());
-    }
-    if database.database_url.is_empty() || database.admin_user.is_empty() {
-        return Err("database provisioning URL and admin user are required".into());
     }
     Ok(())
 }
 
-/// `worker.db.scopes` seeds the scope registry when the host auto-provisions; without
-/// provisioning there is no registry and the key stays `pending`.
-fn bind_scope_seed(
+/// Protean's `worker.db.auto-provision` (RESTART_CONDITIONAL) decides at startup whether scope
+/// provisioning exists. Left unset, the bootstrap `database_provisioning` section decides, as
+/// it did before the key was read. Set to true, the section is still required: it carries the
+/// secret directory the scope credentials are written to, which has no Protean key.
+fn provisioning_section<'a>(
+    database: Option<&'a DatabaseProvisioningBootstrapConfig>,
+    initial: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<&'a DatabaseProvisioningBootstrapConfig>, String> {
+    let configured = ["worker.db.auto-provision", "protean.worker.db.auto-provision"]
+        .iter()
+        .find_map(|key| initial.get(*key))
+        .and_then(serde_json::Value::as_bool);
+    match (configured, database) {
+        (Some(false), _) => Ok(None),
+        (Some(true), None) => Err(
+            "worker.db.auto-provision is true but the bootstrap has no database_provisioning \
+             section (its secret_directory is required)"
+                .into(),
+        ),
+        (_, database) => Ok(database),
+    }
+}
+
+/// The admin settings provisioning starts with: each `worker.db.admin-*` key, or the
+/// matching bootstrap field when the key is empty.
+fn resolve_admin_settings(
+    database: &DatabaseProvisioningBootstrapConfig,
+    initial: &serde_json::Map<String, serde_json::Value>,
+) -> Result<db_scope::AdminSettings, String> {
+    let registry = config_registry(initial)?;
+    let key = |name: &str| {
+        registry
+            .get(name)
+            .and_then(|entry| entry.value().as_str().map(str::to_owned))
+            .unwrap_or_default()
+    };
+    let pick = |key_name: &str, field_name: &str, field: &str| {
+        let configured = key(key_name);
+        if configured.is_empty() || configured == field {
+            Ok(if configured.is_empty() { field.to_owned() } else { configured })
+        } else if field.is_empty() {
+            Ok(configured)
+        } else {
+            Err(format!(
+                "{key_name} conflicts with bootstrap database_provisioning.{field_name}"
+            ))
+        }
+    };
+    let settings = db_scope::AdminSettings {
+        url: pick("worker.db.admin-url", "database_url", &database.database_url)?,
+        username: pick("worker.db.admin-username", "admin_user", &database.admin_user)?,
+        password: key("worker.db.admin-password"),
+    };
+    if settings.url.is_empty() || settings.username.is_empty() {
+        return Err(
+            "database provisioning needs worker.db.admin-url and worker.db.admin-username \
+             (or database_provisioning.database_url and admin_user)"
+                .into(),
+        );
+    }
+    if settings.password.is_empty() && database.admin_password_file.is_none() {
+        return Err(
+            "database provisioning needs worker.db.admin-password or \
+             database_provisioning.admin_password_file"
+                .into(),
+        );
+    }
+    Ok(settings)
+}
+
+/// Binds the provisioning keys when the host auto-provisions: `worker.db.scopes` seeds the
+/// scope registry and `worker.db.admin-*` reach the provisioner. Without provisioning there
+/// is no consumer and those keys stay `pending`. `worker.db.auto-provision` reports what the
+/// host decided at startup.
+fn bind_database_keys(
     credentials: Option<&Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>,
     registry: &mut protrus_config::ConfigRegistry,
 ) -> Result<(), String> {
+    registry.initialize(
+        "worker.db.auto-provision",
+        &serde_json::json!(credentials.is_some()),
+    )?;
     match credentials {
-        Some(credentials) => credentials.registry().bind_seed(registry),
+        Some(credentials) => {
+            credentials.registry().bind_seed(registry)?;
+            credentials.provisioner().bind_admin_keys(registry)
+        }
         None => Ok(()),
     }
 }
@@ -1312,15 +1396,12 @@ fn build_db_scope_credentials(
     state_root: &std::path::Path,
     initial: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<Option<Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>, String> {
-    database
+    provisioning_section(database, initial)?
         .map(|database| {
             validate_database_provisioning(database)?;
-            let password = std::fs::read_to_string(&database.admin_password_file)
-                .map_err(|error| error.to_string())?;
-            let provisioner = Arc::new(PostgresDbScopeProvisioner::new(
-                database.database_url.clone(),
-                database.admin_user.clone(),
-                password.trim_end_matches(['\r', '\n']).to_owned(),
+            let provisioner = Arc::new(PostgresDbScopeProvisioner::with_password_file(
+                resolve_admin_settings(database, initial)?,
+                database.admin_password_file.clone(),
             )?);
             // The seed starts from the bootstrap's `worker.db.scopes` and follows the key once
             // the deployment binds its config.
@@ -1620,7 +1701,7 @@ impl WorkerProcessDeployment {
             "module.request-timeout-ms",
             runtime_config::worker_request_timeout_cell(self.worker_proxy.clone()),
         )?;
-        bind_scope_seed(self.database_credentials.as_ref(), registry)
+        bind_database_keys(self.database_credentials.as_ref(), registry)
     }
 
     /// Protean `WorkerProcessIsolation.shutdown`: stops every worker when the host shuts down,
@@ -3404,6 +3485,146 @@ mod tests {
         let mut registry = config_registry(&initial).unwrap();
         bind_spawn_settings(&defaulted, &mut registry).unwrap();
         assert_eq!(defaulted.values().container_db_host, "db");
+    }
+
+    fn provisioning_root(label: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "protrus-db-keys-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn provisioning_section_at(root: &std::path::Path) -> DatabaseProvisioningBootstrapConfig {
+        let password_file = root.join("admin-password");
+        std::fs::write(&password_file, "from-file\n").unwrap();
+        DatabaseProvisioningBootstrapConfig {
+            database_url: "postgres://db.internal:5432/postgres".into(),
+            admin_user: "provisioner".into(),
+            admin_password_file: Some(password_file),
+            secret_directory: root.join("secrets"),
+            container_db_host: default_container_db_host(),
+        }
+    }
+
+    fn config_map(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn db_admin_keys_seed_from_the_bootstrap_and_apply_to_the_next_provision() {
+        let root = provisioning_root("live");
+        let database = provisioning_section_at(&root);
+        let initial = serde_json::Map::new();
+        let credentials = build_db_scope_credentials(Some(&database), &root, &initial)
+            .unwrap()
+            .unwrap();
+        let mut registry = config_registry(&initial).unwrap();
+        bind_database_keys(Some(&credentials), &mut registry).unwrap();
+
+        let url = registry.get("worker.db.admin-url").unwrap();
+        assert_eq!(url.value(), serde_json::json!("postgres://db.internal:5432/postgres"));
+        assert!(url.live_applicable());
+        assert_eq!(
+            registry.get("worker.db.admin-username").unwrap().value(),
+            serde_json::json!("provisioner")
+        );
+        // An empty password key means the bootstrap file supplies it.
+        assert_eq!(registry.get("worker.db.admin-password").unwrap().value(), serde_json::json!(""));
+        assert_eq!(registry.get("worker.db.auto-provision").unwrap().value(), serde_json::json!(true));
+
+        let service = protrus_config::ConfigService::new(registry);
+        let result = service.apply(
+            &config_map(serde_json::json!({
+                "worker.db.admin-url": "postgres://rotated.internal:5432/postgres",
+                "worker.db.admin-username": "rotated",
+                "worker.db.admin-password": "rotated-secret"
+            })),
+            "test",
+        );
+        assert!(result.applied);
+        assert!(result
+            .outcomes
+            .iter()
+            .all(|outcome| outcome.outcome == protrus_config::Outcome::AppliedFuture));
+        assert_eq!(
+            credentials.provisioner().settings(),
+            db_scope::AdminSettings {
+                url: "postgres://rotated.internal:5432/postgres".into(),
+                username: "rotated".into(),
+                password: "rotated-secret".into(),
+            }
+        );
+        assert_eq!(
+            service.get("worker.db.admin-password").unwrap().value,
+            serde_json::json!("***")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn db_admin_keys_can_replace_the_bootstrap_fields_and_must_agree_with_them() {
+        let root = provisioning_root("keys");
+        let mut database = provisioning_section_at(&root);
+        database.database_url.clear();
+        database.admin_user.clear();
+        database.admin_password_file = None;
+        let initial = config_map(serde_json::json!({
+            "worker.db.admin-url": "postgres://from-key:5432/postgres",
+            "worker.db.admin-username": "key-user",
+            "worker.db.admin-password": "key-secret"
+        }));
+        let credentials = build_db_scope_credentials(Some(&database), &root, &initial)
+            .unwrap()
+            .unwrap();
+        assert_eq!(credentials.provisioner().settings().url, "postgres://from-key:5432/postgres");
+        assert_eq!(credentials.provisioner().settings().password, "key-secret");
+        let mut registry = config_registry(&initial).unwrap();
+        bind_database_keys(Some(&credentials), &mut registry).unwrap();
+
+        let without_password = config_map(serde_json::json!({
+            "worker.db.admin-url": "postgres://from-key:5432/postgres",
+            "worker.db.admin-username": "key-user"
+        }));
+        let error = build_db_scope_credentials(Some(&database), &root, &without_password)
+            .err()
+            .unwrap();
+        assert!(error.contains("worker.db.admin-password"), "{error}");
+
+        let bootstrap = provisioning_section_at(&root);
+        let conflicting = config_map(serde_json::json!({"worker.db.admin-url": "postgres://other:5432/postgres"}));
+        let error = build_db_scope_credentials(Some(&bootstrap), &root, &conflicting)
+            .err()
+            .unwrap();
+        assert!(error.contains("conflicts with bootstrap database_provisioning.database_url"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn auto_provision_turns_scope_provisioning_on_or_off_at_startup() {
+        let root = provisioning_root("auto");
+        let database = provisioning_section_at(&root);
+
+        let off = config_map(serde_json::json!({"worker.db.auto-provision": false}));
+        assert!(build_db_scope_credentials(Some(&database), &root, &off).unwrap().is_none());
+        let mut registry = config_registry(&off).unwrap();
+        bind_database_keys(None, &mut registry).unwrap();
+        assert_eq!(registry.get("worker.db.auto-provision").unwrap().value(), serde_json::json!(false));
+        assert!(!registry.get("worker.db.admin-url").unwrap().live_applicable());
+
+        let on = config_map(serde_json::json!({"worker.db.auto-provision": true}));
+        assert!(build_db_scope_credentials(Some(&database), &root, &on).unwrap().is_some());
+        let error = build_db_scope_credentials(None, &root, &on).err().unwrap();
+        assert!(error.contains("no database_provisioning"), "{error}");
+
+        // Unset, the bootstrap section decides, as before the key was read.
+        let unset = serde_json::Map::new();
+        assert!(build_db_scope_credentials(Some(&database), &root, &unset).unwrap().is_some());
+        assert!(build_db_scope_credentials(None, &root, &unset).unwrap().is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

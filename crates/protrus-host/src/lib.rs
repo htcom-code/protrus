@@ -1066,7 +1066,7 @@ pub struct DockerOciBootstrap {
     trust: Arc<protrus_gate::TrustStore>,
     allowed_capabilities: BTreeSet<String>,
     gate_switches: Arc<GateSwitches>,
-    /// This host serves `container` only; a manifest naming another mode is refused.
+    /// This host serves `in-process` and `container`.
     modes: Arc<protrus_core::IsolationModes>,
     isolation_mode_configured: bool,
 }
@@ -1139,8 +1139,9 @@ impl DockerOciBootstrap {
             database_credentials,
             shared_libs: None,
         };
+        // Protean's strategies on this host: `in-process` and `container`, `container` by default.
         let (modes, isolation_mode_configured) = host_isolation_modes(
-            &[protrus_runtime_oci::CONTAINER_MODE],
+            &[protrus_core::IN_PROCESS_MODE, protrus_runtime_oci::CONTAINER_MODE],
             protrus_runtime_oci::CONTAINER_MODE,
             &config.config,
         )?;
@@ -1184,16 +1185,40 @@ impl DockerOciBootstrap {
             )),
             Arc::new(CapabilityPolicyGate::new(self.allowed_capabilities).following(gate_switches.clone())),
         ]);
+        // In-process modules run in this process next to the container pairs (design 30 D10).
+        let invocations = Arc::new(AsyncComponentInvocationRegistry::default());
+        let traces = Arc::new(TraceStore::new(1));
+        let in_process = Arc::new(InProcessActivation {
+            modes: self.modes.clone(),
+            inner: AsyncWasmActivation {
+                invocations: invocations.clone(),
+                traces: traces.clone(),
+                limits: HttpLimits::default(),
+                module_scopes: BTreeMap::new(),
+                executor: None,
+                stream_bridges: AsyncStreamBridgeRegistry::default(),
+                shared_libs: shared_libs.clone(),
+                artifacts: self.artifacts.clone(),
+            },
+        });
+        let auto_provision = database_credentials.is_some();
         let service = DeploymentService::new_with_dependencies_and_artifacts(
             self.module_store,
-            factory.clone(),
+            ModeRoutedBackend {
+                modes: self.modes.clone(),
+                out_of_process: factory.clone(),
+            },
             router.clone(),
             gates,
             Arc::new(DependencyRegistry::default()),
             self.artifacts,
         )
         .with_isolation_modes(self.modes.clone())
-        .with_candidate_probe(Arc::new(protrus_web::DispatchCandidateProbe::for_workers(
+        .with_auto_provision(Arc::new(move || auto_provision))
+        .with_data_plane_activation(in_process)
+        .with_libraries()
+        .with_candidate_probe(Arc::new(protrus_web::DispatchCandidateProbe::for_mixed(
+            invocations.clone(),
             worker_proxy.clone(),
         )));
         let service = Arc::new(match &shared_libs {
@@ -1205,6 +1230,8 @@ impl DockerOciBootstrap {
             collect_shared_lib_garbage(&service, store);
         }
         DockerOciDeployment {
+            invocations,
+            traces,
             modes: self.modes,
             isolation_mode_configured: self.isolation_mode_configured,
             gate_switches,
@@ -1221,13 +1248,20 @@ impl DockerOciBootstrap {
 
 /// Fully wired private deployment composition. It exposes the exact objects a
 /// web host needs, but does not create a second lifecycle API or HTTP route.
+/// The production OCI factory.
+pub type OciFactory = OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>;
+/// The OCI host's deployment service: `in-process` modules in this process, `container`
+/// modules in their worker+gateway pair (design 30 D10).
+pub type OciService = DeploymentService<HostModuleStore, ModeRoutedBackend<Arc<OciFactory>>>;
+
 pub struct DockerOciDeployment {
     pub service: Arc<
-        DeploymentService<
-            HostModuleStore,
-            Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
-        >,
+        OciService,
     >,
+    /// The in-process data plane for modules routed to `in-process`.
+    pub invocations: Arc<AsyncComponentInvocationRegistry>,
+    /// Where in-process invocations record their requests; the host's trace surface reads it.
+    pub traces: Arc<TraceStore>,
     pub factory: Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
     pub engine: DockerCliEngine,
     pub router: Arc<RouteRegistry>,
@@ -1235,7 +1269,8 @@ pub struct DockerOciDeployment {
     pub database_credentials: Option<Arc<DbScopeCredentialLifecycle<PostgresDbScopeProvisioner>>>,
     gate_switches: Arc<GateSwitches>,
     trust_stores: Vec<Arc<protrus_gate::TrustStore>>,
-    modes: Arc<protrus_core::IsolationModes>,
+    /// The modes this host serves and each module's routed mode (`isolation.mode`).
+    pub modes: Arc<protrus_core::IsolationModes>,
     isolation_mode_configured: bool,
 }
 
@@ -1782,57 +1817,60 @@ impl WorkerProcessResolver for VerifiedWorkerLaunchPolicy {
 type ProcessWorkerFactory = WorkerProcessRuntimeFactory<VerifiedWorkerLaunchPolicy>;
 type ProcessWorkerService = DeploymentService<HostModuleStore, ModeRoutedWorkerBackend>;
 
-/// The worker host's isolation strategies (Protean's `strategies` map): a module routed to
-/// `in-process` runs in this process through the async component data plane, every other module
-/// in its own worker process.
+/// A host's isolation strategies (Protean's `strategies` map): a module routed to `in-process`
+/// runs in this process through the async component data plane, every other module on the
+/// out-of-process backend (worker processes, or OCI pairs).
 #[derive(Clone)]
-pub struct ModeRoutedWorkerBackend {
+pub struct ModeRoutedBackend<B> {
     modes: Arc<protrus_core::IsolationModes>,
-    worker: Arc<ProcessWorkerFactory>,
+    out_of_process: B,
 }
 
-impl ModeRoutedWorkerBackend {
+/// The worker host's backend: `in-process` and `worker`.
+pub type ModeRoutedWorkerBackend = ModeRoutedBackend<Arc<ProcessWorkerFactory>>;
+
+impl<B> ModeRoutedBackend<B> {
     fn in_process(&self, record: &ModuleRecord) -> bool {
         self.modes.mode_of(&record.module_id).as_deref() == Some(protrus_core::IN_PROCESS_MODE)
     }
 }
 
-impl RuntimeBackend for ModeRoutedWorkerBackend {
+impl<B: RuntimeBackend> RuntimeBackend for ModeRoutedBackend<B> {
     fn prepare(&self, record: &ModuleRecord) -> Result<(), RuntimeError> {
         if self.in_process(record) {
             return Ok(());
         }
-        self.worker.prepare(record)
+        self.out_of_process.prepare(record)
     }
     fn verify(&self, record: &ModuleRecord) -> Result<(), RuntimeError> {
         if self.in_process(record) {
             return Ok(());
         }
-        self.worker.verify(record)
+        self.out_of_process.verify(record)
     }
     fn activate(&self, record: &ModuleRecord) -> Result<(), RuntimeError> {
         if self.in_process(record) {
             return Ok(());
         }
-        self.worker.activate(record)
+        self.out_of_process.activate(record)
     }
     fn drain_and_stop(&self, record: &ModuleRecord) -> Result<(), RuntimeError> {
         if self.in_process(record) {
             return Ok(());
         }
-        self.worker.drain_and_stop(record)
+        self.out_of_process.drain_and_stop(record)
     }
     fn runtime_id(&self, record: &ModuleRecord) -> Option<String> {
         if self.in_process(record) {
             return Some(protrus_core::MAIN_RUNTIME_ID.into());
         }
-        self.worker.runtime_id(record)
+        self.out_of_process.runtime_id(record)
     }
     fn isolation_mode(&self) -> &'static str {
-        protrus_runtime_worker::WORKER_MODE
+        self.out_of_process.isolation_mode()
     }
     fn runtimes(&self) -> Vec<protrus_core::RuntimeInfo> {
-        self.worker.runtimes()
+        self.out_of_process.runtimes()
     }
 }
 
@@ -2123,9 +2161,9 @@ impl WorkerProcessDeployment {
         ]);
         let service = DeploymentService::new_with_dependencies_and_artifacts(
             module_store::ModuleStoreSettings::resolve(&config.state_root, &config.config, config.module_store_url.as_deref())?.open()?,
-            ModeRoutedWorkerBackend {
+            ModeRoutedBackend {
                 modes: modes.clone(),
-                worker: factory.clone(),
+                out_of_process: factory.clone(),
             },
             router.clone(),
             gates,
@@ -2305,11 +2343,9 @@ fn clear_stale_worker_socket(path: &std::path::Path) -> Result<(), String> {
 /// with watcher retirement fencing and registration.
 pub struct DockerOciControlPlane {
     service: Arc<
-        DeploymentService<
-            HostModuleStore,
-            Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
-        >,
+        OciService,
     >,
+    modes: Arc<protrus_core::IsolationModes>,
     factory: Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
     engine: DockerCliEngine,
     watches: Arc<OciPairWatchRegistry>,
@@ -2325,6 +2361,7 @@ impl DockerOciDeployment {
     pub fn control_plane(self, watches: Arc<OciPairWatchRegistry>) -> DockerOciControlPlane {
         DockerOciControlPlane {
             service: self.service,
+            modes: self.modes,
             factory: self.factory,
             engine: self.engine,
             watches,
@@ -2363,7 +2400,8 @@ impl DockerOciControlPlane {
         else {
             return Ok(None);
         };
-        if record.observed_state != protrus_core::ObservedState::Active {
+        if record.observed_state != protrus_core::ObservedState::Active || !self.in_container(&record)
+        {
             return Ok(None);
         }
         let container = self.factory.container(&record)?;
@@ -2372,6 +2410,11 @@ impl DockerOciControlPlane {
             runtime_id: container.runtime_id,
             revision: record.revision,
         }))
+    }
+
+    /// Whether `record` runs in a container pair; an in-process module has no pair to watch.
+    fn in_container(&self, record: &ModuleRecord) -> bool {
+        self.modes.mode_of(&record.module_id).as_deref() != Some(protrus_core::IN_PROCESS_MODE)
     }
 
     fn restore(&self, retiring: Option<&RetiringPair>) {
@@ -2388,7 +2431,7 @@ impl DockerOciControlPlane {
             }
             self.watches.remove(&retiring.runtime_id)?;
         }
-        if record.observed_state == protrus_core::ObservedState::Active {
+        if record.observed_state == protrus_core::ObservedState::Active && self.in_container(record) {
             let container = self.factory.container(record)?;
             let watcher = RegisteredOciFactoryWatch::new(
                 container.clone(),
@@ -2406,10 +2449,7 @@ impl DockerOciControlPlane {
     pub fn service(
         &self,
     ) -> &Arc<
-        DeploymentService<
-            HostModuleStore,
-            Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
-        >,
+        OciService,
     > {
         &self.service
     }
@@ -2810,27 +2850,29 @@ where
 /// dead pair's local lifecycle and proxy state, then asks the deployment owner
 /// to bring that module back from its persisted signed record. The watcher
 /// never launches a replacement directly.
-pub struct ReapingDeploymentReconcileTrigger<S, E, R>
+pub struct ReapingDeploymentReconcileTrigger<S, E, R, B = Arc<OciRuntimeFactory<E, R>>>
 where
     S: ModuleStore,
     E: OciEngine + Clone,
     R: OciLaunchResolver,
+    B: RuntimeBackend,
 {
     record: ModuleRecord,
     factory: Arc<OciRuntimeFactory<E, R>>,
-    service: Arc<DeploymentService<S, Arc<OciRuntimeFactory<E, R>>>>,
+    service: Arc<DeploymentService<S, B>>,
 }
 
-impl<S, E, R> ReapingDeploymentReconcileTrigger<S, E, R>
+impl<S, E, R, B> ReapingDeploymentReconcileTrigger<S, E, R, B>
 where
     S: ModuleStore,
     E: OciEngine + Clone,
     R: OciLaunchResolver,
+    B: RuntimeBackend,
 {
     pub fn new(
         record: ModuleRecord,
         factory: Arc<OciRuntimeFactory<E, R>>,
-        service: Arc<DeploymentService<S, Arc<OciRuntimeFactory<E, R>>>>,
+        service: Arc<DeploymentService<S, B>>,
     ) -> Self {
         Self {
             record,
@@ -2840,11 +2882,12 @@ where
     }
 }
 
-impl<S, E, R> StoredReconcileTrigger for ReapingDeploymentReconcileTrigger<S, E, R>
+impl<S, E, R, B> StoredReconcileTrigger for ReapingDeploymentReconcileTrigger<S, E, R, B>
 where
     S: ModuleStore,
     E: OciEngine + Clone,
     R: OciLaunchResolver,
+    B: RuntimeBackend,
 {
     /// Brings back only the crashed module from its persisted signed record. Reconciling every
     /// stored record here would prepare the live pairs of the other modules again, which fails
@@ -2862,17 +2905,18 @@ where
 
 /// Constructs a crash watcher with factory reaping. Keep the returned watcher
 /// in `OciPairWatchRegistry` immediately after successful activation.
-pub fn watch_oci_factory_pair<S, E, R>(
+pub fn watch_oci_factory_pair<S, E, R, B>(
     engine: E,
     container: OciContainer,
     record: ModuleRecord,
     factory: Arc<OciRuntimeFactory<E, R>>,
-    service: Arc<DeploymentService<S, Arc<OciRuntimeFactory<E, R>>>>,
-) -> OciCrashWatcher<E, ReapingDeploymentReconcileTrigger<S, E, R>>
+    service: Arc<DeploymentService<S, B>>,
+) -> OciCrashWatcher<E, ReapingDeploymentReconcileTrigger<S, E, R, B>>
 where
     S: ModuleStore,
     E: OciEngine + Clone,
     R: OciLaunchResolver,
+    B: RuntimeBackend,
 {
     OciCrashWatcher::new(
         engine,
@@ -2884,19 +2928,20 @@ where
 /// Registry-aware production watcher. A successful stored reconciliation has
 /// created a replacement pair through the deployment owner; this wrapper
 /// swaps the consumed one-shot watcher for that replacement identity.
+type OciServiceReconcileTrigger = ReapingDeploymentReconcileTrigger<
+    HostModuleStore,
+    DockerCliEngine,
+    VerifiedOciLaunchPolicy,
+    ModeRoutedBackend<Arc<OciFactory>>,
+>;
+
 struct RegisteredOciFactoryWatch {
-    inner: OciCrashWatcher<
-        DockerCliEngine,
-        ReapingDeploymentReconcileTrigger<HostModuleStore, DockerCliEngine, VerifiedOciLaunchPolicy>,
-    >,
+    inner: OciCrashWatcher<DockerCliEngine, OciServiceReconcileTrigger>,
     runtime_id: String,
     record: ModuleRecord,
     factory: Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
     service: Arc<
-        DeploymentService<
-            HostModuleStore,
-            Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
-        >,
+        OciService,
     >,
     engine: DockerCliEngine,
     registry: Arc<OciPairWatchRegistry>,
@@ -2908,10 +2953,7 @@ impl RegisteredOciFactoryWatch {
         record: ModuleRecord,
         factory: Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
         service: Arc<
-            DeploymentService<
-                HostModuleStore,
-                Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
-            >,
+            OciService,
         >,
         engine: DockerCliEngine,
         registry: Arc<OciPairWatchRegistry>,

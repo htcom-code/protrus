@@ -200,17 +200,29 @@ async fn serve_oci(
     registry.bind("worker.container.auto-restart", auto_restart.clone())?;
     let routes = deployment.router.clone();
     let worker_proxy = deployment.worker_proxy.clone();
-    let trace_store = Arc::new(TraceStore::new(1));
+    // Containers report traps through the proxy; in-process modules record into the same store.
+    let trace_store = deployment.traces.clone();
     worker_proxy.record_traps_into(trace_store.traps().clone());
+    let invocations = deployment.invocations.clone();
+    let modes = deployment.modes.clone();
     let watches = Arc::new(OciPairWatchRegistry::default());
     let control = Arc::new(deployment.control_plane(watches.clone()));
-    // Interactive sessions run in the module's container worker (design 17 §5.4).
+    // Interactive sessions run where the module runs: in its container worker (design 17 §5.4),
+    // or in this process for an in-process module (§5.3, design 30 D10).
+    let idle_timeout = session_idle_timeout(&registry)?;
     let relay = protrus_host::worker_debug::WorkerDebugRelay::new(
         worker_proxy.clone(),
         control.clone(),
-        session_idle_timeout(&registry)?,
+        idle_timeout,
     );
-    let debug = Arc::new(debug_surface(&registry, &trace_store).with_sessions(Arc::new(relay)));
+    let in_process_sessions = invocations.debug_sessions().clone();
+    in_process_sessions.set_idle_timeout(idle_timeout);
+    let sessions = protrus_host::worker_debug::ModeRoutedDebugBackend::new(
+        modes,
+        in_process_sessions,
+        Arc::new(relay),
+    );
+    let debug = Arc::new(debug_surface(&registry, &trace_store).with_sessions(Arc::new(sessions)));
     control.reconcile_stored()?;
     // Scope take-down uninstalls through the control plane so each pair is fenced as retiring.
     let scopes = database_credentials
@@ -230,10 +242,11 @@ async fn serve_oci(
     )?;
     let application = with_scopes(
         protrus_web::with_debug_surface(
-            protrus_web::router_with_worker_dispatch_and_mcp(
+            protrus_web::router_with_mixed_dispatch_and_mcp(
                 control,
                 routes,
                 worker_proxy,
+                invocations,
                 mount,
                 authorizer.clone(),
             ),

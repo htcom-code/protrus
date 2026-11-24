@@ -19,7 +19,7 @@
 | in-process isolation | 이식(대체 runtime) | 01, 07 | M2 |
 | worker process isolation | 이식 | 05 | M4 |
 | container isolation/hardening | 이식 | 05, 10 | M4 |
-| per-module isolation mode (`isolation.mode`, `isolationMode`) | 이식 | 30 D10 | manifest `isolation_mode`, 갱신 가드·알 수 없는 mode·in-process scope 거부. worker host는 in-process·worker 혼재(debug session 포함), OCI host 혼재는 후속 |
+| per-module isolation mode (`isolation.mode`, `isolationMode`) | 이식 | 30 D10 | manifest `isolation_mode`, 갱신 가드·알 수 없는 mode·in-process scope 거부. worker host는 in-process·worker, OCI host는 in-process·container 혼재(debug session 포함) |
 | worker pool/supervision/reaper | 이식 | 05 | M4 |
 | worker→host RPC bridge | 대체(기본 왕복) | 07 | P4 private frame/registry; P7 stream ABI |
 | reverse proxy routing | 이식 | 04, 05 | M3/M4 |

@@ -43,7 +43,7 @@
 
 범례
 - **P**: 지금 이식한다. 소비자가 있거나 이 작업에서 만든다.
-- **P\***: 이식하되, 소비자가 아키텍처 단계(혼재 isolation, packing, LIBRARY linking)에서 생긴다.
+- **P\***: 이식하되, 소비자가 아키텍처 단계(LIBRARY linking 등)에서 생긴다.
   그 전까지는 `liveReadPending`이다.
 - **X**: JVM 고유라 구현 불가다. key는 목록에 남긴다. 변경 시도에 대한 응답은 등급에 따른다. LIVE/FUTURE key는
   `REJECTED_INVALID`로 batch를 중단하고, restart 등급 key는 Java와 같이 `REQUIRES_RESTART`를 받는다. 부트스트랩
@@ -77,8 +77,8 @@
 | worker.db.scopes | LIVE | [] | P | `database_provisioning`이 있으면 scope registry의 seed로 bound(빈 목록은 `default`, 설계 29). 옛 부트스트랩 `allowed_scopes`는 기동 오류로 이전을 안내한다(2026-11-01) |
 | isolation.mode | FUTURE | in-process | P | manifest `isolation_mode`가 없는 module의 mode. host 기본값은 topology의 mode(D10) |
 | module.executor.pool-size | FUTURE | 2 | X (D7) | Java는 module이 주입받는 백그라운드 작업 executor(`ProteanTaskExecutor`)의 크기다. Rust component에는 백그라운드 작업 API가 없다 |
-| worker.modules-per-worker | FUTURE | 128 | P\* | packing |
-| worker.min-warm | FUTURE | 0 | P\* | packing |
+| worker.modules-per-worker | FUTURE | 128 | P | process worker packing(D11) |
+| worker.min-warm | FUTURE | 0 | P | 빈 worker 유지 수. auto-provisioning 중에는 0으로 본다(D11) |
 | worker.jvm-args | FUTURE | [] | X | JVM 인자 |
 | worker.datasource.url | FUTURE | "" | X (D6) | worker 수동 datasource (AP-off). Protrus worker는 서명된 scope로만 DB에 닿는다 |
 | worker.container.image | FUTURE | eclipse-temurin:21-jdk | P (D6) | OCI host에서 bound(`OciSpawnSettings`, 다음 spawn부터). `sha256:` digest만 받는다. 기본값("")이면 bootstrap `worker_image_digest`를 쓴다 |
@@ -225,6 +225,17 @@
   worker 시나리오 S2(혼재·재기동·갱신 가드·알 수 없는 mode)와 S2 debug(in-process·worker 세션 동시), container
   시나리오 S2 mixed(in-process module은 main에서 돌고 container 없음, 세션은 host에서, 갱신 가드), config-reload
   시나리오 S5.
+- **D11 worker packing (2026-11-24, 사용자 위임: Java와 같은 결정).** process worker는 Java처럼 pool로 운영하고 기본값도
+  Java와 같다(`worker.modules-per-worker` 128, `worker.min-warm` 0). 그래서 기본 설정에서 worker module들은 한 worker
+  프로세스를 공유하고 운명도 공유한다(Java 런북 worker S6). 배치·비우기·hot swap·auto-provisioning scope 경계는 설계 05
+  §3.1. non-parity 둘. ① container는 packing하지 않는다. Java는 container도 scope/general pool로 묶지만, Protrus OCI pair는
+  module마다 gateway를 두는 구조라 pair마다 module 하나다(Java `modules-per-worker=1`과 같은 동작). ② Java는 hot swap으로 빈
+  옛 worker를 1초 뒤 kill하지만 Protrus는 옛 revision의 stop이 끝나면 바로 retire한다. 사용자 영향: 이전 build는 module마다
+  worker 하나였다. 이제 기본값에서 한 worker의 crash가 그 worker의 module을 함께 내리고, `runtimeId`가 같은 worker의
+  module 사이에 같다. migration: 이전처럼 격리하려면 `worker.modules-per-worker`를 1로 둔다(다음 배치부터). 검증:
+  `packing_takes_the_first_worker_with_room_that_does_not_hold_the_module`, worker 시나리오 S5(hot swap 뒤 worker 하나)·
+  S6(같은 worker의 두 module이 함께 502)·S16(용량 1이면 서로 다른 worker)·S16 min-warm(빈 worker 유지와 재사용, 0이면
+  retire).
 - **D5 bridge.** private socket과 파일 권한이 token/HMAC의 목적(인증되지 않은 호출 차단)을 네트워크 노출 없이
   달성하므로, bridge key 5개는 X다(§3 X 규칙).
 

@@ -14,7 +14,7 @@
   },
   "not_applicable": [
     {"id": "S10", "reason": "The audit line goes to the host's stderr (protrus_config_changed); the runner does not read the host log."},
-    {"id": "S16", "reason": "Worker packing (worker.modules-per-worker) is not ported (P*): one module per worker."}
+    {"id": "S16", "reason": "S16 needs the worker track; the worker scenario runs it (capacity 1 places the next modules on distinct workers) together with worker.min-warm."}
   ],
   "steps": [
     {"id": "S1", "note": "inventory over REST",

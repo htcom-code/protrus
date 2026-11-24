@@ -389,17 +389,18 @@ fn secret_scan_names_the_surface_that_leaked() {
 }
 
 /// The worker launcher clears the inherited environment, so a worker must not see host variables
-/// such as `HOME`, where an operator's credentials could also sit.
-fn assert_worker_environment_is_cleared(module_id: &ModuleId) {
+/// such as `HOME`, where an operator's credentials could also sit. Workers are pooled, so the
+/// check covers every pooled worker under `sockets` (the one serving `module_id` among them).
+fn assert_worker_environment_is_cleared(module_id: &ModuleId, sockets: &std::path::Path) {
     let output = Command::new("ps").args(["eww", "-A"]).output().unwrap();
     assert!(output.status.success());
     let processes = String::from_utf8_lossy(&output.stdout);
-    let marker = format!("PROTRUS_WORKER_MODULE_ID={module_id}");
+    let marker = format!("PROTRUS_WORKER_POOL_SOCKET={}/", sockets.display());
     let home = format!("HOME={}", std::env::var("HOME").expect("test process has HOME"));
     let workers: Vec<Vec<&str>> = processes
         .lines()
         .map(|line| line.split_whitespace().collect())
-        .filter(|tokens: &Vec<&str>| tokens.contains(&marker.as_str()))
+        .filter(|tokens: &Vec<&str>| tokens.iter().any(|token| token.starts_with(marker.as_str())))
         .collect();
     assert!(!workers.is_empty(), "no running worker for {module_id}");
     for tokens in workers {
@@ -1215,7 +1216,7 @@ async fn signed_worker_deployment_composes_ready_endpoint_into_host_route_and_dr
     let source: std::sync::Arc<dyn protrus_web::ControlPlaneSource> = deployment.service.clone();
     let runtime_id = source.runtime_id(&reported).unwrap();
     assert_status_equivalence(source, deployment.application(), &reported).await;
-    assert_worker_environment_is_cleared(&reported.module_id);
+    assert_worker_environment_is_cleared(&reported.module_id, &sockets.0);
 
     // `/platform/runtimes`: the host process plus the worker, which hosts the module status names.
     let (status, modules) = get(deployment.application(), "/platform/modules").await;
@@ -2007,7 +2008,7 @@ fn signed_worker_postgres_scope_routes_and_reuses_data_after_host_restart() {
     scan.check_tree(&directory.0.join("artifacts"));
     let source: std::sync::Arc<dyn protrus_web::ControlPlaneSource> = restarted.service.clone();
     runtime.block_on(scan.check_platform(source, restarted.application()));
-    assert_worker_environment_is_cleared(&ModuleId::parse("hello").unwrap());
+    assert_worker_environment_is_cleared(&ModuleId::parse("hello").unwrap(), &sockets.0);
 
     let stored_artifact = directory
         .0

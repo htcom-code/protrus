@@ -26,7 +26,8 @@ use protrus_runtime_wasm::{
 };
 use protrus_runtime_worker::{
     GUEST_TRAP_HEADER, Hello, MutationCommand, MutationKind, MutationReply, PROTOCOL_VERSION,
-    WorkerAgent, WorkerIdentity, WorkerStreamChunkFrame, WorkerStreamCloseFrame,
+    WORKER_POOL_SOCKET_ENV, WorkerAgent, WorkerIdentity, WorkerModuleSpec, WorkerPoolCommand,
+    WorkerPoolReply, WorkerStreamChunkFrame, WorkerStreamCloseFrame,
     WorkerStreamCloseReply, WorkerStreamFrameReceiver, WorkerStreamOpenFrame,
     WorkerStreamOpenReply, WorkerStreamReadFrame, WorkerStreamReadReply, WorkerStreamSessionAccept,
     WorkerStreamSessionHello, encode_guest_trap, transport,
@@ -366,28 +367,167 @@ impl WorkerAdminState {
     }
 }
 
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let control_socket = env_path("PROTRUS_WORKER_CONTROL_SOCKET")?;
-    let artifact_directory = env_path("PROTRUS_WORKER_ARTIFACT_DIRECTORY")?;
-    let module_id = ModuleId::parse(env_required("PROTRUS_WORKER_MODULE_ID")?)?;
-    let revision = Revision(env_required("PROTRUS_WORKER_REVISION")?.parse()?);
-    let artifact_digest = env_required("PROTRUS_WORKER_ARTIFACT_DIGEST")?;
-    let expected_component_digest = env_required("PROTRUS_WORKER_COMPONENT_DIGEST")?;
-    let component_abi_version: u32 =
-        env_required("PROTRUS_WORKER_COMPONENT_ABI_VERSION")?.parse()?;
-    let granted_capabilities: BTreeSet<String> =
-        serde_json::from_str(&env_required("PROTRUS_WORKER_GRANTED_CAPABILITIES")?)?;
-    let dependency_generations: Vec<GenerationId> =
-        serde_json::from_str(&env_required("PROTRUS_WORKER_DEPENDENCY_GENERATIONS")?)?;
+async fn main() -> Result<(), BoxError> {
+    // An empty pooled worker loads the modules the host sends it (Protean packing).
+    if let Some(pool_socket) = env::var_os(WORKER_POOL_SOCKET_ENV) {
+        return serve_pool(PathBuf::from(pool_socket)).await;
+    }
+    let spec = spec_from_env()?;
     let http_port = env::var("PROTRUS_WORKER_HTTP_PORT")
         .ok()
         .map(|value| value.parse::<u16>())
         .transpose()?;
+    let module = prepare_module(spec, http_port, new_runtime_id()?, false)?;
+    tokio::select! {
+        result = module.serve() => result,
+        _ = tokio::signal::ctrl_c() => Ok(()),
+    }
+}
+
+/// The single module a worker started with no pool socket serves, from its environment.
+fn spec_from_env() -> Result<WorkerModuleSpec, BoxError> {
+    let control_socket = env_path("PROTRUS_WORKER_CONTROL_SOCKET")?;
+    Ok(WorkerModuleSpec {
+        module_id: ModuleId::parse(env_required("PROTRUS_WORKER_MODULE_ID")?)?,
+        revision: Revision(env_required("PROTRUS_WORKER_REVISION")?.parse()?),
+        stream_socket: env::var_os("PROTRUS_WORKER_STREAM_SOCKET")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| control_socket.with_extension("streams.sock")),
+        control_socket,
+        artifact_directory: env_path("PROTRUS_WORKER_ARTIFACT_DIRECTORY")?,
+        artifact_digest: env_required("PROTRUS_WORKER_ARTIFACT_DIGEST")?,
+        component_digest: env_required("PROTRUS_WORKER_COMPONENT_DIGEST")?,
+        component_abi_version: env_required("PROTRUS_WORKER_COMPONENT_ABI_VERSION")?.parse()?,
+        granted_capabilities: serde_json::from_str(&env_required(
+            "PROTRUS_WORKER_GRANTED_CAPABILITIES",
+        )?)?,
+        dependency_generations: serde_json::from_str(&env_required(
+            "PROTRUS_WORKER_DEPENDENCY_GENERATIONS",
+        )?)?,
+        database_scope: env::var("PROTRUS_WORKER_DATABASE_SCOPE").ok(),
+        database_credential_file: env::var_os("PROTRUS_WORKER_DATABASE_CREDENTIAL_FILE")
+            .map(PathBuf::from),
+        shared_lib_directory: env::var_os("PROTRUS_WORKER_SHARED_LIB_DIRECTORY").map(PathBuf::from),
+        control_secret_file: env::var_os("PROTRUS_WORKER_CONTROL_SECRET_FILE").map(PathBuf::from),
+    })
+}
+
+/// This process's runtime id; every module a pooled worker loads reports it.
+fn new_runtime_id() -> Result<String, BoxError> {
+    let mut nonce = [0_u8; 8];
+    getrandom::fill(&mut nonce)?;
+    Ok(format!("worker-{}-{}", std::process::id(), hex(&nonce)))
+}
+
+/// A pooled worker: listens on `pool_socket` for the host's one connection and loads each module
+/// it sends, then runs until the host closes the channel (retire or host exit).
+async fn serve_pool(pool_socket: PathBuf) -> Result<(), BoxError> {
+    let listener = bind_control_socket(&pool_socket)?;
+    let runtime_id = new_runtime_id()?;
+    let handle = tokio::runtime::Handle::current();
+    let channel = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let _entered = handle.enter();
+        let (mut stream, _) = listener.accept().map_err(|error| error.to_string())?;
+        loop {
+            let command: WorkerPoolCommand = match transport::read_frame(&mut stream) {
+                Ok(command) => command,
+                Err(transport::TransportError::Io(error))
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(error.to_string()),
+            };
+            let reply = match command {
+                WorkerPoolCommand::Load { spec } => {
+                    match prepare_module(spec, None, runtime_id.clone(), true) {
+                        Ok(module) => {
+                            handle.spawn(async move {
+                                let _ = module.serve().await;
+                            });
+                            WorkerPoolReply { error: None }
+                        }
+                        Err(error) => WorkerPoolReply {
+                            error: Some(error.to_string()),
+                        },
+                    }
+                }
+            };
+            transport::write_frame(&mut stream, &reply).map_err(|error| error.to_string())?;
+        }
+    });
+    let result = tokio::select! {
+        result = channel => result.map_err(|error| error.to_string()).and_then(|result| result),
+        _ = tokio::signal::ctrl_c() => Ok(()),
+    };
+    let _ = std::fs::remove_file(&pool_socket);
+    result.map_err(Into::into)
+}
+
+/// One module brought up and ready for the host's control connection.
+struct PreparedModule {
+    app: Router,
+    http_listener: TcpListener,
+    /// The control session's end, for a module controlled over its socket.
+    control_done: Option<mpsc::Receiver<Result<(), String>>>,
+    /// A pooled module removes its control socket when it ends.
+    pooled_socket: Option<PathBuf>,
+}
+
+impl PreparedModule {
+    /// Serves the module's requests until its control session ends (a container serves until
+    /// the process stops).
+    async fn serve(self) -> Result<(), BoxError> {
+        let bound = tokio::net::TcpListener::from_std(self.http_listener)?;
+        let server = axum::serve(bound, self.app);
+        let result = match self.control_done {
+            None => server.await.map_err(Into::into),
+            Some(done) => tokio::select! {
+                result = server => result.map_err(Into::into),
+                result = tokio::task::spawn_blocking(move || done.recv()) => match result? {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => Err(error.into()),
+                    Err(_) => Err("worker control session ended unexpectedly".into()),
+                },
+            },
+        };
+        if let Some(socket) = self.pooled_socket {
+            let _ = std::fs::remove_file(socket);
+        }
+        result
+    }
+}
+
+/// Validates and loads one module and binds its control socket and loopback listener; the
+/// returned module is served by `PreparedModule::serve`.
+fn prepare_module(
+    spec: WorkerModuleSpec,
+    http_port: Option<u16>,
+    runtime_id: String,
+    pooled: bool,
+) -> Result<PreparedModule, BoxError> {
+    let WorkerModuleSpec {
+        module_id,
+        revision,
+        control_socket,
+        stream_socket,
+        artifact_directory,
+        artifact_digest,
+        component_digest: expected_component_digest,
+        component_abi_version,
+        granted_capabilities,
+        dependency_generations,
+        database_scope,
+        database_credential_file,
+        shared_lib_directory,
+        control_secret_file,
+    } = spec;
     // A container reads the mounted control secret; a process worker, the debug secret file the
-    // host wrote for this spawn (design 17 §5.4).
-    let secret_file = env::var_os("PROTRUS_WORKER_CONTROL_SECRET_FILE")
-        .map(PathBuf::from)
+    // host wrote for this module (design 17 §5.4).
+    let secret_file = control_secret_file
         .unwrap_or_else(|| PathBuf::from("/etc/protrus/control-secret"));
     let admin_secret = match std::fs::read(&secret_file) {
         Ok(secret) if !secret.is_empty() => Some(secret),
@@ -395,12 +535,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && http_port.is_none() => None,
         Err(error) => return Err(error.into()),
     };
-    let database_credentials = match env::var_os("PROTRUS_WORKER_DATABASE_CREDENTIAL_FILE") {
+    let database_credentials = match database_credential_file {
         Some(path) => {
             let credentials: WorkerDatabaseCredentials =
                 serde_json::from_slice(&std::fs::read(path)?)?;
-            if Some(credentials.scope.as_str())
-                != env::var("PROTRUS_WORKER_DATABASE_SCOPE").ok().as_deref()
+            if Some(credentials.scope.as_str()) != database_scope.as_deref()
                 || credentials.url.is_empty()
                 || credentials.username.is_empty()
                 || credentials.username != credentials.scope
@@ -446,11 +585,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("materialized component digest does not match the signed artifact".into());
     }
     let component: Arc<[u8]> = component_bytes.into();
-    let shared_libs: Arc<[LinkedSharedLib]> = shared_libs(
-        env::var_os("PROTRUS_WORKER_SHARED_LIB_DIRECTORY").map(PathBuf::from),
-        &dependency_generations,
-    )?
-    .into();
+    let shared_libs: Arc<[LinkedSharedLib]> =
+        shared_libs(shared_lib_directory, &dependency_generations)?.into();
     match component_abi_version {
         1 => protrus_runtime_wasm::async_component_host::preflight_async_component_linked(
             &component,
@@ -464,8 +600,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     .map_err(|error| format!("worker component preflight failed: {error}"))?;
     let stream_bridges = if component_abi_version == 2 {
-        let socket_path = env_path("PROTRUS_WORKER_STREAM_SOCKET")?;
-        let mut socket = std::os::unix::net::UnixStream::connect(socket_path)?;
+        let mut socket = std::os::unix::net::UnixStream::connect(&stream_socket)?;
         socket.set_read_timeout(Some(Duration::from_secs(32)))?;
         socket.set_write_timeout(Some(Duration::from_secs(5)))?;
         transport::write_frame(
@@ -512,7 +647,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut nonce = [0_u8; 32];
     getrandom::fill(&mut nonce)?;
-    let runtime_id = format!("worker-{}-{}", std::process::id(), hex(&nonce[..8]));
     let identity = WorkerIdentity {
         hello: Hello {
             protocol_version: PROTOCOL_VERSION,
@@ -632,27 +766,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             admin_auth,
             debug: Arc::new(DebugSessions::default()),
         });
-    let bound = tokio::net::TcpListener::from_std(http_listener)?;
-    let server = axum::serve(bound, app);
-    if http_port.is_some() {
-        tokio::select! {
-            result = server => result?,
-            _ = tokio::signal::ctrl_c() => {},
-        }
-    } else {
-        tokio::select! {
-            result = server => result?,
-            _ = tokio::signal::ctrl_c() => {},
-            result = tokio::task::spawn_blocking(move || control_done_rx.recv()) => {
-                match result? {
-                    Ok(Ok(())) => {},
-                    Ok(Err(error)) => return Err(error.into()),
-                    Err(_) => return Err("worker control session ended unexpectedly".into()),
-                }
-            }
-        }
-    }
-    Ok(())
+    Ok(PreparedModule {
+        app,
+        http_listener,
+        control_done: (http_port.is_none()).then_some(control_done_rx),
+        pooled_socket: pooled.then_some(control_socket),
+    })
 }
 
 async fn handle_http(State(state): State<WorkerHttpState>, request: Request<Body>) -> Response {
@@ -847,7 +966,7 @@ fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
 
 fn bind_control_socket(
     path: &PathBuf,
-) -> Result<std::os::unix::net::UnixListener, Box<dyn std::error::Error>> {
+) -> Result<std::os::unix::net::UnixListener, BoxError> {
     if path.exists() {
         return Err(format!(
             "worker control socket path already exists: {}",
@@ -864,11 +983,11 @@ fn bind_control_socket(
     Ok(listener)
 }
 
-fn env_required(name: &str) -> Result<String, Box<dyn std::error::Error>> {
+fn env_required(name: &str) -> Result<String, BoxError> {
     env::var(name).map_err(|_| format!("required worker setting {name} is missing").into())
 }
 
-fn env_path(name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+fn env_path(name: &str) -> Result<PathBuf, BoxError> {
     let path = PathBuf::from(env_required(name)?);
     if !path.is_absolute() {
         return Err(format!("worker path {name} must be absolute").into());

@@ -2001,6 +2001,31 @@ impl WorkerProcessDeployment {
         runtime_config::bind_gate_switches(&self.gate_switches, registry)?;
         runtime_config::bind_signer_keys(&self.trust_stores, registry)?;
         registry.bind("worker.auto-restart", self.auto_restart.clone())?;
+        // Protean packing (FUTURE): read at every placement.
+        let (get, set) = (self.factory.clone(), self.factory.clone());
+        registry.bind(
+            "worker.modules-per-worker",
+            Arc::new(protrus_config::FnCell {
+                get: move || serde_json::json!(get.modules_per_worker()),
+                set: move |value: &serde_json::Value| {
+                    if let Some(capacity) = value.as_u64() {
+                        set.set_modules_per_worker(usize::try_from(capacity).unwrap_or(usize::MAX));
+                    }
+                },
+            }),
+        )?;
+        let (get, set) = (self.factory.clone(), self.factory.clone());
+        registry.bind(
+            "worker.min-warm",
+            Arc::new(protrus_config::FnCell {
+                get: move || serde_json::json!(get.configured_min_warm()),
+                set: move |value: &serde_json::Value| {
+                    if let Some(warm) = value.as_u64() {
+                        set.set_min_warm(usize::try_from(warm).unwrap_or(usize::MAX));
+                    }
+                },
+            }),
+        )?;
         bind_isolation_mode(&self.modes, self.isolation_mode_configured, registry)?;
         let (get, set) = (self.shutdown_grace_ms.clone(), self.shutdown_grace_ms.clone());
         registry.bind(
@@ -2026,8 +2051,7 @@ impl WorkerProcessDeployment {
         let grace_ms = self.shutdown_grace_ms.load(Ordering::SeqCst);
         let stopped = self
             .factory
-            .shutdown_workers(Duration::from_millis(grace_ms))
-            .len();
+            .shutdown_workers(Duration::from_millis(grace_ms));
         eprintln!(
             "{}",
             serde_json::json!({"event": "protrus_worker_shutdown", "workers": stopped, "grace_ms": grace_ms})
@@ -2049,10 +2073,11 @@ impl WorkerProcessDeployment {
             .name("protrus-worker-crash-watch".into())
             .spawn(move || {
                 // Runtime ids are unique per spawned worker, so a restarted module is watched anew.
+                // Every module of a dead worker is handled: they share its fate (packing).
                 let mut handled = BTreeSet::new();
                 while !thread_shutdown.load(Ordering::Acquire) {
                     for (record, runtime_id) in factory.exited_runtimes() {
-                        if !handled.insert(runtime_id.clone()) {
+                        if !handled.insert((runtime_id.clone(), record.module_id.clone())) {
                             continue;
                         }
                         let outcome = if auto_restart.enabled() {
@@ -2129,6 +2154,8 @@ impl WorkerProcessDeployment {
             resolver,
             worker_proxy.clone(),
         ));
+        // Under auto-provisioning a worker packs one scope's modules (Protean's scope boundary).
+        factory.set_scope_boundary(database_credentials.is_some());
         // Protean's strategies on this host: `in-process` and `worker`, `worker` by default.
         let (modes, isolation_mode_configured) = host_isolation_modes(
             &[protrus_core::IN_PROCESS_MODE, protrus_runtime_worker::WORKER_MODE],

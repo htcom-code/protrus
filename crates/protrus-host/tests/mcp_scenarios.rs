@@ -1066,6 +1066,11 @@ fn java_mcp_shared_module_scenario() {
 }
 
 #[test]
+fn java_mcp_shared_module_worker_scenario() {
+    run("shared-module-worker-mcp.json");
+}
+
+#[test]
 fn java_mcp_shared_lib_scenario() {
     run("shared-lib-mcp.json");
 }

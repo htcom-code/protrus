@@ -137,12 +137,19 @@ library module의 ABI 변경은 새 interface version으로 취급하며, 의존
 - **전파.** library가 새 revision으로 바뀌면 generation이 바뀌고, 기존 `propagate_generation`이 활성 의존 모듈을 다음
   revision으로 다시 배포한다. 실패한 모듈은 옛 revision으로 계속 서비스하고 sticky다(Java Plan B). 재기동 reconcile은
   provider를 먼저 올린다(Java `topoSortLibraries`).
-- **topology.** Java runbook처럼 LIBRARY는 in-process에 둔다. 지금은 async-wasm host만 LIBRARY와 `uses`를 받고(`with_libraries`),
-  worker·OCI host는 `STATE_CONFLICT`로 거부한다. worker·OCI 의존 모듈에 library bytes를 싣는 것은 후속이다.
+- **topology.** LIBRARY는 서비스하지 않고 host 프로세스에서 게시되므로 in-process mode에서만 받는다(설계 30 D10). worker·OCI
+  host에서는 `isolation_mode: in-process`로 고정해야 하고, 고정하지 않아 기본 mode로 가면 `LIBRARY modules run on
+  in-process isolation (design 01 §6); module '…' is routed to worker (pin isolation_mode: in-process)`로 거부된다(Java
+  runbook S7.1의 "LIBRARY는 in-process에 고정" 형태). 의존 모듈은 어느 mode든 된다. Java가 의존 모듈의 worker에 library
+  source를 밀어 넣듯, host는 의존 모듈을 띄울 때 묶인 각 library의 서명된 artifact를 읽기 전용으로 실체화해 worker에
+  넘긴다(`WorkerLibrary { name, directory, component_digest }`, 단일 module worker는 `PROTRUS_WORKER_LIBRARIES`). worker는
+  `component.wasm`의 digest를 확인한 뒤 library를 shared lib보다 먼저 링크한다(host와 같은 순서). container에는 그
+  디렉터리를 같은 경로로 읽기 전용 마운트한다. library가 갱신되면 전파가 의존 모듈을 다음 revision으로 다시 배포하므로
+  새 worker가 새 library를 받는다(packing의 hot swap 규칙대로 다른 worker에 놓인다).
 
 | Java | Protrus | 사용자 영향 | 검증 |
 | --- | --- | --- | --- |
 | library 갱신 시 의존 모듈 `version` 유지, `boundLibraryGenerations`만 증가(Plan A1) | 의존 모듈을 같은 artifact의 다음 revision으로 재배포(shared lib과 같다) | 의존 모듈의 revision이 하나 오른다 | `shared-module-mcp.json` S4 |
 | export 단위는 Java package | WIT interface 이름 | ambiguous 판정 단위가 interface다 | 같은 시나리오 Ambiguity |
-| worker/container 의존 모듈에 library source를 밀어 넣음 | in-process(async-wasm)만, worker·OCI는 거부 | worker·OCI host에서 LIBRARY를 쓸 수 없다 | `library_modules_and_uses_need_a_deployment_that_serves_them` |
+| worker/container 의존 모듈에 library source를 밀어 넣음 | 의존 모듈의 worker·container에 library component를 실체화해 넘긴다. LIBRARY 자체는 in-process 고정 | worker·OCI host에서 LIBRARY는 `isolation_mode: in-process`를 선언해야 한다 | `shared-module-worker-mcp.json`, container 시나리오 LIBRARY, `libraries_are_mounted_read_only_and_named_to_the_worker`, `library_modules_run_in_process_only_on_a_host_that_mixes_modes` |
 | 제거 시 의존 모듈 검사 없음 | 같다 | — | — |

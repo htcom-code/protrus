@@ -945,6 +945,8 @@ impl OciLaunchResolver for VerifiedOciLaunchPolicy {
         }
         let shared_lib_directory = shared_lib_directory(self.shared_libs.as_deref(), record)?;
         let artifact_directory = self.materializer.materialize(&digest, &signed)?;
+        let (libraries, _) =
+            worker_libraries(self.artifacts.as_ref(), self.materializer.as_ref(), record)?;
         let spawn = self.spawn.values();
         let database_credential_file = match &self.database_credentials {
             Some(credentials) => Some(
@@ -970,6 +972,7 @@ impl OciLaunchResolver for VerifiedOciLaunchPolicy {
                 database_scope: record.scope.clone(),
                 database_credential_file,
                 shared_lib_directory,
+                libraries,
                 profile: self.security_profile.clone(),
                 worker_expectation: WorkerExpectation {
                     protocol_version: PROTOCOL_VERSION,
@@ -1645,6 +1648,54 @@ pub struct VerifiedWorkerLaunchPolicy {
 
 /// The blob directory a worker or container reads `record`'s shared libs from, after checking
 /// that each is still stored; `None` when the record binds no shared lib.
+/// The LIBRARY modules `record` is bound to, for a worker or container dependent (design 01 §6):
+/// each library's signed artifact materialized read-only, and its component for the host's own
+/// preflight. Protean pushes a library's sources to each dependent's worker; the worker here
+/// links the materialized component after checking its digest.
+fn worker_libraries(
+    artifacts: &dyn ArtifactRepository,
+    materializer: &dyn ArtifactMaterializer,
+    record: &ModuleRecord,
+) -> Result<
+    (
+        Vec<protrus_runtime_worker::WorkerLibrary>,
+        Vec<protrus_runtime_wasm::shared_lib::LinkedSharedLib>,
+    ),
+    String,
+> {
+    let mut libraries = Vec::new();
+    let mut linked = Vec::new();
+    for (module_id, _, digest) in record
+        .dependency_generations
+        .iter()
+        .filter_map(|generation| generation.as_library())
+    {
+        let digest = ArtifactDigest(digest.to_owned());
+        let signed = artifacts
+            .load(&digest)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("library {module_id} artifact {} is not stored", digest.0))?;
+        if !signed.bundle.manifest.is_library() {
+            return Err(format!("{module_id} is not a LIBRARY module"));
+        }
+        let component = signed
+            .bundle
+            .files
+            .get("component.wasm")
+            .ok_or_else(|| format!("library {module_id} is missing component.wasm"))?;
+        libraries.push(protrus_runtime_worker::WorkerLibrary {
+            name: module_id.to_owned(),
+            directory: materializer.materialize(&digest, &signed)?,
+            component_digest: format!("sha256:{}", hex_encode(&Sha256::digest(component))),
+        });
+        linked.push(protrus_runtime_wasm::shared_lib::LinkedSharedLib {
+            name: module_id.to_owned(),
+            bytes: component.clone().into(),
+        });
+    }
+    Ok((libraries, linked))
+}
+
 fn shared_lib_directory(
     store: Option<&shared_lib::SharedLibStore>,
     record: &ModuleRecord,
@@ -1727,10 +1778,12 @@ impl WorkerProcessResolver for VerifiedWorkerLaunchPolicy {
             .get("component.wasm")
             .ok_or_else(|| "signed worker artifact is missing component.wasm".to_owned())?;
         let component_abi_version = signed.bundle.manifest.component_abi_version;
-        let shared_libs = match &self.shared_libs {
-            Some(store) => store.linked_libs(&record.dependency_generations)?,
-            None => Vec::new(),
-        };
+        // Libraries link first, then shared libs, as in this process (design 01 §6).
+        let (libraries, mut shared_libs) =
+            worker_libraries(self.artifacts.as_ref(), self.materializer.as_ref(), record)?;
+        if let Some(store) = &self.shared_libs {
+            shared_libs.extend(store.linked_libs(&record.dependency_generations)?);
+        }
         let shared_lib_directory = shared_lib_directory(self.shared_libs.as_deref(), record)?;
         match component_abi_version {
             1 => protrus_runtime_wasm::async_component_host::preflight_async_component_linked(
@@ -1796,6 +1849,7 @@ impl WorkerProcessResolver for VerifiedWorkerLaunchPolicy {
             },
             shared_lib_directory,
             control_secret_file: None,
+            libraries,
         };
         Ok(WorkerProcessConfig {
             launch,

@@ -1,0 +1,58 @@
+{
+  "scenario": "shared-module-worker-mcp",
+  "source": "java_mcp/SCENARIO-shared-lib-module.md (shared-module half on the worker track: S2, S3, S4, S6 isolation)",
+  "host": {
+    "execution_mode": "worker",
+    "control_socket_root": "${sockets}",
+    "worker_program": "${worker_program}",
+    "allowed_capabilities": [],
+    "config": {"mcp.enabled": true}
+  },
+  "operator": {"principal": "scenario-operator",
+               "why": "The host binary opens reads and requires its configured identity for changes (design 17); Java's default authorizer allows all."},
+  "artifacts": {
+    "pricing-lib-1": {"module": "pricing-lib", "version": "1.0.0", "component": "acme-pricing", "revision": 1,
+                      "isolation_mode": "in-process", "module_kind": "LIBRARY", "exports": ["acme:pricing/discount"], "routes": []},
+    "pricing-lib-2": {"module": "pricing-lib", "version": "2.0.0", "component": "acme-pricing-v2", "revision": 2,
+                      "expected_revision": 1, "isolation_mode": "in-process", "module_kind": "LIBRARY",
+                      "exports": ["acme:pricing/discount"], "routes": []},
+    "unpinned-lib-1": {"module": "unpinned-lib", "version": "1.0.0", "component": "acme-pricing", "revision": 1,
+                       "module_kind": "LIBRARY", "exports": ["acme:pricing/discount"], "routes": []},
+    "shop-1": {"module": "shop", "version": "1.0.0", "component": "price-only", "revision": 1,
+               "uses": ["pricing-lib"], "routes": [{"method": "POST", "path": "/price/apply"}]}
+  },
+  "not_applicable": [
+    {"id": "S4 consumer version", "reason": "Protrus redeploys the consumer under the next revision on the same artifact (design 01 §6), as on the in-process track."},
+    {"id": "S7", "reason": "The scope model needs a PostgreSQL/MySQL admin; type identity per scope has no Wasm counterpart (each request instantiates the lib)."}
+  ],
+  "steps": [
+    {"id": "S6", "note": "a LIBRARY that inherits the worker default is refused: it is published from the host process (design 01 §6)",
+     "do": {"mcp": "protean.deploy_module", "deploy": "unpinned-lib-1"},
+     "expect": {"is_error": true, "text_contains": "LIBRARY modules run on in-process isolation (design 01 §6); module 'unpinned-lib' is routed to worker (pin isolation_mode: in-process)"}},
+    {"id": "S2", "note": "the LIBRARY pins isolation_mode in-process (the runbook's working shape)",
+     "do": {"mcp": "protean.deploy_module", "deploy": "pricing-lib-1"},
+     "expect": {"is_error": false, "structured": {"id": "pricing-lib", "mode": "in-process"}}},
+    {"id": "S3", "note": "the consumer inherits worker isolation and links the library in its worker",
+     "do": {"mcp": "protean.deploy_module", "deploy": "shop-1"},
+     "expect": {"is_error": false, "structured": {"id": "shop", "mode": "worker", "uses": ["pricing-lib"], "boundLibraryGenerations": [1]}}},
+    {"id": "S3", "do": {"http": "POST", "path": "/price/apply", "body": "100 20"},
+     "expect": {"status": 200, "body": "p=80"}},
+    {"id": "S3", "do": {"mcp": "protean.list_runtimes", "arguments": {"mode": "worker"}},
+     "expect": {"is_error": false, "structured": {"runtimes": [{"moduleIds": ["shop"]}]}}},
+    {"id": "S4", "note": "a library update republishes it to the dependent's worker (Protean pushes the new sources and redeploys co-located dependents)",
+     "do": {"mcp": "protean.update_module", "deploy": "pricing-lib-2"},
+     "expect": {"is_error": false}},
+    {"id": "S4", "do": {"http": "POST", "path": "/price/apply", "body": "100 20"},
+     "until_ms": 10000, "expect": {"status": 200, "body": "p=79"}},
+    {"id": "S4", "do": {"mcp": "protean.get_module", "arguments": {"id": "shop"}},
+     "expect": {"is_error": false, "structured": {"mode": "worker", "boundLibraryGenerations": [2]}}},
+    {"id": "S6", "note": "restart: reconcile publishes the library first, then the worker dependent links it again",
+     "do": {"restart_host": true}, "expect": {}},
+    {"id": "S6", "do": {"http": "POST", "path": "/price/apply", "body": "100 20"},
+     "until_ms": 10000, "expect": {"status": 200, "body": "p=79"}},
+    {"id": "Cleanup", "do": {"mcp": "protean.uninstall_module", "arguments": {"id": "shop"}},
+     "expect": {"is_error": false}},
+    {"id": "Cleanup", "do": {"mcp": "protean.uninstall_module", "arguments": {"id": "pricing-lib"}},
+     "expect": {"is_error": false}}
+  ]
+}

@@ -26,8 +26,8 @@ use protrus_runtime_wasm::{
 };
 use protrus_runtime_worker::{
     GUEST_TRAP_HEADER, Hello, MutationCommand, MutationKind, MutationReply, PROTOCOL_VERSION,
-    WORKER_POOL_SOCKET_ENV, WorkerAgent, WorkerIdentity, WorkerModuleSpec, WorkerPoolCommand,
-    WorkerPoolReply, WorkerStreamChunkFrame, WorkerStreamCloseFrame,
+    WORKER_LIBRARIES_ENV, WORKER_POOL_SOCKET_ENV, WorkerAgent, WorkerIdentity, WorkerLibrary,
+    WorkerModuleSpec, WorkerPoolCommand, WorkerPoolReply, WorkerStreamChunkFrame, WorkerStreamCloseFrame,
     WorkerStreamCloseReply, WorkerStreamFrameReceiver, WorkerStreamOpenFrame,
     WorkerStreamOpenReply, WorkerStreamReadFrame, WorkerStreamReadReply, WorkerStreamSessionAccept,
     WorkerStreamSessionHello, encode_guest_trap, transport,
@@ -412,6 +412,10 @@ fn spec_from_env() -> Result<WorkerModuleSpec, BoxError> {
             .map(PathBuf::from),
         shared_lib_directory: env::var_os("PROTRUS_WORKER_SHARED_LIB_DIRECTORY").map(PathBuf::from),
         control_secret_file: env::var_os("PROTRUS_WORKER_CONTROL_SECRET_FILE").map(PathBuf::from),
+        libraries: match env::var(WORKER_LIBRARIES_ENV) {
+            Ok(libraries) => serde_json::from_str(&libraries)?,
+            Err(_) => Vec::new(),
+        },
     })
 }
 
@@ -524,6 +528,7 @@ fn prepare_module(
         database_credential_file,
         shared_lib_directory,
         control_secret_file,
+        libraries,
     } = spec;
     // A container reads the mounted control secret; a process worker, the debug secret file the
     // host wrote for this module (design 17 §5.4).
@@ -585,8 +590,10 @@ fn prepare_module(
         return Err("materialized component digest does not match the signed artifact".into());
     }
     let component: Arc<[u8]> = component_bytes.into();
-    let shared_libs: Arc<[LinkedSharedLib]> =
-        shared_libs(shared_lib_directory, &dependency_generations)?.into();
+    // LIBRARY modules link first, then shared libs, as on the host (design 01 §6).
+    let mut linked = linked_libraries(&libraries, &dependency_generations)?;
+    linked.extend(shared_libs(shared_lib_directory, &dependency_generations)?);
+    let shared_libs: Arc<[LinkedSharedLib]> = linked.into();
     match component_abi_version {
         1 => protrus_runtime_wasm::async_component_host::preflight_async_component_linked(
             &component,
@@ -1020,6 +1027,33 @@ fn shared_libs(
             }
             Ok(LinkedSharedLib {
                 name: name.to_owned(),
+                bytes: bytes.into(),
+            })
+        })
+        .collect()
+}
+
+/// The component of each LIBRARY the module is bound to, read from the host's read-only
+/// materialization and checked against its digest; every `library:` generation must be supplied.
+fn linked_libraries(
+    libraries: &[WorkerLibrary],
+    generations: &[GenerationId],
+) -> Result<Vec<LinkedSharedLib>, String> {
+    generations
+        .iter()
+        .filter_map(GenerationId::as_library)
+        .map(|(module_id, _, _)| {
+            let library = libraries
+                .iter()
+                .find(|library| library.name == module_id)
+                .ok_or_else(|| format!("library {module_id} was not supplied to the worker"))?;
+            let bytes = std::fs::read(library.directory.join("component.wasm"))
+                .map_err(|error| format!("library {module_id} is not readable: {error}"))?;
+            if format!("sha256:{}", hex(&Sha256::digest(&bytes))) != library.component_digest {
+                return Err(format!("library {module_id} does not match its digest"));
+            }
+            Ok(LinkedSharedLib {
+                name: module_id.to_owned(),
                 bytes: bytes.into(),
             })
         })

@@ -900,22 +900,22 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
             )));
         }
         let library = manifest.is_library();
-        if library || !manifest.uses.is_empty() {
-            match mode {
-                Some(mode) if !self.libraries || mode != protrus_core::IN_PROCESS_MODE => {
-                    return Err(DeploymentError::Conflict(format!(
-                        "LIBRARY modules and `uses` run on in-process isolation (design 01 §6); module '{}' is routed to {mode}",
-                        request.record.module_id
-                    )));
-                }
-                None if !self.libraries => {
-                    return Err(DeploymentError::Conflict(
-                        "LIBRARY modules and `uses` run on the in-process (async-wasm) topology (design 01 §6)"
-                            .into(),
-                    ));
-                }
-                _ => {}
-            }
+        if (library || !manifest.uses.is_empty()) && !self.libraries {
+            return Err(DeploymentError::Conflict(
+                "LIBRARY modules and `uses` run on the in-process (async-wasm) topology (design 01 §6)"
+                    .into(),
+            ));
+        }
+        // A LIBRARY serves nothing and runs nowhere: it is published from this process. Its
+        // dependents may run in any mode; a worker or container links the library's component.
+        if library
+            && let Some(mode) = mode
+            && mode != protrus_core::IN_PROCESS_MODE
+        {
+            return Err(DeploymentError::Conflict(format!(
+                "LIBRARY modules run on in-process isolation (design 01 §6); module '{}' is routed to {mode} (pin isolation_mode: in-process)",
+                request.record.module_id
+            )));
         }
         if library && !request.routes.is_empty() {
             return Err(DeploymentError::InvalidState(
@@ -2814,7 +2814,7 @@ mod tests {
         let refused = service.deploy(library("worker-lib", "worker")).unwrap_err();
         assert_eq!(
             refused.to_string(),
-            "LIBRARY modules and `uses` run on in-process isolation (design 01 §6); module 'hello' is routed to worker"
+            "LIBRARY modules run on in-process isolation (design 01 §6); module 'hello' is routed to worker (pin isolation_mode: in-process)"
         );
         service.deploy(library("in-process-lib", "in-process")).unwrap();
     }

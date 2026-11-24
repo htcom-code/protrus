@@ -62,6 +62,25 @@ pub struct ManifestV1 {
     /// unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation_mode: Option<String>,
+    /// The host services this module's `bridge.call` reaches, as `service@version` (Protean's
+    /// `bridgedInterfaces`; declaring any is Protean's `needsSharedBeans`). Absent keeps older
+    /// artifact digests unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bridged_services: Vec<String>,
+}
+
+impl ManifestV1 {
+    /// `bridged_services` as `(service, version)`; `None` when an entry is not `service@version`.
+    pub fn bridged_service_keys(&self) -> Option<Vec<(String, String)>> {
+        self.bridged_services
+            .iter()
+            .map(|entry| {
+                let (service, version) = entry.rsplit_once('@')?;
+                (!service.is_empty() && !version.is_empty())
+                    .then(|| (service.to_owned(), version.to_owned()))
+            })
+            .collect()
+    }
 }
 
 /// Protean `ModuleKind.LIBRARY`.
@@ -429,6 +448,7 @@ mod tests {
                 exports: Vec::new(),
                 uses: Vec::new(),
                 isolation_mode: None,
+                bridged_services: Vec::new(),
                 api_version: "protrus.io/v1alpha1".into(),
                 kind: "Module".into(),
                 id: ModuleId::parse("hello").unwrap(),

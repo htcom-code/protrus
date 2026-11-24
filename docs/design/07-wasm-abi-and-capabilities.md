@@ -166,6 +166,15 @@ stream/credit ABI는 별도 gate로 남긴다. verified worker/OCI runtime은 �
 lifecycle control과 같은 authenticated session으로 전달한다. Java `/__bridge/invoke`의 reflection
 JSON/HMAC payload를 Rust protocol에 재사용하지 않는다.
 
+### host service 등록과 module 선언 (설계 30 D12)
+
+제품 host는 deployment마다 `HostBridgeServices`를 두고, 라이브러리 사용자가 `(service, version)`으로 handler를 등록한다.
+module은 서명된 manifest `bridged_services`로 부를 service를 선언하고, 선언한 것만 닿는다(나머지는 `not_found`).
+in-process module은 invocation의 bridge capability로 바로 부른다. worker module은 `worker.rpc-bridge`가 켜졌을 때 module마다
+host가 여는 private socket으로 `BridgeCall`/`BridgeReply`를 주고받는다. worker의 component host는 `*` router capability로
+모든 `bridge.call`을 그 socket에 넘기고, 선언 확인과 dispatch는 host가 한다. container module은 bridge를 쓸 수 없다(Java
+container track과 같다).
+
 ## 7. ABI compatibility와 SDK
 
 - artifact에는 `world` package/version 및 component interface digest를 기록한다.

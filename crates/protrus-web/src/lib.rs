@@ -105,6 +105,8 @@ pub trait ModuleStatusSource: Send + Sync {
     fn runtimes(&self) -> Result<Vec<protrus_core::RuntimeInfo>, String> { Ok(vec![]) }
     /// Protean `ModuleStatus.exports`: the WIT interfaces a LIBRARY's signed manifest lends.
     fn library_exports(&self, _record: &ModuleRecord) -> Vec<String> { vec![] }
+    /// Protean `ModuleStatus.bridgedInterfaces`: the host services the module reaches.
+    fn bridged_services(&self, _record: &ModuleRecord) -> Vec<String> { vec![] }
 }
 pub trait ModuleListSource: Send + Sync {
     fn active_modules(&self) -> Result<Vec<ModuleRecord>, String>;
@@ -424,6 +426,9 @@ impl<S: ModuleStatusSource> ModuleStatusSource for ControlPlane<S> {
     fn library_exports(&self, record: &ModuleRecord) -> Vec<String> {
         self.status.library_exports(record)
     }
+    fn bridged_services(&self, record: &ModuleRecord) -> Vec<String> {
+        self.status.bridged_services(record)
+    }
 }
 
 impl<S, B> ModuleStatusSource for DeploymentService<S, B>
@@ -451,6 +456,9 @@ where
     }
     fn library_exports(&self, record: &ModuleRecord) -> Vec<String> {
         DeploymentService::library_exports(self, record)
+    }
+    fn bridged_services(&self, record: &ModuleRecord) -> Vec<String> {
+        DeploymentService::bridged_services(self, record)
     }
 }
 impl<S, B> ModuleListSource for DeploymentService<S, B>
@@ -3765,7 +3773,12 @@ fn module_status(source: &dyn ModuleStatusSource, record: ModuleRecord) -> Modul
     let bound_generation = source.bound_generation(&record);
     let exports = source.library_exports(&record);
     let mode = source.isolation_mode_of(&record);
-    ModuleStatus::from_record(record, runtime_id, bound_generation, mode, exports)
+    let bridged = source.bridged_services(&record);
+    let mut status = ModuleStatus::from_record(record, runtime_id, bound_generation, mode, exports);
+    // Protean `needsSharedBeans`/`bridgedInterfaces`: the host services the module reaches.
+    status.needs_shared_beans = !bridged.is_empty();
+    status.bridged_interfaces = bridged;
+    status
 }
 
 async fn modules(
@@ -4372,6 +4385,7 @@ mod tests {
                         exports: Vec::new(),
                         uses: Vec::new(),
                         isolation_mode: None,
+                        bridged_services: Vec::new(),
                         api_version: "v1".into(),
                         kind: "wasm".into(),
                         id: ModuleId::parse("hello").unwrap(),
@@ -5369,6 +5383,7 @@ mod tests {
                 exports: Vec::new(),
                 uses: Vec::new(),
                 isolation_mode: None,
+                bridged_services: Vec::new(),
                 api_version: "v1".into(),
                 kind: "wasm".into(),
                 id: ModuleId::parse("hello").unwrap(),
@@ -5428,6 +5443,7 @@ mod tests {
                 exports: Vec::new(),
                 uses: Vec::new(),
                 isolation_mode: None,
+                bridged_services: Vec::new(),
                 api_version: "v1".into(),
                 kind: "wasm".into(),
                 id: ModuleId::parse("hello").unwrap(),
@@ -5786,6 +5802,7 @@ mod tests {
                     exports: Vec::new(),
                     uses: Vec::new(),
                     isolation_mode: None,
+                    bridged_services: Vec::new(),
                     api_version: "v1".into(),
                     kind: "wasm".into(),
                     id: ModuleId::parse("hello").unwrap(),
@@ -5985,6 +6002,7 @@ mod tests {
                 exports: Vec::new(),
                 uses: Vec::new(),
                 isolation_mode: None,
+                bridged_services: Vec::new(),
                 api_version: "v1".into(),
                 kind: "wasm".into(),
                 id: ModuleId::parse("hello").unwrap(),
@@ -6034,6 +6052,7 @@ mod tests {
                 exports: Vec::new(),
                 uses: Vec::new(),
                 isolation_mode: None,
+                bridged_services: Vec::new(),
                 api_version: "v1".into(),
                 kind: "wasm".into(),
                 id: ModuleId::parse("hello").unwrap(),

@@ -141,6 +141,7 @@ fn artifact(key: &SigningKey, version: &str, capabilities: &[&str]) -> SignedArt
                 exports: Vec::new(),
                 uses: Vec::new(),
                 isolation_mode: None,
+                bridged_services: Vec::new(),
                 api_version: "protrus/v1".into(),
                 kind: "module".into(),
                 id: ModuleId::parse("hello").unwrap(),
@@ -186,6 +187,7 @@ fn scoped_worker_artifact(key: &SigningKey, module_id: &ModuleId) -> SignedArtif
                 exports: Vec::new(),
                 uses: Vec::new(),
                 isolation_mode: None,
+                bridged_services: Vec::new(),
                 api_version: "protrus/v1".into(),
                 kind: "module".into(),
                 id: module_id.clone(),
@@ -217,6 +219,7 @@ fn dependency_worker_artifact(key: &SigningKey, version: &str) -> SignedArtifact
                 exports: Vec::new(),
                 uses: Vec::new(),
                 isolation_mode: None,
+                bridged_services: Vec::new(),
                 api_version: "protrus/v1".into(),
                 kind: "module".into(),
                 id: ModuleId::parse("library").unwrap(),
@@ -979,6 +982,7 @@ async fn wasm_provider_update_rebinds_dependent_route(provisioning_on: bool) {
                     exports: Vec::new(),
                     uses: Vec::new(),
                     isolation_mode: None,
+                    bridged_services: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "module".into(),
                     id: ModuleId::parse(id).unwrap(),
@@ -1294,6 +1298,7 @@ async fn signed_worker_dependency_update_keeps_old_route_on_failed_consumer() {
                     exports: Vec::new(),
                     uses: Vec::new(),
                     isolation_mode: None,
+                    bridged_services: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "module".into(),
                     id: ModuleId::parse(id).unwrap(),
@@ -1636,6 +1641,7 @@ async fn signed_worker_stream_component_reads_registered_host_service() {
                 exports: Vec::new(),
                 uses: Vec::new(),
                 isolation_mode: None,
+                bridged_services: Vec::new(),
                 api_version: "protrus/v1".into(),
                 kind: "module".into(),
                 id: ModuleId::parse("hello").unwrap(),
@@ -2257,6 +2263,7 @@ fn oci_fixture(with_postgres: bool) -> OciFixture {
                 exports: Vec::new(),
                 uses: Vec::new(),
                 isolation_mode: None,
+                bridged_services: Vec::new(),
                 api_version: "protrus/v1".into(),
                 kind: "gateway-profile".into(),
                 id: ModuleId::parse("gateway-profile").unwrap(),
@@ -3629,4 +3636,131 @@ async fn a_debug_session_stops_an_abi_2_stream_component_without_spending_its_st
         String::from_utf8_lossy(&response.body)
     );
     assert!(sessions.terminate(&session.id));
+}
+
+/// A host service a module reaches through `bridge.call` (Protean's main shared bean).
+struct HostEcho;
+
+impl protrus_runtime_wasm::async_component_host::AsyncBridgeService for HostEcho {
+    fn call(&self, input: &[u8]) -> protrus_runtime_wasm::async_component_host::BridgeFuture<'_> {
+        let mut output = b"host:".to_vec();
+        output.extend_from_slice(input);
+        Box::pin(async move { Ok(output) })
+    }
+}
+
+/// The fixture's `/bridge` route calls `bridge.call("echo", "1", "guest-bridge")`.
+fn bridged_artifact(key: &SigningKey, version: &str, bridged: &[&str]) -> SignedArtifact {
+    let mut bundle = artifact(key, version, &[]).bundle;
+    bundle.manifest.routes = vec![Route {
+        method: "GET".into(),
+        path: "/bridge".into(),
+    }];
+    bundle.manifest.bridged_services = bridged.iter().map(|value| (*value).into()).collect();
+    SignedArtifact::sign(bundle, "host-test", key).unwrap()
+}
+
+/// `deploy_request` serving the artifact's own manifest routes.
+fn bridged_request(artifact: SignedArtifact, revision: u64, expected: Option<u64>, key: &str) -> DeployRequest {
+    let routes = artifact
+        .bundle
+        .manifest
+        .routes
+        .iter()
+        .map(|route| RouteKey::parse(&route.method, &route.path).unwrap())
+        .collect();
+    let mut request = deploy_request(artifact, revision, expected, key);
+    request.routes = routes;
+    request
+}
+
+fn worker_bootstrap(
+    directory: &TestDirectory,
+    sockets: &SocketDirectory,
+    key: &SigningKey,
+    rpc_bridge: bool,
+) -> WorkerProcessBootstrapConfig {
+    WorkerProcessBootstrapConfig {
+        module_store_url: None,
+        state_root: directory.0.join("state"),
+        artifact_root: directory.0.join("artifacts"),
+        control_socket_root: sockets.0.clone(),
+        worker_program: PathBuf::from(env!("CARGO_BIN_EXE_protrus-worker")),
+        worker_args: Vec::new(),
+        allowed_capabilities: BTreeSet::new(),
+        trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(key))]),
+        database_provisioning: None,
+        config: serde_json::json!({"worker.rpc-bridge": rpc_bridge})
+            .as_object()
+            .unwrap()
+            .clone(),
+        identity: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modules_reach_declared_host_services_in_process_and_over_the_worker_rpc_bridge() {
+    let key = SigningKey::from_bytes(&[61; 32]);
+
+    // In-process: the module calls the host service directly (Protean injects the shared bean).
+    let directory = TestDirectory::new();
+    let deployment = AsyncWasmDeployment::from_config(config(&directory, &key)).unwrap();
+    deployment
+        .bridge_services
+        .register("echo", "1", std::sync::Arc::new(HostEcho))
+        .unwrap();
+    deployment
+        .deploy(bridged_request(bridged_artifact(&key, "1", &["echo@1"]), 1, None, "bridge-in-process"))
+        .unwrap();
+    let (status, body) = get(deployment.router(), "/bridge").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"host:guest-bridge");
+    // An undeclared service is not reachable even though the host registered it.
+    deployment
+        .deploy(bridged_request(bridged_artifact(&key, "2", &["other@1"]), 2, Some(1), "bridge-undeclared"))
+        .unwrap();
+    assert_ne!(get(deployment.router(), "/bridge").await.0, StatusCode::OK);
+
+    // Worker with `worker.rpc-bridge` on: the call crosses the private bridge socket.
+    let directory = TestDirectory::new();
+    let sockets = SocketDirectory(PathBuf::from(format!(
+        "/tmp/pw-bridge-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().subsec_nanos()
+    )));
+    let workers = WorkerProcessDeployment::from_config(worker_bootstrap(&directory, &sockets, &key, true))
+        .unwrap();
+    workers
+        .bridge_services
+        .register("echo", "1", std::sync::Arc::new(HostEcho))
+        .unwrap();
+    let outcome = workers
+        .service
+        .deploy(bridged_request(bridged_artifact(&key, "1", &["echo@1"]), 1, None, "bridge-worker"))
+        .unwrap();
+    assert_eq!(workers.service.isolation_mode_of(&outcome.record), "worker");
+    assert_eq!(workers.service.bridged_services(&outcome.record), ["echo@1"]);
+    let (status, body) = get(workers.application(), "/bridge").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"host:guest-bridge");
+    workers.shutdown_workers();
+
+    // Off (the default): Protean's worker does not support a module that needs shared beans.
+    let directory = TestDirectory::new();
+    let sockets = SocketDirectory(PathBuf::from(format!(
+        "/tmp/pw-nobridge-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().subsec_nanos()
+    )));
+    let workers = WorkerProcessDeployment::from_config(worker_bootstrap(&directory, &sockets, &key, false))
+        .unwrap();
+    let refused = workers
+        .service
+        .deploy(bridged_request(bridged_artifact(&key, "1", &["echo@1"]), 1, None, "bridge-off"))
+        .unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "isolation mode 'worker' does not support module 'hello' (e.g. shared-bean dependency). Deployment rejected."
+    );
+    workers.shutdown_workers();
 }

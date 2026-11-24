@@ -104,7 +104,7 @@
 | mcp.debug.enabled | RESTART_CONDITIONAL | false | P | debug 도구 실행 gate(설계 17 §5.1). 세 모드의 host가 기동 때 읽는다 |
 | mcp.authorization.resource | RESTART_CONDITIONAL | — | P | metadata endpoint 마운트 |
 | bridge.auth-enabled | RESTART_CONDITIONAL | false | X (D5) | private socket bridge가 같은 목적을 이룬다(설계 07) |
-| worker.rpc-bridge | RESTART_CONDITIONAL | false | P\* | bridge service 등록 |
+| worker.rpc-bridge | RESTART_CONDITIONAL | false | P | worker module의 host service 호출(D12). worker host가 기동 때 읽는다 |
 | worker.runtime | RESTART_CONDITIONAL | embed | X | JVM `WorkerRuntimeProvider` (embed/sidecar) |
 | module-store.backend | RESTART_CONDITIONAL | filesystem | P | 세 host가 기동 때 읽는다. `filesystem`은 `protrus-store-fs`, `jdbc`는 부트스트랩 `module_store_url`의 `protrus-store-sql`(SQLite·PostgreSQL·MySQL, 설계 03 §5). 응답 값은 연 저장소다 |
 | worker.db.auto-provision | RESTART_CONDITIONAL | false | P (non-parity 2건) | worker·OCI가 기동 때 읽는다. false면 `database_provisioning`이 있어도 scope provisioning을 만들지 않는다. true면 그 section이 있어야 한다(scope 자격증명을 쓰는 `secret_directory`는 Protean key가 없다). **non-parity**: 값을 주지 않으면 section 유무가 정한다(Java 기본 false와 다름, 기존 부트스트랩 호환). 응답 값은 기동 때 정해진 실제 상태다 |
@@ -236,6 +236,23 @@
   `packing_takes_the_first_worker_with_room_that_does_not_hold_the_module`, worker 시나리오 S5(hot swap 뒤 worker 하나)·
   S6(같은 worker의 두 module이 함께 502)·S16(용량 1이면 서로 다른 worker)·S16 min-warm(빈 worker 유지와 재사용, 0이면
   retire).
+- **D12 RPC bridge (2026-11-24, 사용자 위임).** Java의 shared bean(main application의 Spring bean)은 Protrus에서 host가
+  등록하는 bridge service다(설계 07 §6). 라이브러리 사용자는 deployment의 `bridge_services`(`HostBridgeServices`)에
+  `(service, version)`으로 handler를 등록한다. module은 서명된 manifest `bridged_services`(`service@version` 목록, Java
+  `bridgedInterfaces`)로 부를 service를 선언하고, 선언한 것만 닿는다. module status의 `needsSharedBeans`는 선언이 있으면
+  true, `bridgedInterfaces`는 그 목록이다. 실행 위치는 Java `IsolationStrategy.supports`와 같다. in-process module은 바로
+  부르고, worker module은 `worker.rpc-bridge`가 켜졌을 때만 배포된다(꺼져 있으면 `isolation mode 'worker' does not support
+  module '…' (e.g. shared-bean dependency). Deployment rejected.`). container module은 언제나 거부된다. worker module의
+  `bridge.call`은 module마다 host가 여는 private Unix socket(`<module>-<rev>.bridge.sock`, owner-only)으로 host에 전달되고,
+  host가 선언 목록을 확인한 뒤 등록된 handler를 부른다(Java main의 `/__bridge/invoke`). worker 쪽 방어로 resolver도 Java
+  worker의 `bridgedInterfaces declared but rpc-bridge is not enabled: <id>`를 낸다. non-parity 둘. ① Java는 interface FQCN을
+  proxy로 주입하고 method 호출을 reflection JSON으로 보낸다. Protrus는 named service와 canonical bytes다(설계 07 §6, Java
+  payload와 호환되지 않는다). ② Java bridge의 HMAC/token 인증(`bridge.*` key, D5에서 X)은 private socket 권한으로 대신한다.
+  사용자 영향: 지금까지 `bridge.call`은 제품 host에서 언제나 `not_found`였다. 이제 등록한 service에 닿는다. migration:
+  host service를 쓰는 module은 manifest에 `bridged_services`를 선언하고 다시 서명한다. worker에서 쓰려면 bootstrap `config`에
+  `"worker.rpc-bridge": true`. 검증: `modules_reach_declared_host_services_in_process_and_over_the_worker_rpc_bridge`
+  (in-process 직접 호출, 선언하지 않은 service 차단, worker의 socket 경유 호출, 꺼진 worker 거부),
+  `a_module_that_needs_host_services_runs_where_protean_supports_it`(container 거부, 형식 검사, status 목록).
 - **D5 bridge.** private socket과 파일 권한이 token/HMAC의 목적(인증되지 않은 호출 차단)을 네트워크 노출 없이
   달성하므로, bridge key 5개는 X다(§3 X 규칙).
 

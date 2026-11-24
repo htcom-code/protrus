@@ -99,8 +99,9 @@ Non-parity:
 
 ## Module status non-parity
 
-Rust has no Java controller FQCN, Spring shared-bean wiring, or Java RPC bridge. `ModuleStatus`
-therefore sets `controllerFqcn=null`, `needsSharedBeans=false`, and `bridgedInterfaces=[]`.
+Rust has no Java controller FQCN, so `ModuleStatus` sets `controllerFqcn=null`. Java's shared beans are host bridge
+services (design 30 D12): `bridgedInterfaces` lists the `service@version` entries the signed manifest's
+`bridged_services` declares, and `needsSharedBeans` is true when there is any.
 `mode` is the isolation mode the module runs under (`in-process`, `worker`, `container`; design 30 D10). A worker
 host runs a module whose manifest names `in-process` on `main` and the rest in workers, so one host reports both.
 `list_modules`' `mode` filter and `/platform/runtimes` use it. Earlier builds reported the constant

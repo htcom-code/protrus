@@ -14,19 +14,20 @@ use hmac::{Hmac, Mac, digest::KeyInit};
 use protrus_core::{GenerationId, ModuleId, ObservedBinding, ObservedState, Revision};
 use protrus_runtime_wasm::{
     async_component_host::{
-        AsyncDatabaseCapability, AsyncStreamBridgeRegistry, AsyncStreamBridgeService,
+        AsyncBridgeCapability, AsyncBridgeService, AsyncDatabaseCapability, AsyncStreamBridgeRegistry,
+        AsyncStreamBridgeService, BRIDGE_ROUTER, BridgeFuture,
         DebugAttach, StreamProducerFuture, invoke_component_http_async_reporting,
         invoke_component_http_stream_async_reporting,
     },
     debug_session::{DebugSessions, WorkerDebugCommand, serve_worker_debug},
     shared_lib::LinkedSharedLib,
-    component_host::{BridgeFailure, HttpLimits, HttpRequest},
+    component_host::{BridgeFailure, BridgeLimits, HttpLimits, HttpRequest},
     request_db::DbPolicy,
     stream::{DEFAULT_STREAM_TOTAL_BYTES, StreamFailure, StreamProducer},
 };
 use protrus_runtime_worker::{
     GUEST_TRAP_HEADER, Hello, MutationCommand, MutationKind, MutationReply, PROTOCOL_VERSION,
-    WORKER_LIBRARIES_ENV, WORKER_POOL_SOCKET_ENV, WorkerAgent, WorkerIdentity, WorkerLibrary,
+    BridgeCall, BridgeReply, WORKER_BRIDGE_SOCKET_ENV, WORKER_LIBRARIES_ENV, WORKER_POOL_SOCKET_ENV, WorkerAgent, WorkerIdentity, WorkerLibrary,
     WorkerModuleSpec, WorkerPoolCommand, WorkerPoolReply, WorkerStreamChunkFrame, WorkerStreamCloseFrame,
     WorkerStreamCloseReply, WorkerStreamFrameReceiver, WorkerStreamOpenFrame,
     WorkerStreamOpenReply, WorkerStreamReadFrame, WorkerStreamReadReply, WorkerStreamSessionAccept,
@@ -226,6 +227,60 @@ impl StreamProducer for RemoteStreamProducer {
     }
 }
 
+/// Forwards the module's `bridge.call`s to the host's bridge socket, one at a time.
+struct RemoteBridge {
+    socket: Arc<Mutex<std::os::unix::net::UnixStream>>,
+    next: std::sync::atomic::AtomicU64,
+}
+
+impl AsyncBridgeService for RemoteBridge {
+    fn call(&self, _input: &[u8]) -> BridgeFuture<'_> {
+        Box::pin(async {
+            Err(BridgeFailure {
+                code: "not_found".into(),
+                message: "bridge service/version is not registered".into(),
+            })
+        })
+    }
+
+    fn call_named<'a>(&'a self, service: &'a str, version: &'a str, input: &'a [u8]) -> BridgeFuture<'a> {
+        let call = BridgeCall {
+            operation_id: format!("bridge-{}", self.next.fetch_add(1, Ordering::Relaxed)),
+            service: service.to_owned(),
+            version: version.to_owned(),
+            input: input.to_vec(),
+        };
+        let socket = self.socket.clone();
+        Box::pin(async move {
+            let unavailable = |message: String| BridgeFailure {
+                code: "unavailable".into(),
+                message,
+            };
+            let reply = tokio::task::spawn_blocking(move || -> Result<BridgeReply, String> {
+                let mut socket = socket.lock().map_err(|_| "bridge socket poisoned".to_owned())?;
+                transport::write_frame(&mut *socket, &call).map_err(|error| error.to_string())?;
+                let reply: BridgeReply =
+                    transport::read_frame(&mut *socket).map_err(|error| error.to_string())?;
+                if reply.operation_id != call.operation_id {
+                    return Err("bridge reply names another call".into());
+                }
+                Ok(reply)
+            })
+            .await
+            .map_err(|error| unavailable(error.to_string()))?
+            .map_err(unavailable)?;
+            match (reply.output, reply.error_code) {
+                (Some(output), None) => Ok(output),
+                (_, Some(code)) => Err(BridgeFailure {
+                    code,
+                    message: reply.error_message.unwrap_or_default(),
+                }),
+                (None, None) => Err(unavailable("empty bridge reply".into())),
+            }
+        })
+    }
+}
+
 const MAX_HTTP_BODY: usize = 1024 * 1024;
 const MAX_ADMIN_BODY: usize = 64 * 1024;
 const STATE_ABSENT: u8 = 0;
@@ -249,6 +304,8 @@ struct WorkerHttpState {
     component_abi_version: u32,
     active: Arc<AtomicBool>,
     database: Option<AsyncDatabaseCapability>,
+    /// The host services the module reaches over the RPC bridge.
+    bridge: Option<AsyncBridgeCapability>,
     stream_bridges: AsyncStreamBridgeRegistry,
     admin: Option<Arc<WorkerAdminState>>,
     /// The debug channel's signer; set whenever the host gave the worker a control secret.
@@ -412,6 +469,7 @@ fn spec_from_env() -> Result<WorkerModuleSpec, BoxError> {
             .map(PathBuf::from),
         shared_lib_directory: env::var_os("PROTRUS_WORKER_SHARED_LIB_DIRECTORY").map(PathBuf::from),
         control_secret_file: env::var_os("PROTRUS_WORKER_CONTROL_SECRET_FILE").map(PathBuf::from),
+        bridge_socket: env::var_os(WORKER_BRIDGE_SOCKET_ENV).map(PathBuf::from),
         libraries: match env::var(WORKER_LIBRARIES_ENV) {
             Ok(libraries) => serde_json::from_str(&libraries)?,
             Err(_) => Vec::new(),
@@ -529,6 +587,7 @@ fn prepare_module(
         shared_lib_directory,
         control_secret_file,
         libraries,
+        bridge_socket,
     } = spec;
     // A container reads the mounted control secret; a process worker, the debug secret file the
     // host wrote for this module (design 17 §5.4).
@@ -590,6 +649,24 @@ fn prepare_module(
         return Err("materialized component digest does not match the signed artifact".into());
     }
     let component: Arc<[u8]> = component_bytes.into();
+    // Protean's RPC bridge: the module's `bridge.call`s go to the host over a private socket.
+    let bridge = match bridge_socket {
+        Some(path) => {
+            let socket = std::os::unix::net::UnixStream::connect(path)?;
+            socket.set_read_timeout(Some(Duration::from_secs(30)))?;
+            socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+            Some(AsyncBridgeCapability {
+                service: BRIDGE_ROUTER.into(),
+                version: BRIDGE_ROUTER.into(),
+                handler: Arc::new(RemoteBridge {
+                    socket: Arc::new(Mutex::new(socket)),
+                    next: std::sync::atomic::AtomicU64::new(1),
+                }),
+                limits: BridgeLimits::default(),
+            })
+        }
+        None => None,
+    };
     // LIBRARY modules link first, then shared libs, as on the host (design 01 §6).
     let mut linked = linked_libraries(&libraries, &dependency_generations)?;
     linked.extend(shared_libs(shared_lib_directory, &dependency_generations)?);
@@ -768,6 +845,7 @@ fn prepare_module(
             component_abi_version,
             active: worker_active.clone(),
             database,
+            bridge,
             stream_bridges,
             admin,
             admin_auth,
@@ -843,7 +921,7 @@ async fn handle_http(State(state): State<WorkerHttpState>, request: Request<Body
             Some(Duration::from_secs(30)),
             protrus_runtime_wasm::component_host::CancellationToken::default(),
             state.database.as_ref(),
-            None,
+            state.bridge.as_ref(),
             &on_trap,
             debug,
         )

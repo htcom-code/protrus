@@ -2,3 +2,6 @@ target/
 /artifacts/
 /poc/component-echo/src/bindings.rs
 /poc/module-component/src/bindings.rs
+
+# Agent working notes are kept locally, not in the public repository.
+AGENTS.md

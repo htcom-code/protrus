@@ -106,7 +106,7 @@ Protean `VerificationGate`를 이식한다. module이 plan을 선언하면 후�
   <m>B` 그대로다. Linux는 `/proc/self/statm`의 현재 RSS, 그 밖의 Unix는 `getrusage`의 최대 RSS다. Java도 GC 잡음 때문에
   정밀하지 않다고 하므로 넉넉한 값을 권장한다.
 
-**non-parity** (brain `knowledge/protrus/protean-differences` 레지스터에도 기록)
+**non-parity**
 
 | Java | Rust | 사용자 영향 | 검증 |
 | --- | --- | --- | --- |

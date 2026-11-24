@@ -152,14 +152,18 @@ protected resource metadata at `/.well-known/oauth-protected-resource`, with
 the live `mcp.authorization.authorization-servers`, `scopes-supported`, and
 `bearer-methods-supported` (default `["header"]`) lists.
 
-The debug tools `debug.frames`, `debug.await_stop`, and `debug.traps` are
-always listed and refuse with `DEBUG_DISABLED` unless `mcp.debug.enabled: true`
-is in the bootstrap `config` map (it needs a restart). They read the guest traps
-the `async-wasm` execution mode records: the last trap of a module (`id`) with
-its Wasm frames, the next one (`timeoutMs`, default 10000), or the most recent
-across modules. Frames carry source file names and lines when the module was
-built with DWARF. Breakpoints, stepping, and evaluation are not available on
-Wasm; in `worker` and `oci` the tools stay disabled (design 17 §5.1).
+The debug tools (`debug.list_sessions`, `debug.launch`, `debug.set_breakpoint`,
+`debug.continue`, `debug.step`, `debug.await_stop`, `debug.frames`,
+`debug.get_variables`, `debug.terminate`, `debug.traps`) are always listed and
+refuse with `DEBUG_DISABLED` unless `mcp.debug.enabled: true` is in the bootstrap
+`config` map (it needs a restart). Guest traps are recorded on every execution
+mode (workers and containers report them to the host proxy): the last trap of a
+module (`id`) with its Wasm frames, the next one (`timeoutMs`, default 10000), or
+the most recent across modules. Frames carry source file names and lines when the
+module was built with DWARF. Interactive sessions (breakpoints, stepping, frames,
+variables) open where the module runs: in the host for in-process modules, in the
+module's worker or container otherwise. Evaluation and redefinition have no Wasm
+counterpart (design 17 §5).
 
 The shared-lib tools (`protean.deploy_shared_lib`, `list_shared_libs`,
 `get_shared_lib`, `remove_shared_lib`) and `/platform/shared-libs` manage the

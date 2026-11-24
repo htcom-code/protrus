@@ -1,10 +1,10 @@
 # Async SQLx scope pool operations
 
-This guide applies to embedding hosts that already compose the async Wasm data plane and inject
-`AsyncDatabaseCapability`. The current `protrus-host` binary serves OCI workers through
-`router_with_worker_dispatch`; it does not activate async Wasm components or consume SQLx pools.
-Adding pool values to its bootstrap config alone would have no effect. Production `protrus-host`
-support depends on a separate decision and implementation for async Wasm deployment composition.
+This guide covers the SQLx scope pools behind the async Wasm data plane's `AsyncDatabaseCapability`.
+The `protrus-host` binary composes it for `execution_mode: "async-wasm"`, where the bootstrap's
+`sqlite_scopes` and `module_db_scopes` grant SQLite scopes to modules; embedding hosts can inject
+their own pools the same way. Worker and container modules reach scoped PostgreSQL/MySQL databases
+through provisioning instead (see `docs/guide/09-databases.md`).
 
 `protrus-store-sqlx` uses host-owned pools mapped to exact `scope` names. It does not create or
 delete databases, schemas, users, or grants. The host must provision a dedicated database identity

@@ -3296,8 +3296,9 @@ async fn a_worker_debug_session_stops_a_request_in_the_worker_and_skips_the_requ
         .set_breakpoint(&session, BreakpointSpec::Function(handler.clone()))
         .await
         .unwrap();
-    // The watchdog is shorter than the pause below; a debugged module's requests skip it.
-    deployment.worker_proxy.set_request_timeout_millis(300);
+    // The watchdog is shorter than the pause below; a debugged module's requests skip it. It
+    // still leaves room for an ordinary request, which compiles the component on a slow runner.
+    deployment.worker_proxy.set_request_timeout_millis(2_000);
 
     let request = tokio::spawn(get(deployment.application(), "/hello"));
     let stop = relay
@@ -3308,7 +3309,7 @@ async fn a_worker_debug_session_stops_a_request_in_the_worker_and_skips_the_requ
     assert_eq!((stop.module_id.as_str(), stop.revision), ("hello", 1));
     assert_eq!(stop.frames[0].function, handler);
     assert!(!stop.frames[0].locals.is_empty(), "the worker reads the handler's locals");
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
     assert!(!request.is_finished(), "the request waits at the breakpoint");
     assert_eq!(relay.current(&session).await.unwrap().as_deref(), Some(&*stop));
     let listed = relay.list().await;

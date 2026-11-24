@@ -1204,6 +1204,23 @@ impl OciWorkerLaunch {
 
 #[cfg(test)]
 mod tests {
+    /// Writes an executable fake `docker` at `path`. A separate `cp` process creates the file, so
+    /// this test process never holds a write handle on it: on Linux a concurrent test's fork could
+    /// inherit that handle and make running the script fail with `Text file busy`.
+    #[cfg(unix)]
+    fn fake_docker(path: &std::path::Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let source = path.with_extension("src");
+        std::fs::write(&source, script).unwrap();
+        assert!(std::process::Command::new("cp")
+            .arg(&source)
+            .arg(path)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     use super::*;
     use protrus_runtime_worker::{PROTOCOL_VERSION, WorkerHttpTarget};
     use std::{
@@ -1633,7 +1650,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn docker_cli_removes_a_stale_deterministic_name_before_run() {
-        use std::{fs, os::unix::fs::PermissionsExt};
+        use std::fs;
 
         let base = std::env::temp_dir().join(format!(
             "protrus-oci-reconcile-{}-{}",
@@ -1646,16 +1663,14 @@ mod tests {
         fs::create_dir(&base).unwrap();
         let log = base.join("docker.log");
         let script = base.join("docker");
-        fs::write(
+        fake_docker(
             &script,
             format!(
                 "#!/bin/sh\nprintf '%s ' \"$@\" >> {}\nprintf '\\n' >> {}\nexit 1\n",
                 log.display(),
                 log.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+            ).as_ref(),
+        );
         let engine = DockerCliEngine {
             binary: script,
             ..Default::default()
@@ -1676,18 +1691,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn docker_cli_stops_the_primary_and_associated_runtimes_together() {
-        use std::{fs, os::unix::fs::PermissionsExt};
+        use std::fs;
 
         let base = std::env::temp_dir().join(format!("protrus-oci-stop-{}", std::process::id()));
         fs::create_dir(&base).unwrap();
         let log = base.join("docker.log");
         let script = base.join("docker");
-        fs::write(
+        fake_docker(
             &script,
-            format!("#!/bin/sh\nprintf '%s ' \"$@\" > {}\n", log.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+            format!("#!/bin/sh\nprintf '%s ' \"$@\" > {}\n", log.display()).as_ref(),
+        );
         let engine = DockerCliEngine {
             binary: script,
             ..Default::default()
@@ -1707,17 +1720,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn gateway_pair_is_not_running_when_an_associated_runtime_exits() {
-        use std::{fs, os::unix::fs::PermissionsExt};
+        use std::fs;
 
         let base = std::env::temp_dir().join(format!("protrus-oci-running-{}", std::process::id()));
         fs::create_dir(&base).unwrap();
         let script = base.join("docker");
-        fs::write(
+        fake_docker(
             &script,
-            "#!/bin/sh\nif [ \"$4\" = gateway ]; then echo false; else echo true; fi\n",
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+            "#!/bin/sh\nif [ \"$4\" = gateway ]; then echo false; else echo true; fi\n".as_ref(),
+        );
         let engine = DockerCliEngine {
             binary: script,
             ..Default::default()

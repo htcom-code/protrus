@@ -179,6 +179,9 @@ pub struct OciWorkerLaunch {
     /// The host's shared-lib blob directory, mounted read-only at the same path; the worker
     /// reads the bytes of each `shared-lib:` generation it is launched with (design 17 §4.4).
     pub shared_lib_directory: Option<PathBuf>,
+    /// The LIBRARY modules the module `uses` (design 01 §6): each library's materialized
+    /// artifact is mounted read-only at the same path and named to the worker.
+    pub libraries: Vec<protrus_runtime_worker::WorkerLibrary>,
     pub profile: OciSecurityProfile,
     pub worker_expectation: WorkerExpectation,
 }
@@ -522,6 +525,22 @@ impl DockerCliEngine {
             args.push(format!("{}:{}:ro", directory.display(), directory.display()));
             args.push("-e".into());
             args.push(format!("PROTRUS_WORKER_SHARED_LIB_DIRECTORY={}", directory.display()));
+        }
+        if !launch.libraries.is_empty() {
+            for library in &launch.libraries {
+                args.push("-v".into());
+                args.push(format!(
+                    "{}:{}:ro",
+                    library.directory.display(),
+                    library.directory.display()
+                ));
+            }
+            args.push("-e".into());
+            args.push(format!(
+                "{}={}",
+                protrus_runtime_worker::WORKER_LIBRARIES_ENV,
+                serde_json::to_string(&launch.libraries).expect("libraries are serializable")
+            ));
         }
         if let Some(database_file) = &launch.database_credential_file {
             args.push("-v".into());
@@ -1247,6 +1266,7 @@ mod tests {
             database_scope: None,
             database_credential_file: None,
             shared_lib_directory: None,
+            libraries: Vec::new(),
             profile: OciSecurityProfile {
                 run_as_non_root: true,
                 read_only_rootfs: true,
@@ -2532,6 +2552,28 @@ mod tests {
             relative_libs.validate(),
             Err(OciLaunchError::InvalidHostPaths)
         );
+    }
+
+    #[test]
+    fn libraries_are_mounted_read_only_and_named_to_the_worker() {
+        let engine = DockerCliEngine::default();
+        let args = engine.run_args(&launch(), "protrus-oci-worker-6", true, None);
+        assert!(!args.iter().any(|arg| arg.contains(protrus_runtime_worker::WORKER_LIBRARIES_ENV)));
+        let mut with_libraries = launch();
+        with_libraries.libraries = vec![protrus_runtime_worker::WorkerLibrary {
+            name: "pricing-lib".into(),
+            directory: "/private/artifacts/sha256-ab".into(),
+            component_digest: "sha256:cd".into(),
+        }];
+        let args = engine.run_args(&with_libraries, "protrus-oci-worker-6", true, None);
+        assert!(args.windows(2).any(|args| args
+            == ["-v", "/private/artifacts/sha256-ab:/private/artifacts/sha256-ab:ro"]));
+        let named = args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("PROTRUS_WORKER_LIBRARIES="))
+            .expect("libraries are named to the worker");
+        let named: Vec<protrus_runtime_worker::WorkerLibrary> = serde_json::from_str(named).unwrap();
+        assert_eq!(named, with_libraries.libraries);
     }
 
     #[test]

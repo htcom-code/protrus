@@ -26,7 +26,7 @@
   },
   "not_applicable": [
     {"id": "S4 consumer version", "reason": "Java keeps the consumer's version and advances only boundLibraryGenerations (Plan A1); Protrus redeploys the consumer under the next revision on the same artifact (design 01 §6, as for shared libs in design 17 §4.4)."},
-    {"id": "S6/S7", "reason": "LIBRARY modules and `uses` run on the in-process topology (design 01 §6); worker and OCI consumers are a follow-up."}
+    {"id": "S6/S7", "reason": "This manifest runs the async-wasm host. Worker consumers run in shared-module-worker-mcp.json and container consumers in the container scenario's LIBRARY steps; S7 needs the scope model (PostgreSQL/MySQL admin)."}
   ],
   "steps": [
     {"id": "S2", "note": "a consumer before its library: Protean's resolveParentTier error",

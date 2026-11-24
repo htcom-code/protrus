@@ -1286,7 +1286,23 @@ pub struct WorkerLaunch {
     /// Owner-only file holding the secret that signs the worker's debug channel (design 17
     /// §5.4). The process factory writes a fresh one for every spawn.
     pub control_secret_file: Option<PathBuf>,
+    /// The LIBRARY modules this module `uses`, linked before its shared libs (design 01 §6).
+    pub libraries: Vec<WorkerLibrary>,
 }
+
+/// One LIBRARY a worker module links (Protean pushes a library's sources to the worker of each
+/// dependent). `directory` is the host's read-only materialization of the library's signed
+/// artifact; the worker checks its `component.wasm` against `component_digest`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerLibrary {
+    /// The library's module id, the name it links under.
+    pub name: String,
+    pub directory: PathBuf,
+    pub component_digest: String,
+}
+
+/// The environment variable a single-module worker reads its libraries from (JSON).
+pub const WORKER_LIBRARIES_ENV: &str = "PROTRUS_WORKER_LIBRARIES";
 
 /// One module as a pooled worker process loads it (Protean packing, `worker.modules-per-worker`):
 /// what `WorkerLaunch` passes a single-module worker in its environment. The worker brings the
@@ -1312,6 +1328,8 @@ pub struct WorkerModuleSpec {
     pub shared_lib_directory: Option<PathBuf>,
     #[serde(default)]
     pub control_secret_file: Option<PathBuf>,
+    #[serde(default)]
+    pub libraries: Vec<WorkerLibrary>,
 }
 
 impl WorkerLaunch {
@@ -1332,6 +1350,7 @@ impl WorkerLaunch {
             database_credential_file: self.database_credential_file.clone(),
             shared_lib_directory: self.shared_lib_directory.clone(),
             control_secret_file: self.control_secret_file.clone(),
+            libraries: self.libraries.clone(),
         }
     }
 }
@@ -1734,6 +1753,12 @@ impl WorkerSupervisor {
         }
         if let Some(path) = &launch.control_secret_file {
             command.env("PROTRUS_WORKER_CONTROL_SECRET_FILE", path);
+        }
+        if !launch.libraries.is_empty() {
+            command.env(
+                WORKER_LIBRARIES_ENV,
+                serde_json::to_string(&launch.libraries).expect("libraries are serializable"),
+            );
         }
         let child = command.spawn()?;
         let status = WorkerStatus {
@@ -3414,6 +3439,7 @@ mod tests {
             database_credential_file: None,
             shared_lib_directory: None,
             control_secret_file: None,
+            libraries: Vec::new(),
         }
     }
 
@@ -3928,6 +3954,7 @@ mod tests {
                     database_credential_file: None,
                     shared_lib_directory: None,
                     control_secret_file: None,
+                    libraries: Vec::new(),
                 },
                 "runtime-exited",
             )

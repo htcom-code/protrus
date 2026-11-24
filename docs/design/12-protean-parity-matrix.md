@@ -7,7 +7,7 @@
 | Protean 표면 | Protrus 상태 | 설계 위치 | 구현 단계 |
 | --- | --- | --- | --- |
 | 동적 module install/update/uninstall | 이식 | 00, 04, 08 | M1 |
-| descriptor FS/JDBC persistence/history | 이식 | 03, 09 | M0 / M5 |
+| descriptor FS/JDBC persistence/history | 이식 | 03 §5, 09 | M0 / M5 — FS(`protrus-store-fs`)·SQL(`protrus-store-sql`, SQLite·PostgreSQL·MySQL) 완료 |
 | runtime Java compile | 대체 | 00, 01, 07 | prebuilt WASM/native artifact |
 | module resources/live reload | 이식(제한) | 03, 04 | M2 이후; resource-only route target swap |
 | dynamic MVC mapping | 대체 | 01, 04 | immutable route table |

@@ -5,6 +5,16 @@ pairs. It preserves the existing `/platform` control-plane paths; its JSON
 bootstrap file is a host-private deployment input, not a Java configuration
 property or a new public API.
 
+## Module store
+
+Module records live under `state_root` (or `module-store.dir`) by default. To keep them in a
+database, as Protean's `module-store.backend=jdbc` does, set `"module_store_url"` in the bootstrap
+(`sqlite:///srv/protrus/modules.db?mode=rwc`, `postgres://user:pass@db/protrus` or
+`mysql://user:pass@db/protrus`) and `"config": {"module-store.backend": "jdbc"}`. The host creates
+the `module` and `module_version` tables if they are missing and checks the column types at
+startup. A MySQL account must use `mysql_native_password` unless the connection uses TLS. Scope
+records stay under `state_root/scopes` either way (design 03 §5).
+
 ## Prepare host-owned inputs
 
 1. Publish the signed worker component artifact to the filesystem repository

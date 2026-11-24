@@ -1,0 +1,46 @@
+{
+  "scenario": "module-store-mcp",
+  "source": "java_mcp/SCENARIO-configuration.md (C32)",
+  "host": {
+    "execution_mode": "async-wasm",
+    "allowed_capabilities": [],
+    "module_store_url": "sqlite://${state}/modules.db?mode=rwc",
+    "config": {"mcp.enabled": true, "module-store.backend": "jdbc"}
+  },
+  "operator": {"principal": "scenario-operator",
+               "why": "The host binary opens reads and requires its configured identity for changes (design 17); Java's default authorizer allows all."},
+  "artifacts": {
+    "wk-calc-1": {"module": "wk-calc", "version": "1", "component": "wk-calc", "revision": 1,
+                  "routes": [{"method": "POST", "path": "/wk/square"}]},
+    "wk-calc-2": {"module": "wk-calc", "version": "2", "component": "wk-calc-v2", "revision": 2,
+                  "expected_revision": 1, "routes": [{"method": "POST", "path": "/wk/square"}]}
+  },
+  "not_applicable": [
+    {"id": "C32 Postgres boot", "reason": "Java's finding is a demo bean that assumes H2; Protrus has no such bean. PostgreSQL and MySQL are covered by the protrus-store-sql contract tests."}
+  ],
+  "steps": [
+    {"id": "C32", "note": "the host reports the store it opened (SQLite stands in for Java's H2 file datasource)",
+     "do": {"mcp": "config.get", "arguments": {"key": "module-store.dialect"}},
+     "expect": {"is_error": false, "structured": {"key": "module-store.dialect", "value": "sqlite"}}},
+    {"id": "C32", "do": {"mcp": "config.get", "arguments": {"key": "module-store.backend"}},
+     "expect": {"is_error": false, "structured": {"key": "module-store.backend", "value": "jdbc"}}},
+    {"id": "C32", "do": {"mcp": "protean.deploy_module", "deploy": "wk-calc-1"},
+     "expect": {"is_error": false, "text_contains": "Module wk-calc deployed (ACTIVE)"}},
+    {"id": "C32", "do": {"mcp": "protean.update_module", "deploy": "wk-calc-2"},
+     "expect": {"is_error": false, "structured": {"id": "wk-calc", "version": "2"}}},
+    {"id": "C32", "note": "restart on the same store, no redeploy: reconcile revives the module from the SQL store",
+     "do": {"restart_host": true}, "expect": {}},
+    {"id": "C32", "do": {"http": "POST", "path": "/wk/square", "body": "9"}, "until_ms": 10000,
+     "expect": {"status": 200, "body": "square=81 v2"}},
+    {"id": "C32", "note": "the history survives the restart too",
+     "do": {"mcp": "protean.module_versions", "arguments": {"id": "wk-calc"}},
+     "expect": {"is_error": false, "structured": {"versions": [{"version": "2"}, {"version": "1"}]}}},
+    {"id": "C32",
+     "do": {"mcp": "protean.rollback_module", "arguments": {"id": "wk-calc", "version": "1"}},
+     "expect": {"is_error": false}},
+    {"id": "C32", "do": {"http": "POST", "path": "/wk/square", "body": "9"},
+     "expect": {"status": 200, "body": "square=81"}},
+    {"id": "Cleanup", "do": {"mcp": "protean.uninstall_module", "arguments": {"id": "wk-calc"}},
+     "expect": {"is_error": false}}
+  ]
+}

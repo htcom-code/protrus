@@ -8,6 +8,7 @@ use protrus_core::{
     DependencyRegistry, ModuleId, ModuleRecord, ModuleStore, Revision, RuntimeBackend, RuntimeError,
 };
 pub mod db_scope;
+pub mod module_store;
 pub mod runtime_config;
 pub mod shared_lib;
 pub mod worker_debug;
@@ -39,6 +40,8 @@ use protrus_runtime_worker::{PROTOCOL_VERSION, WorkerExpectation, WorkerHttpProx
 use protrus_runtime_worker::{
     WorkerLaunch, WorkerProcessConfig, WorkerProcessResolver, WorkerProcessRuntimeFactory,
 };
+use module_store::HostModuleStore;
+#[allow(unused_imports)]
 use protrus_store_fs::FsModuleStore;
 use protrus_store_sqlx::SqliteExecutor;
 use protrus_web::{
@@ -69,6 +72,10 @@ use std::{
 #[derive(Clone, Debug, Deserialize)]
 pub struct HostBootstrapConfig {
     pub state_root: PathBuf,
+    /// Protean `module-store.backend=jdbc`: the SQL module store's URL (`sqlite:`, `postgres:` or
+    /// `mysql:`), where Protean uses `spring.datasource` (design 03 §5). Absent keeps the file store.
+    #[serde(default)]
+    pub module_store_url: Option<String>,
     pub artifact_root: PathBuf,
     pub control_socket_root: PathBuf,
     pub control_secret_file: PathBuf,
@@ -193,6 +200,10 @@ impl HostBootstrapConfig {
 #[derive(Clone, Debug, Deserialize)]
 pub struct AsyncWasmBootstrapConfig {
     pub state_root: PathBuf,
+    /// Protean `module-store.backend=jdbc`: the SQL module store's URL (`sqlite:`, `postgres:` or
+    /// `mysql:`), where Protean uses `spring.datasource` (design 03 §5). Absent keeps the file store.
+    #[serde(default)]
+    pub module_store_url: Option<String>,
     pub artifact_root: PathBuf,
     pub trusted_signers_hex: BTreeMap<String, String>,
     #[serde(default)]
@@ -424,7 +435,7 @@ impl RuntimeBackend for AsyncWasmRuntimeBackend {
     }
 }
 
-type AsyncWasmService = DeploymentService<FsModuleStore, AsyncWasmRuntimeBackend>;
+type AsyncWasmService = DeploymentService<HostModuleStore, AsyncWasmRuntimeBackend>;
 
 /// Protean's `SharedLibInvalidator` (design 17 §4.4): after a lib is replaced or removed, and
 /// while `module.shared-lib.eager-invalidation` is on, each module bound to the previous bytes is
@@ -559,7 +570,7 @@ impl AsyncWasmDeployment {
             Arc::new(CapabilityPolicyGate::new(config.allowed_capabilities).following(gate_switches.clone())),
         ]);
         let service = DeploymentService::new_with_dependencies_and_artifacts(
-            FsModuleStore::new(config.state_root),
+            module_store::ModuleStoreSettings::resolve(&config.state_root, &config.config, config.module_store_url.as_deref())?.open()?,
             AsyncWasmRuntimeBackend,
             routes,
             gates,
@@ -993,7 +1004,7 @@ pub fn docker_engine_with_verified_gateway(
 /// `DeploymentService<OciRuntimeFactory<...>>`; this value intentionally does
 /// not start a public listener.
 pub struct DockerOciBootstrap {
-    pub module_store: FsModuleStore,
+    pub module_store: HostModuleStore,
     pub artifacts: Arc<dyn ArtifactRepository>,
     pub engine: DockerCliEngine,
     pub resolver: VerifiedOciLaunchPolicy,
@@ -1071,7 +1082,7 @@ impl DockerOciBootstrap {
             shared_libs: None,
         };
         Ok(Self {
-            module_store: FsModuleStore::new(config.state_root),
+            module_store: module_store::ModuleStoreSettings::resolve(&config.state_root, &config.config, config.module_store_url.as_deref())?.open()?,
             artifacts,
             engine,
             gate_switches: resolver.gate_switches.clone(),
@@ -1145,7 +1156,7 @@ impl DockerOciBootstrap {
 pub struct DockerOciDeployment {
     pub service: Arc<
         DeploymentService<
-            FsModuleStore,
+            HostModuleStore,
             Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
         >,
     >,
@@ -1210,6 +1221,10 @@ impl DockerOciDeployment {
 #[derive(Clone, Debug, Deserialize)]
 pub struct WorkerProcessBootstrapConfig {
     pub state_root: PathBuf,
+    /// Protean `module-store.backend=jdbc`: the SQL module store's URL (`sqlite:`, `postgres:` or
+    /// `mysql:`), where Protean uses `spring.datasource` (design 03 §5). Absent keeps the file store.
+    #[serde(default)]
+    pub module_store_url: Option<String>,
     pub artifact_root: PathBuf,
     pub control_socket_root: PathBuf,
     pub worker_program: PathBuf,
@@ -1694,7 +1709,7 @@ impl WorkerProcessResolver for VerifiedWorkerLaunchPolicy {
 }
 
 type ProcessWorkerFactory = WorkerProcessRuntimeFactory<VerifiedWorkerLaunchPolicy>;
-type ProcessWorkerService = DeploymentService<FsModuleStore, Arc<ProcessWorkerFactory>>;
+type ProcessWorkerService = DeploymentService<HostModuleStore, Arc<ProcessWorkerFactory>>;
 
 /// Signed deployment composition for local process workers. Its route registry and proxy are the
 /// same objects used by the `/platform` host router.
@@ -1882,7 +1897,7 @@ impl WorkerProcessDeployment {
             Arc::new(CapabilityPolicyGate::new(config.allowed_capabilities).following(gate_switches.clone())),
         ]);
         let service = DeploymentService::new_with_dependencies_and_artifacts(
-            FsModuleStore::new(config.state_root),
+            module_store::ModuleStoreSettings::resolve(&config.state_root, &config.config, config.module_store_url.as_deref())?.open()?,
             factory.clone(),
             router.clone(),
             gates,
@@ -2044,7 +2059,7 @@ fn clear_stale_worker_socket(path: &std::path::Path) -> Result<(), String> {
 pub struct DockerOciControlPlane {
     service: Arc<
         DeploymentService<
-            FsModuleStore,
+            HostModuleStore,
             Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
         >,
     >,
@@ -2145,7 +2160,7 @@ impl DockerOciControlPlane {
         &self,
     ) -> &Arc<
         DeploymentService<
-            FsModuleStore,
+            HostModuleStore,
             Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
         >,
     > {
@@ -2622,14 +2637,14 @@ where
 struct RegisteredOciFactoryWatch {
     inner: OciCrashWatcher<
         DockerCliEngine,
-        ReapingDeploymentReconcileTrigger<FsModuleStore, DockerCliEngine, VerifiedOciLaunchPolicy>,
+        ReapingDeploymentReconcileTrigger<HostModuleStore, DockerCliEngine, VerifiedOciLaunchPolicy>,
     >,
     runtime_id: String,
     record: ModuleRecord,
     factory: Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
     service: Arc<
         DeploymentService<
-            FsModuleStore,
+            HostModuleStore,
             Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
         >,
     >,
@@ -2644,7 +2659,7 @@ impl RegisteredOciFactoryWatch {
         factory: Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
         service: Arc<
             DeploymentService<
-                FsModuleStore,
+                HostModuleStore,
                 Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
             >,
         >,
@@ -3352,6 +3367,7 @@ mod tests {
     #[test]
     fn bootstrap_config_rejects_relative_paths_and_invalid_signers() {
         let config = HostBootstrapConfig {
+        module_store_url: None,
             state_root: "relative".into(),
             artifact_root: "/private/artifacts".into(),
             control_socket_root: "/private/control".into(),
@@ -3443,6 +3459,7 @@ mod tests {
         let repository = FsArtifactRepository::new(&root);
         let profile_digest = repository.publish(&profile).unwrap();
         let config = HostBootstrapConfig {
+        module_store_url: None,
             state_root: root.clone(),
             artifact_root: root.join("materialized"),
             control_socket_root: root.join("control"),

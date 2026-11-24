@@ -5,6 +5,7 @@ members = [
   "crates/protrus-artifact",
   "crates/protrus-store-fs",
   "crates/protrus-store-sqlx",
+  "crates/protrus-store-sql",
   "crates/protrus-router",
   "crates/protrus-gate",
   "crates/protrus-testkit",

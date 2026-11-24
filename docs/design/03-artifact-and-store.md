@@ -132,6 +132,37 @@ current pointer만 읽는다. staging, `.tmp`, complete marker가 없는 artifac
 - multi-process filesystem semantics와 atomic rename 보장은 P0에서 지원 filesystem 목록으로 제한하고,
   NFS/SMB는 명시적으로 unsupported로 시작한다.
 
+### SQL 저장소 (Protean `JdbcModuleStore`, 2026-11-24)
+
+`module-store.backend=jdbc`면 host는 파일 저장소 대신 `protrus-store-sql::SqlModuleStore`를 연다. 연결 URL은 부트스트랩
+`module_store_url`(`sqlite:`, `postgres:`, `mysql:`)이다. Java는 앱 datasource(`spring.datasource`)를 쓰지만 Protrus에는
+그것이 없다. 세 key는 기동 때 한 번 읽는다(`protrus_host::module_store`).
+
+- **테이블.** Java와 같은 이름: `module(id PK, revision, desired_state, record_json)`,
+  `module_version(seq 자동 증가, module_id, revision, saved_at, desired_state, record_json)`. 매 기동 `CREATE TABLE IF NOT
+  EXISTS`이고 migration 도구는 없다(Java와 같다). 각 행은 `ModuleRecord` 전체의 JSON이다(Java는 descriptor 전체).
+  Java의 `version`(문자열) 자리에 revision을 둔다.
+- **dialect.** sqlite(Java H2 자리), postgresql, mysql. `module-store.dialect`가 있으면 그것(`postgres` 별칭), 없으면 URL
+  scheme으로 찾는다. 모르는 vendor는 기동 오류다. `h2`는 JVM 데이터베이스라 sqlite를 쓰라는 오류다. 기동 때 Java
+  `verifyDialect`처럼 128 KiB probe 두 행을 넣어 잘림과 `seq` 증가를 확인하고 rollback한다.
+- **save.** history 행(같은 revision이면 교체) → current 행 update, 없으면 insert. Java와 달리 **한 transaction**이다. 그래서
+  crash가 history 없는 current를 남기지 않는다. list는 `desired_state`로 거르고 id 순, history는 revision 내림차순이다.
+- **호출.** `ModuleStore`는 동기이고 async runtime 안에서도 불리므로, 저장소가 자기 thread·runtime·connection pool을 갖고
+  호출을 넘겨받는다.
+- **파일 저장소 위치.** `module-store.dir`가 있으면 그 절대경로, 비어 있으면 `state_root`다. jdbc일 때는 쓰지 않는다.
+
+| Java | Protrus | 사용자 영향 | 검증 |
+| --- | --- | --- | --- |
+| datasource는 `spring.datasource` | 부트스트랩 `module_store_url` | 설정 위치가 다르다. jdbc인데 URL이 없거나, URL이 있는데 jdbc가 아니면 기동 오류 | `the_keys_pick_the_store_like_protean_backend_and_dir` |
+| H2 | SQLite | `h2`를 고르면 기동 오류 | `dialects_resolve_like_protean` |
+| history·current 저장이 각각 autocommit | 한 transaction | 중간 crash에도 둘이 어긋나지 않는다(강화) | contract 테스트 3종 |
+| scope 저장소도 backend를 따름(`JdbcScopeStore`) | scope 기록은 계속 `<state_root>/scopes` 파일 | jdbc여도 `state_root`가 필요하다 | — |
+| MySQL은 드라이버 기본 인증 | RSA 비밀번호 교환을 끔(`rsa` crate RUSTSEC-2023-0071) | TLS를 쓰거나 계정을 `mysql_native_password`로 둔다 | `mysql_store_keeps_the_module_store_contract` |
+
+검증: `protrus-store-sql`의 계약 테스트(SQLite 항상, PostgreSQL 16·MySQL 8.0은 Docker가 있으면 실제 컨테이너), host
+`module_store` 단위 테스트, 시나리오 `module-store-mcp.json`(Java C32: jdbc로 배포 → 재배포 없이 재기동 → 같은 store에서
+reconcile로 되살아나고 history·rollback도 유지).
+
 ## 6. P0 acceptance tests
 
 1. canonical bytes는 map key 순서·pretty formatting이 달라도 같고, array/route 순서 변경에는 달라진다.

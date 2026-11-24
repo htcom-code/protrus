@@ -762,6 +762,7 @@ fn run(manifest: &str) {
         let mut host = serde_json::to_string(&scenario.host)
             .unwrap()
             .replace("${sockets}", sockets.to_str().unwrap())
+            .replace("${state}", directory.0.to_str().unwrap())
             .replace("${worker_program}", env!("CARGO_BIN_EXE_protrus-worker"));
         let mut substitutions: Vec<(&'static str, String)> = Vec::new();
         let _oci = (scenario.host["execution_mode"] == "oci").then(|| {
@@ -1033,6 +1034,11 @@ fn java_mcp_config_reload_scenario() {
 #[ignore = "builds the production Linux worker image and runs signed OCI pairs in Docker"]
 fn java_mcp_container_scenario() {
     run("container-mcp.json");
+}
+
+#[test]
+fn java_mcp_module_store_scenario() {
+    run("module-store-mcp.json");
 }
 
 #[test]

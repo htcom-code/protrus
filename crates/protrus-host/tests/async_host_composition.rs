@@ -116,6 +116,7 @@ fn key_hex(key: &SigningKey) -> String {
 
 fn config(directory: &TestDirectory, key: &SigningKey) -> AsyncWasmBootstrapConfig {
     AsyncWasmBootstrapConfig {
+        module_store_url: None,
         state_root: directory.0.join("state"),
         artifact_root: directory.0.join("artifacts"),
         trusted_signers_hex: BTreeMap::from([("host-test".into(), key_hex(key))]),
@@ -671,6 +672,7 @@ async fn gate_three_checks_a_worker_candidate_before_it_is_routed() {
     )));
     let key = SigningKey::from_bytes(&[59; 32]);
     let deployment = WorkerProcessDeployment::from_config(WorkerProcessBootstrapConfig {
+        module_store_url: None,
         state_root: directory.0.join("state"),
         artifact_root: directory.0.join("artifacts"),
         control_socket_root: sockets.0.clone(),
@@ -875,6 +877,7 @@ async fn a_worker_links_its_declared_shared_lib_and_a_change_relaunches_it() {
         protrus_host::shared_lib::SharedLibStore::open(directory.0.join("libs"), BTreeMap::new()).unwrap(),
     );
     let worker_config = WorkerProcessBootstrapConfig {
+        module_store_url: None,
         state_root: directory.0.join("state"),
         artifact_root: directory.0.join("artifacts"),
         control_socket_root: sockets.0.clone(),
@@ -1123,6 +1126,7 @@ async fn signed_worker_deployment_composes_ready_endpoint_into_host_route_and_dr
     let key = SigningKey::from_bytes(&[41; 32]);
     let worker_program = PathBuf::from(env!("CARGO_BIN_EXE_protrus-worker"));
     let worker_config = WorkerProcessBootstrapConfig {
+        module_store_url: None,
         state_root: directory.0.join("state"),
         artifact_root: directory.0.join("artifacts"),
         control_socket_root: sockets.0.clone(),
@@ -1247,6 +1251,7 @@ async fn signed_worker_dependency_update_keeps_old_route_on_failed_consumer() {
     )));
     let key = SigningKey::from_bytes(&[51; 32]);
     let deployment = WorkerProcessDeployment::from_config(WorkerProcessBootstrapConfig {
+        module_store_url: None,
         state_root: directory.0.join("state"),
         artifact_root: directory.0.join("artifacts"),
         control_socket_root: sockets.0.clone(),
@@ -1547,6 +1552,7 @@ async fn signed_worker_stream_component_reads_registered_host_service() {
     )));
     let key = SigningKey::from_bytes(&[49; 32]);
     let deployment = WorkerProcessDeployment::from_config(WorkerProcessBootstrapConfig {
+        module_store_url: None,
         state_root: directory.0.join("state"),
         artifact_root: directory.0.join("artifacts"),
         control_socket_root: sockets.0.clone(),
@@ -1723,6 +1729,7 @@ fn signed_worker_postgres_scope_routes_and_reuses_data_after_host_restart() {
     std::fs::write(&password_file, "protrus-test-admin\n").unwrap();
     let key = SigningKey::from_bytes(&[43; 32]);
     let config = WorkerProcessBootstrapConfig {
+        module_store_url: None,
         state_root: directory.0.join("state"),
         artifact_root: directory.0.join("artifacts"),
         control_socket_root: sockets.0.clone(),
@@ -2259,6 +2266,7 @@ fn oci_fixture(with_postgres: bool) -> OciFixture {
     std::fs::write(&control_secret_file, "fixture-control-secret").unwrap();
     std::fs::set_permissions(&control_secret_file, std::fs::Permissions::from_mode(0o444)).unwrap();
     let config = HostBootstrapConfig {
+        module_store_url: None,
         state_root: directory.0.join("state"),
         artifact_root: directory.0.join("artifacts"),
         control_socket_root: control_root,
@@ -3006,6 +3014,7 @@ async fn a_worker_reports_its_guest_trap_to_the_host_proxy() {
     )));
     let key = SigningKey::from_bytes(&[48; 32]);
     let deployment = WorkerProcessDeployment::from_config(WorkerProcessBootstrapConfig {
+        module_store_url: None,
         state_root: directory.0.join("state"),
         artifact_root: directory.0.join("artifacts"),
         control_socket_root: sockets.0.clone(),
@@ -3079,6 +3088,7 @@ async fn configured_signer_keys_reach_the_gate_and_the_worker_launch() {
     let bootstrap = SigningKey::from_bytes(&[53; 32]);
     let rotated = SigningKey::from_bytes(&[54; 32]);
     let deployment = WorkerProcessDeployment::from_config(WorkerProcessBootstrapConfig {
+        module_store_url: None,
         state_root: directory.0.join("state"),
         artifact_root: directory.0.join("artifacts"),
         control_socket_root: sockets.0.clone(),
@@ -3139,6 +3149,7 @@ async fn host_shutdown_stops_every_worker_with_the_live_grace() {
     )));
     let key = SigningKey::from_bytes(&[52; 32]);
     let deployment = WorkerProcessDeployment::from_config(WorkerProcessBootstrapConfig {
+        module_store_url: None,
         state_root: directory.0.join("state"),
         artifact_root: directory.0.join("artifacts"),
         control_socket_root: sockets.0.clone(),
@@ -3191,6 +3202,7 @@ async fn a_worker_debug_session_stops_a_request_in_the_worker_and_skips_the_requ
     )));
     let key = SigningKey::from_bytes(&[51; 32]);
     let deployment = WorkerProcessDeployment::from_config(WorkerProcessBootstrapConfig {
+        module_store_url: None,
         state_root: directory.0.join("state"),
         artifact_root: directory.0.join("artifacts"),
         control_socket_root: sockets.0.clone(),

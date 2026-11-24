@@ -1,0 +1,13 @@
+[package]
+name = "protrus-store-sql"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+protrus-core = { path = "../protrus-core" }
+serde_json.workspace = true
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "any", "sqlite", "postgres", "mysql"] }
+tokio = { version = "1", features = ["rt"] }

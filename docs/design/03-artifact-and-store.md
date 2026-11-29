@@ -83,7 +83,9 @@ Artifact digest 및 서명 대상은 같은 정규화 입력을 사용한다. `s
 이 규칙으로 JSON pretty-print, ZIP metadata, map insertion order는 identity에 영향을 주지 않는다.
 의존성 resolution 결과, 승인자, desired state, runtime id, trace와 audit metadata는 서버 관측값이므로
 서명 및 artifact digest에서 제외한다. 반대로 route, scope, capability, dependency pin, verification
-plan은 작성자가 의도한 실행·권한 표면이므로 반드시 포함한다.
+plan은 작성자가 의도한 실행·권한 표면이므로 반드시 포함한다. 배포 서비스는 배포 요청의 route 집합이 서명된 manifest의
+`routes`와 정확히 같을 때만 받는다(`deployment routes must match the signed manifest routes`). 요청 envelope에
+route를 따로 적어 서명되지 않은 경로로 module을 노출할 수 없다.
 
 ## 4. 서명과 trust policy
 

@@ -761,8 +761,10 @@ impl CoreModuleInfo {
         let mut debug_sections = HashMap::new();
         for payload in wasmparser::Parser::new(0).parse_all(bytes).flatten() {
             match payload {
-                wasmparser::Payload::CodeSectionStart { range, .. } => {
-                    code_start = range.start as u32;
+                wasmparser::Payload::CodeSectionStart { unchecked_range, .. } => {
+                    // Only the start offset is used; parse_all has already read the
+                    // whole section, so the "unchecked" end bound does not matter here.
+                    code_start = unchecked_range.start as u32;
                 }
                 wasmparser::Payload::ImportSection(imports) => {
                     for import in imports.into_imports().flatten() {

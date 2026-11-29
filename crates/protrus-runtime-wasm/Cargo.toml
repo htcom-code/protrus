@@ -10,11 +10,11 @@ publish = false
 arc-swap.workspace = true
 protrus-artifact = { path = "../protrus-artifact" }
 protrus-core = { path = "../protrus-core" }
-gimli = { version = "0.33", default-features = false, features = ["read", "std"] }
+gimli = { version = "0.34", default-features = false, features = ["read", "std"] }
 protrus-observe = { path = "../protrus-observe" }
 serde.workspace = true
 tokio = { version = "1", features = ["sync", "time"] }
-wasmparser = "0.261"
+wasmparser = "0.263"
 wasmtime.workspace = true
 
 [dev-dependencies]

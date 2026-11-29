@@ -36,7 +36,7 @@ base64 = "0.22"
 getrandom = "0.4"
 thiserror = "2.0"
 axum = "0.8.9"
-wasmtime = "50.0.3"
+wasmtime = "51.0.0"
 wat = "1.243.0"
 
 # macOS keeps every debug build's object files next to the binary (split-debuginfo

@@ -52,7 +52,7 @@ jobs:
           toolchain: "1.97.1"
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2.9.3
-      - uses: taiki-e/install-action@v2.90.8
+      - uses: taiki-e/install-action@v2.90.10
         with:
           tool: wasm-tools@1.263.0
       - name: test
@@ -63,7 +63,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: taiki-e/install-action@v2.90.8
+      - uses: taiki-e/install-action@v2.90.10
         with:
           tool: cargo-audit
       - name: RustSec advisories
@@ -81,7 +81,7 @@ jobs:
           toolchain: "1.97.1"
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2.9.3
-      - uses: taiki-e/install-action@v2.90.8
+      - uses: taiki-e/install-action@v2.90.10
         with:
           tool: wasm-tools@1.263.0
       - name: container scenario

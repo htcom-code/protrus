@@ -3405,7 +3405,8 @@ pub struct ModuleStatus {
     pub bridged_interfaces: Vec<String>,
     /// Protean's shared-lib parent-tier generation; here the shared-lib store generation.
     pub bound_generation: Option<u64>,
-    /// Protean `ModuleKind`. LIBRARY modules are not ported (design 30 P*), so always `NORMAL`.
+    /// Protean `ModuleKind`: `LIBRARY` for a module that publishes a library generation, else
+    /// `NORMAL` (design 01 §6).
     pub kind: &'static str,
     pub exports: Vec<String>,
     pub uses: Vec<String>,

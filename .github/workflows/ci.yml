@@ -1,0 +1,101 @@
+# GitHub Actions CI. The gate is `cargo test --workspace` (the same command as CONTRIBUTING.md)
+# plus a RustSec audit; `ci-complete` is the single required status.
+#
+# What runs where:
+# - test: the whole workspace. Guest-component fixtures are built on the fly with the
+#   wasm32-unknown-unknown target and wasm-tools. GitHub-hosted ubuntu runners ship Docker, so
+#   the PostgreSQL / MySQL tests that start throwaway containers run here too.
+# - docker-integration: the `#[ignore]`d OCI tests (container scenario, signed OCI pairs). They
+#   build the production Linux worker image inside Docker, which takes minutes, so they run on
+#   pushes to main and on demand rather than on every PR, and are not part of the gate.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**/*.rs"
+      - "**/Cargo.toml"
+      - "**/Cargo.lock"
+      - "**/*.wit"
+      - "**/*.sh"
+      - "poc/worker-container-fixture/**"
+      - "examples/**"
+      - ".github/workflows/ci.yml"
+  # No paths filter on pull_request on purpose: every PR runs the workflow so the required
+  # `ci-complete` check always reports. A filtered PR trigger skips the whole workflow on a
+  # docs-only PR and leaves the required check waiting forever.
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Incremental caches only grow on CI; they are never reused across runs.
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.97.1"
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: taiki-e/install-action@v2.90.8
+        with:
+          tool: wasm-tools@1.263.0
+      - name: test
+        run: cargo test --workspace --locked
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: taiki-e/install-action@v2.90.8
+        with:
+          tool: cargo-audit
+      - name: RustSec advisories
+        run: cargo audit
+
+  docker-integration:
+    if: github.event_name != 'pull_request'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.97.1"
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: taiki-e/install-action@v2.90.8
+        with:
+          tool: wasm-tools@1.263.0
+      - name: container scenario
+        run: cargo test --locked -p protrus-host --test mcp_scenarios -- --ignored
+      - name: signed OCI pairs
+        run: cargo test --locked -p protrus-host --test async_host_composition -- --ignored
+
+  # The single required status: green only when every gate job succeeded.
+  ci-complete:
+    if: always()
+    needs: [test, audit]
+    runs-on: ubuntu-latest
+    steps:
+      - name: gate
+        run: |
+          echo "test=${{ needs.test.result }} audit=${{ needs.audit.result }}"
+          [ "${{ needs.test.result }}" = success ] && [ "${{ needs.audit.result }}" = success ]

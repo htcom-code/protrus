@@ -1,0 +1,67 @@
+name: Bug report
+description: Protrus misbehaves — wrong result, crash, leaked worker/container, or a gate / isolation / MCP / debug fault.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. **Protrus** is a Rust host for signed WebAssembly component
+        modules: it verifies, deploys, routes, hot-swaps and unloads them in-process, in worker
+        processes, or in OCI containers, behind a `/platform` REST and MCP control plane.
+
+        The reports we most want:
+        - **A gate that let something through** — an unsigned or untrusted artifact, a refused
+          capability, or a failing candidate that ended up serving.
+        - **A serving revision lost** — a failed update, rollback or restart that left a module
+          down or routed to the wrong revision.
+        - **Leftovers** — worker processes, containers, sockets or networks that outlive their module.
+        - **Protean parity** — a REST / MCP / config / error contract that differs from Java Protean
+          without a `non-parity` note in `docs/design/`.
+
+        **Security issues:** do **not** file here — see [SECURITY.md](../blob/main/SECURITY.md).
+  - type: textarea
+    id: reproducer
+    attributes:
+      label: Minimal reproducer
+      description: The bootstrap JSON, the signed manifest, and the REST/MCP calls that trigger the bug. A failing test is ideal.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+      description: What you expected Protrus to do (and, if relevant, what Java Protean does).
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+      description: What happened instead. Include the HTTP status / MCP error and the host's stderr events.
+    validations:
+      required: true
+  - type: dropdown
+    id: topology
+    attributes:
+      label: Host topology (`execution_mode`)
+      options:
+        - async-wasm
+        - worker
+        - oci
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Protrus version or commit
+      placeholder: e.g. 0.1.0 or a commit SHA
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS / Rust toolchain / Docker
+      placeholder: e.g. Ubuntu 24.04, rustc 1.97.1, Docker 28
+    validations:
+      required: true

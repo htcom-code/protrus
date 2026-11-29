@@ -1,0 +1,40 @@
+version: 2
+updates:
+  # The Rust workspace (crates/*). Grouped so one PR carries a coherent set of bumps.
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      # wasmtime and its crates move in lockstep (one release number); the component host,
+      # the linker and the guest-debug API are all pinned to it.
+      wasmtime:
+        patterns:
+          - "wasmtime*"
+          - "wasi-*"
+          - "cranelift-*"
+      # sqlx crates share one version line (the SQL module store and the worker DB adapters).
+      sqlx:
+        patterns:
+          - "sqlx*"
+      # Everything else that is not a major bump.
+      rust-minor-and-patch:
+        update-types: ["minor", "patch"]
+        exclude-patterns:
+          - "wasmtime*"
+          - "wasi-*"
+          - "cranelift-*"
+          - "sqlx*"
+    # poc/* and examples/artifacts/* are guest-component fixtures with their own lockfiles;
+    # their versions follow the WIT world, not Dependabot.
+
+  # GitHub Actions used in .github/workflows/.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      actions:
+        patterns: ["*"]

@@ -1,0 +1,35 @@
+name: Feature request
+description: Suggest a Protrus capability — lifecycle, gates, isolation, worker/OCI, MCP, debugging, data access, or an embedding API.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Protrus** is a library: embedders cannot patch it where they use it, so it aims to carry
+        every Java Protean capability, exposed or not as the embedder chooses. Before proposing,
+        please check [ROADMAP.md](../blob/main/ROADMAP.md) — some things are deliberately not done:
+
+        | Not planned | Why |
+        | --- | --- |
+        | Compiling Java (or any) source on the server | Modules are pre-built, signed Wasm components |
+        | Returning a module's source (`get_module_source`) | A component cannot be turned back into source |
+        | JVM-only knobs (`worker.jvm-args`, executor pools, shared classpath dirs) | No JVM; the Wasm equivalents are described in `docs/design/30` |
+        | Java bridge wire format (`/__bridge/invoke`, reflection JSON, HMAC) | Host services use named `service@version` calls over private sockets |
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / use case
+      description: What are you trying to do, and what is missing or awkward today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: The API, config key, manifest field or behaviour you would like. If Java Protean already has it, name the class or key.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered

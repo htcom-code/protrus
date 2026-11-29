@@ -70,7 +70,22 @@ pub type StreamProducerFuture<'a> = std::pin::Pin<
 
 pub trait AsyncBridgeService: Send + Sync {
     fn call(&self, input: &[u8]) -> BridgeFuture<'_>;
+
+    /// The call with the guest-selected names. A handler registered for one exact service and
+    /// version ignores them; a router registered under [`BRIDGE_ROUTER`] dispatches on them.
+    fn call_named<'a>(
+        &'a self,
+        _service: &'a str,
+        _version: &'a str,
+        input: &'a [u8],
+    ) -> BridgeFuture<'a> {
+        self.call(input)
+    }
 }
+
+/// The service and version a bridge router is registered under: it receives every call no exact
+/// registration answers (as the stream registry's forwarder does).
+pub const BRIDGE_ROUTER: &str = "*";
 
 pub trait AsyncStreamBridgeService: Send + Sync {
     fn open(&self, service: &str, version: &str, input: &[u8]) -> StreamProducerFuture<'_>;
@@ -375,6 +390,7 @@ pub struct AsyncComponentInvocation {
     traces: Arc<TraceStore>,
     debug: Option<Arc<DebugSessions>>,
     request_timeout: Option<Arc<RequestTimeout>>,
+    bridge: Option<AsyncBridgeCapability>,
 }
 
 impl AsyncComponentInvocation {
@@ -399,7 +415,14 @@ impl AsyncComponentInvocation {
             traces,
             debug: None,
             request_timeout: None,
+            bridge: None,
         }
+    }
+
+    /// The host services this module's `bridge.call` reaches (Protean's shared beans).
+    pub fn with_bridge(mut self, bridge: AsyncBridgeCapability) -> Self {
+        self.bridge = Some(bridge);
+        self
     }
 
     /// Requests run under `timeout`'s watchdog when it is set (Protean `ModuleTimeoutFilter`).
@@ -485,7 +508,7 @@ impl AsyncComponentInvocation {
                     Some(deadline),
                     cancellation,
                     self.database.as_ref(),
-                    None,
+                    self.bridge.as_ref(),
                     Some(&on_trap),
                     debug,
                 )
@@ -604,6 +627,7 @@ impl AsyncComponentInvocationRegistry {
             database,
             AsyncStreamBridgeRegistry::default(),
             Vec::new(),
+            None,
         )
     }
 
@@ -618,6 +642,7 @@ impl AsyncComponentInvocationRegistry {
         database: Option<AsyncDatabaseCapability>,
         stream_bridges: AsyncStreamBridgeRegistry,
         shared_libs: Vec<LinkedSharedLib>,
+        bridge: Option<AsyncBridgeCapability>,
     ) -> Result<Arc<AsyncComponentInvocation>, String> {
         let digest = signed.bundle.digest().map_err(|error| error.to_string())?;
         if digest.0 != record.artifact_digest {
@@ -657,6 +682,9 @@ impl AsyncComponentInvocationRegistry {
                 .with_request_timeout(self.request_timeout.clone());
         if let Some(database) = database {
             invocation = invocation.with_database(database);
+        }
+        if let Some(bridge) = bridge {
+            invocation = invocation.with_bridge(bridge);
         }
         let invocation = Arc::new(invocation);
         self.install(invocation.clone());
@@ -1218,7 +1246,15 @@ impl bindings::protrus::module::bridge::Host for AsyncComponentHost {
                 "bridge input exceeds host limit",
             )));
         }
-        let Some(handler) = self.bridge_services.get(&(service, version)).cloned() else {
+        let Some(handler) = self
+            .bridge_services
+            .get(&(service.clone(), version.clone()))
+            .or_else(|| {
+                self.bridge_services
+                    .get(&(BRIDGE_ROUTER.to_owned(), BRIDGE_ROUTER.to_owned()))
+            })
+            .cloned()
+        else {
             return Ok(Err(failure(
                 "not_found",
                 "bridge service/version is not registered",
@@ -1228,9 +1264,12 @@ impl bindings::protrus::module::bridge::Host for AsyncComponentHost {
         let result =
             self.cancellation
                 .await_or_cancel(async move {
-                    handler.call(&input).await.map_err(|error| {
-                        crate::request_db::DbFailure::new(&error.code, &error.message)
-                    })
+                    handler
+                        .call_named(&service, &version, &input)
+                        .await
+                        .map_err(|error| {
+                            crate::request_db::DbFailure::new(&error.code, &error.message)
+                        })
                 })
                 .await;
         match result {

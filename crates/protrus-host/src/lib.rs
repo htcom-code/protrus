@@ -7,6 +7,7 @@ use protrus_artifact::{ArtifactDigest, ArtifactRepository, FsArtifactRepository,
 use protrus_core::{
     DependencyRegistry, ModuleId, ModuleRecord, ModuleStore, Revision, RuntimeBackend, RuntimeError,
 };
+pub mod bridge;
 pub mod db_scope;
 pub mod module_store;
 pub mod runtime_config;
@@ -333,6 +334,8 @@ struct AsyncWasmActivation {
     shared_libs: Option<Arc<shared_lib::SharedLibStore>>,
     /// Where a dependent finds the component of each LIBRARY it `uses` (design 01 §6).
     artifacts: Arc<dyn ArtifactRepository>,
+    /// The host services modules reach through `bridge.call` (design 07 §6).
+    bridge_services: bridge::HostBridgeServices,
 }
 
 impl AsyncWasmActivation {
@@ -445,6 +448,13 @@ impl protrus_gate::DataPlaneActivation for AsyncWasmActivation {
                 database,
                 self.stream_bridges.clone(),
                 shared_libs,
+                // Protean's in-process module reaches the main's shared beans directly.
+                artifact
+                    .bundle
+                    .manifest
+                    .bridged_service_keys()
+                    .filter(|keys| !keys.is_empty())
+                    .map(|keys| self.bridge_services.capability_for(keys)),
             )
             .map(|_| ())
     }
@@ -548,6 +558,9 @@ fn collect_shared_lib_garbage<S, B>(
 /// deployment service, signed artifact repository, route registry, and async invocation registry.
 pub struct AsyncWasmDeployment {
     service: Arc<AsyncWasmService>,
+    /// The host services modules reach through `bridge.call`; the embedding application
+    /// registers them (Protean's shared beans, design 07 §6).
+    pub bridge_services: bridge::HostBridgeServices,
     /// This host serves `in-process` only; a manifest naming another mode is refused.
     modes: Arc<protrus_core::IsolationModes>,
     isolation_mode_configured: bool,
@@ -594,6 +607,7 @@ impl AsyncWasmDeployment {
         let invocations = Arc::new(AsyncComponentInvocationRegistry::default());
         let stream_bridges = AsyncStreamBridgeRegistry::default();
         let traces = Arc::new(TraceStore::new(10_000));
+        let bridge_services = bridge::HostBridgeServices::default();
         let activation = Arc::new(AsyncWasmActivation {
             invocations: invocations.clone(),
             traces: traces.clone(),
@@ -603,6 +617,7 @@ impl AsyncWasmDeployment {
             stream_bridges: stream_bridges.clone(),
             shared_libs: shared_libs.clone(),
             artifacts: Arc::new(FsArtifactRepository::new(&config.artifact_root)),
+            bridge_services: bridge_services.clone(),
         });
         let routes = Arc::new(RouteRegistry::default());
         let (modes, isolation_mode_configured) = host_isolation_modes(
@@ -645,6 +660,7 @@ impl AsyncWasmDeployment {
         }
         Ok(Self {
             service,
+            bridge_services,
             modes,
             isolation_mode_configured,
             invocations,
@@ -1189,6 +1205,7 @@ impl DockerOciBootstrap {
             Arc::new(CapabilityPolicyGate::new(self.allowed_capabilities).following(gate_switches.clone())),
         ]);
         // In-process modules run in this process next to the container pairs (design 30 D10).
+        let bridge_services = bridge::HostBridgeServices::default();
         let invocations = Arc::new(AsyncComponentInvocationRegistry::default());
         let traces = Arc::new(TraceStore::new(1));
         let in_process = Arc::new(InProcessActivation {
@@ -1202,6 +1219,7 @@ impl DockerOciBootstrap {
                 stream_bridges: AsyncStreamBridgeRegistry::default(),
                 shared_libs: shared_libs.clone(),
                 artifacts: self.artifacts.clone(),
+                bridge_services: bridge_services.clone(),
             },
         });
         let auto_provision = database_credentials.is_some();
@@ -1233,6 +1251,7 @@ impl DockerOciBootstrap {
             collect_shared_lib_garbage(&service, store);
         }
         DockerOciDeployment {
+            bridge_services,
             invocations,
             traces,
             modes: self.modes,
@@ -1265,6 +1284,9 @@ pub struct DockerOciDeployment {
     pub invocations: Arc<AsyncComponentInvocationRegistry>,
     /// Where in-process invocations record their requests; the host's trace surface reads it.
     pub traces: Arc<TraceStore>,
+    /// The host services in-process modules reach through `bridge.call` (container modules never
+    /// do, as in Protean).
+    pub bridge_services: bridge::HostBridgeServices,
     pub factory: Arc<OciRuntimeFactory<DockerCliEngine, VerifiedOciLaunchPolicy>>,
     pub engine: DockerCliEngine,
     pub router: Arc<RouteRegistry>,
@@ -1644,6 +1666,10 @@ pub struct VerifiedWorkerLaunchPolicy {
     pub stream_bridges: AsyncStreamBridgeRegistry,
     /// The shared-lib store a worker links its declared libs from (design 17 §4.4).
     pub shared_libs: Option<Arc<shared_lib::SharedLibStore>>,
+    /// The host services a worker module reaches over its bridge socket.
+    pub bridge_services: bridge::HostBridgeServices,
+    /// `worker.rpc-bridge` (startup): whether worker modules may reach host services.
+    pub rpc_bridge: bool,
 }
 
 /// The blob directory a worker or container reads `record`'s shared libs from, after checking
@@ -1826,6 +1852,31 @@ impl WorkerProcessResolver for VerifiedWorkerLaunchPolicy {
                 self.stream_bridges.clone(),
             )?;
         }
+        // Protean's RPC bridge: a worker module that needs host services reaches them over a
+        // private socket while `worker.rpc-bridge` is on.
+        let bridged = signed
+            .bundle
+            .manifest
+            .bridged_service_keys()
+            .ok_or_else(|| "bridged services must be named service@version".to_owned())?;
+        let bridge_socket = if bridged.is_empty() {
+            None
+        } else {
+            if !self.rpc_bridge {
+                return Err(format!(
+                    "bridgedInterfaces declared but rpc-bridge is not enabled: {}",
+                    record.module_id
+                ));
+            }
+            let path = control_socket.with_extension("bridge.sock");
+            bridge::start_worker_bridge_server(
+                path.clone(),
+                record,
+                bridged,
+                self.bridge_services.clone(),
+            )?;
+            Some(path)
+        };
         let mut entropy = [0_u8; 16];
         getrandom::fill(&mut entropy).map_err(|error| error.to_string())?;
         let session_id = format!("worker-{}", hex_encode(&entropy));
@@ -1850,6 +1901,7 @@ impl WorkerProcessResolver for VerifiedWorkerLaunchPolicy {
             shared_lib_directory,
             control_secret_file: None,
             libraries,
+            bridge_socket,
         };
         Ok(WorkerProcessConfig {
             launch,
@@ -2003,6 +2055,11 @@ pub struct WorkerProcessDeployment {
     pub service: Arc<ProcessWorkerService>,
     /// The modes this host serves and each module's routed mode (`isolation.mode`).
     pub modes: Arc<protrus_core::IsolationModes>,
+    /// The host services modules reach through `bridge.call`; the embedding application
+    /// registers them (Protean's shared beans, design 07 §6).
+    pub bridge_services: bridge::HostBridgeServices,
+    /// `worker.rpc-bridge` as read at startup.
+    rpc_bridge: bool,
     /// The in-process data plane for modules routed to `in-process`.
     pub invocations: Arc<AsyncComponentInvocationRegistry>,
     /// Where in-process invocations record their requests; the host's trace surface reads it.
@@ -2055,6 +2112,15 @@ impl WorkerProcessDeployment {
         runtime_config::bind_gate_switches(&self.gate_switches, registry)?;
         runtime_config::bind_signer_keys(&self.trust_stores, registry)?;
         registry.bind("worker.auto-restart", self.auto_restart.clone())?;
+        // RESTART_CONDITIONAL: a change is reported, and applies at the next start.
+        let rpc_bridge = self.rpc_bridge;
+        registry.bind(
+            "worker.rpc-bridge",
+            Arc::new(protrus_config::FnCell {
+                get: move || serde_json::json!(rpc_bridge),
+                set: |_: &serde_json::Value| {},
+            }),
+        )?;
         // Protean packing (FUTURE): read at every placement.
         let (get, set) = (self.factory.clone(), self.factory.clone());
         registry.bind(
@@ -2188,7 +2254,16 @@ impl WorkerProcessDeployment {
         )?;
         let stream_bridges = AsyncStreamBridgeRegistry::default();
         let gate_switches = Arc::new(GateSwitches::default());
+        let bridge_services = bridge::HostBridgeServices::default();
+        // Protean `worker.rpc-bridge` (RESTART_CONDITIONAL, default off), read at startup.
+        let rpc_bridge = ["worker.rpc-bridge", "protean.worker.rpc-bridge"]
+            .iter()
+            .find_map(|key| config.config.get(*key))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
         let resolver = VerifiedWorkerLaunchPolicy {
+            bridge_services: bridge_services.clone(),
+            rpc_bridge,
             worker_program: config.worker_program,
             worker_args: config.worker_args,
             artifact_root: config.artifact_root.clone(),
@@ -2229,6 +2304,7 @@ impl WorkerProcessDeployment {
                 stream_bridges: stream_bridges.clone(),
                 shared_libs: shared_libs.clone(),
                 artifacts: artifacts.clone(),
+                bridge_services: bridge_services.clone(),
             },
         });
         let auto_provision = database_credentials.is_some();
@@ -2253,6 +2329,7 @@ impl WorkerProcessDeployment {
         )
         .with_isolation_modes(modes.clone())
         .with_auto_provision(Arc::new(move || auto_provision))
+        .with_rpc_bridge(rpc_bridge)
         .with_data_plane_activation(in_process)
         .with_libraries()
         .with_candidate_probe(Arc::new(protrus_web::DispatchCandidateProbe::for_mixed(
@@ -2268,6 +2345,8 @@ impl WorkerProcessDeployment {
         }
         Ok(Self {
             service,
+            bridge_services,
+            rpc_bridge,
             modes,
             invocations,
             traces,
@@ -2570,6 +2649,12 @@ impl ModuleStatusSource for DockerOciControlPlane {
     }
     fn isolation_mode_of(&self, record: &ModuleRecord) -> String {
         ModuleStatusSource::isolation_mode_of(self.service.as_ref(), record)
+    }
+    fn library_exports(&self, record: &ModuleRecord) -> Vec<String> {
+        ModuleStatusSource::library_exports(self.service.as_ref(), record)
+    }
+    fn bridged_services(&self, record: &ModuleRecord) -> Vec<String> {
+        ModuleStatusSource::bridged_services(self.service.as_ref(), record)
     }
     fn runtimes(&self) -> Result<Vec<protrus_core::RuntimeInfo>, String> {
         ModuleStatusSource::runtimes(self.service.as_ref())
@@ -3773,6 +3858,7 @@ mod tests {
                     exports: Vec::new(),
                     uses: Vec::new(),
                     isolation_mode: None,
+                    bridged_services: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "component".into(),
                     id: ModuleId::parse("materializer-fixture").unwrap(),
@@ -3818,6 +3904,7 @@ mod tests {
                     exports: Vec::new(),
                     uses: Vec::new(),
                     isolation_mode: None,
+                    bridged_services: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "gateway-profile".into(),
                     id: ModuleId::parse("gateway-profile").unwrap(),
@@ -4155,6 +4242,7 @@ mod tests {
                     exports: Vec::new(),
                     uses: Vec::new(),
                     isolation_mode: None,
+                    bridged_services: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "component".into(),
                     id: ModuleId::parse("policy-fixture").unwrap(),
@@ -4246,6 +4334,7 @@ mod tests {
                     exports: Vec::new(),
                     uses: Vec::new(),
                     isolation_mode: None,
+                    bridged_services: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "component".into(),
                     id: ModuleId::parse("policy-denied").unwrap(),
@@ -4301,6 +4390,7 @@ mod tests {
                     exports: Vec::new(),
                     uses: Vec::new(),
                     isolation_mode: None,
+                    bridged_services: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "component".into(),
                     id: ModuleId::parse("unsigned").unwrap(),
@@ -4364,6 +4454,7 @@ mod tests {
                     exports: Vec::new(),
                     uses: Vec::new(),
                     isolation_mode: None,
+                    bridged_services: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "gateway-profile".into(),
                     id: ModuleId::parse("gateway-profile").unwrap(),
@@ -4417,6 +4508,7 @@ mod tests {
                     exports: Vec::new(),
                     uses: Vec::new(),
                     isolation_mode: None,
+                    bridged_services: Vec::new(),
                     api_version: "protrus/v1".into(),
                     kind: "gateway-profile".into(),
                     id: ModuleId::parse("gateway-profile").unwrap(),

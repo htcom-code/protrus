@@ -21,7 +21,7 @@
 | container isolation/hardening | 이식 | 05, 10 | M4 |
 | per-module isolation mode (`isolation.mode`, `isolationMode`) | 이식 | 30 D10 | manifest `isolation_mode`, 갱신 가드·알 수 없는 mode·in-process scope 거부. worker host는 in-process·worker, OCI host는 in-process·container 혼재(debug session 포함) |
 | worker pool/supervision/reaper | 이식 | 05 §3.1, 30 D11 | process worker packing(`worker.modules-per-worker` 128·`worker.min-warm`), hot swap retire, scope 경계. container는 pair마다 module 하나 |
-| worker→host RPC bridge | 대체(기본 왕복) | 07 | P4 private frame/registry; P7 stream ABI |
+| worker→host RPC bridge | 대체 | 07 §6, 30 D12 | host가 등록한 named service(Java shared bean)를 manifest `bridged_services`로 선언해 부른다. in-process 직접, worker는 `worker.rpc-bridge`일 때 private socket, container는 거부 |
 | reverse proxy routing | 이식 | 04, 05 | M3/M4 |
 | shared-lib generation/invalidation | 이식(ABI로 대체) | 00, 01, 04, 07, 17 §4.4 | M2/M5. store·REST·MCP·서명 gate 이식, 선언 lib의 component 링크·무효화(새 revision 재배포)·blob GC를 세 토폴로지에 이식(17 §4.4) |
 | LIBRARY module typed sharing | 대체 | 01 §6.1, 07 | WIT interface. kind·exports·uses·generation·전파·DAG 이식. LIBRARY는 in-process 고정, 의존 모듈은 in-process·worker·container 모두 |
@@ -35,7 +35,7 @@
 | MCP HTTP/stdio/tools | 이식 | 06, 08 | M5 |
 | MCP resources/prompts/notifications | 이식 | 08 | M5, protocol pin required |
 | MCP authorization metadata | 이식 | 08, 10 | M5 |
-| JDI debug/evaluate/redefine | 대체/후속 | 00, 06, 17 §5.1 | guest trap 도구(`debug.frames`·`await_stop`·`traps`, `mcp.debug.enabled` gate)는 async-wasm에 이식. breakpoint·evaluate는 wasmtime guest-debug API 이후, worker/OCI trap은 후속 |
+| JDI debug/evaluate/redefine | 대체 | 00, 06, 17 §5 | guest trap 도구(`debug.frames`·`await_stop`·`traps`)는 세 topology 모두(worker·OCI는 private 응답 헤더로 전달). 대화형 session(launch·breakpoint·continue/step·frames·variables)은 wasmtime guest debugging으로 in-process·worker·container 모두. evaluate·redefine·attach는 Wasm에 대응이 없어 목록에 없다 |
 | SPI extension points | 이식(축소) | 11 | conformance-gated traits |
 | startup reconcile | 이식 | 04, 09 | M1 |
 | consumer build/publish operations | 이식 | 11 | M0 onward |

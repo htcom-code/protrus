@@ -637,6 +637,10 @@ pub struct DeploymentService<S: ModuleStore, B: RuntimeBackend> {
     isolation: Option<Arc<protrus_core::IsolationModes>>,
     /// Live `worker.db.auto-provision`, for Protean's in-process scope guard.
     auto_provision: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// `worker.rpc-bridge` (read at startup): whether worker modules may reach host services.
+    rpc_bridge: bool,
+    /// Each artifact's `bridged_services`, by digest, for module status.
+    bridged_by_digest: Mutex<BTreeMap<String, Vec<String>>>,
     candidate_probe: Option<Arc<dyn CandidateProbe>>,
     active_leases: Mutex<BTreeMap<ModuleId, Vec<GenerationLease>>>,
     draining_leases: Mutex<BTreeMap<(ModuleId, protrus_core::Revision), Vec<GenerationLease>>>,
@@ -719,6 +723,8 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
             data_plane: None,
             isolation: None,
             auto_provision: None,
+            rpc_bridge: false,
+            bridged_by_digest: Mutex::new(BTreeMap::new()),
             shared_libs: None,
             libraries: false,
             candidate_probe: None,
@@ -766,6 +772,12 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
     /// is refused, as Protean's `InProcessIsolation.checkScope` does.
     pub fn with_auto_provision(mut self, enabled: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
         self.auto_provision = Some(enabled);
+        self
+    }
+    /// `worker.rpc-bridge`: worker modules that declare bridged services may deploy (Protean
+    /// `WorkerProcessIsolation.supports`). Container modules never may.
+    pub fn with_rpc_bridge(mut self, enabled: bool) -> Self {
+        self.rpc_bridge = enabled;
         self
     }
     pub fn isolation_modes(&self) -> Option<&Arc<protrus_core::IsolationModes>> {
@@ -818,6 +830,27 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
             return Err(DeploymentError::Conflict(format!(
                 "cannot change the isolation mode of module '{module_id}' via update ({current} -> {mode}); uninstall and install to change the mode"
             )));
+        }
+        // Protean `IsolationStrategy.supports`: a module that needs host services (shared beans)
+        // runs in-process, or in a worker while the RPC bridge is on; never in a container.
+        if let Some(manifest) = manifest
+            && !manifest.bridged_services.is_empty()
+        {
+            if manifest.bridged_service_keys().is_none() {
+                return Err(DeploymentError::InvalidState(
+                    "bridged services must be named service@version".into(),
+                ));
+            }
+            let supported = match mode.as_str() {
+                protrus_core::IN_PROCESS_MODE => true,
+                "worker" => self.rpc_bridge,
+                _ => false,
+            };
+            if !supported {
+                return Err(DeploymentError::Conflict(format!(
+                    "isolation mode '{mode}' does not support module '{module_id}' (e.g. shared-bean dependency). Deployment rejected."
+                )));
+            }
         }
         let scope = request
             .record
@@ -1013,6 +1046,26 @@ impl<S: ModuleStore, B: RuntimeBackend> DeploymentService<S, B> {
     }
     /// The WIT interfaces a LIBRARY record's signed manifest lends (Protean `exports`); empty for
     /// any other record or when the artifact cannot be read.
+    /// Protean `ModuleStatus.bridgedInterfaces`: the host services the module's signed manifest
+    /// declares (`needsSharedBeans` when any).
+    pub fn bridged_services(&self, record: &ModuleRecord) -> Vec<String> {
+        let mut cache = self
+            .bridged_by_digest
+            .lock()
+            .expect("bridged service cache lock is not poisoned");
+        if let Some(services) = cache.get(&record.artifact_digest) {
+            return services.clone();
+        }
+        let services = self
+            .artifacts
+            .load(&ArtifactDigest(record.artifact_digest.clone()))
+            .ok()
+            .flatten()
+            .map(|artifact| artifact.bundle.manifest.bridged_services)
+            .unwrap_or_default();
+        cache.insert(record.artifact_digest.clone(), services.clone());
+        services
+    }
     pub fn library_exports(&self, record: &ModuleRecord) -> Vec<String> {
         if record
             .provided_generation
@@ -2188,6 +2241,7 @@ mod tests {
                 exports: Vec::new(),
                 uses: Vec::new(),
                 isolation_mode: None,
+                bridged_services: Vec::new(),
             },
             files: BTreeMap::new(),
             },
@@ -2602,6 +2656,7 @@ mod tests {
                 exports: Vec::new(),
                 uses: Vec::new(),
                 isolation_mode: None,
+                bridged_services: Vec::new(),
                 api_version: "protrus.io/v1alpha1".into(),
                 kind: "Module".into(),
                 id: request.record.module_id.clone(),
@@ -2793,6 +2848,43 @@ mod tests {
             .with_auto_provision(Arc::new(|| false))
             .deploy(mode_request("inert", 1, Some("in-process"), Some("tenant-a")))
             .unwrap();
+    }
+
+    #[test]
+    fn a_module_that_needs_host_services_runs_where_protean_supports_it() {
+        let bridged = |key: &str, mode: &str, services: &[&str]| {
+            let signing_key = SigningKey::from_bytes(&[5; 32]);
+            let mut request = mode_request(key, 1, Some(mode), None);
+            let mut bundle = request.signed_artifact.take().unwrap().bundle;
+            bundle.manifest.bridged_services = services.iter().map(|s| (*s).into()).collect();
+            let signed = SignedArtifact::sign(bundle, "release", &signing_key).unwrap();
+            request.record.artifact_digest = signed.bundle.digest().unwrap().0;
+            request.signed_artifact = Some(signed);
+            request
+        };
+        let modes = Arc::new(
+            protrus_core::IsolationModes::new(["in-process", "container"], "container").unwrap(),
+        );
+        let service = DeploymentService::new(
+            MemoryStore::default(),
+            Backend::default(),
+            Arc::new(RouteRegistry::default()),
+            GatePipeline::default(),
+        )
+        .with_isolation_modes(modes)
+        .with_rpc_bridge(true);
+        // Protean's container track never supports shared beans, bridge or not.
+        assert_eq!(
+            service.deploy(bridged("container", "container", &["echo@1"])).unwrap_err().to_string(),
+            "isolation mode 'container' does not support module 'hello' (e.g. shared-bean dependency). Deployment rejected."
+        );
+        assert!(matches!(
+            service.deploy(bridged("malformed", "in-process", &["echo"])).unwrap_err(),
+            DeploymentError::InvalidState(_)
+        ));
+        service.deploy(bridged("in-process", "in-process", &["echo@1"])).unwrap();
+        let record = service.module_record(&ModuleId::parse("hello").unwrap()).unwrap().unwrap();
+        assert_eq!(service.bridged_services(&record), ["echo@1"]);
     }
 
     #[test]

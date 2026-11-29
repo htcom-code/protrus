@@ -1288,6 +1288,9 @@ pub struct WorkerLaunch {
     pub control_secret_file: Option<PathBuf>,
     /// The LIBRARY modules this module `uses`, linked before its shared libs (design 01 §6).
     pub libraries: Vec<WorkerLibrary>,
+    /// The host's private socket for this module's `bridge.call`s (Protean's RPC bridge), when it
+    /// declares bridged services and `worker.rpc-bridge` is on.
+    pub bridge_socket: Option<PathBuf>,
 }
 
 /// One LIBRARY a worker module links (Protean pushes a library's sources to the worker of each
@@ -1300,6 +1303,9 @@ pub struct WorkerLibrary {
     pub directory: PathBuf,
     pub component_digest: String,
 }
+
+/// The environment variable a single-module worker reads its bridge socket from.
+pub const WORKER_BRIDGE_SOCKET_ENV: &str = "PROTRUS_WORKER_BRIDGE_SOCKET";
 
 /// The environment variable a single-module worker reads its libraries from (JSON).
 pub const WORKER_LIBRARIES_ENV: &str = "PROTRUS_WORKER_LIBRARIES";
@@ -1330,6 +1336,8 @@ pub struct WorkerModuleSpec {
     pub control_secret_file: Option<PathBuf>,
     #[serde(default)]
     pub libraries: Vec<WorkerLibrary>,
+    #[serde(default)]
+    pub bridge_socket: Option<PathBuf>,
 }
 
 impl WorkerLaunch {
@@ -1351,6 +1359,7 @@ impl WorkerLaunch {
             shared_lib_directory: self.shared_lib_directory.clone(),
             control_secret_file: self.control_secret_file.clone(),
             libraries: self.libraries.clone(),
+            bridge_socket: self.bridge_socket.clone(),
         }
     }
 }
@@ -1753,6 +1762,9 @@ impl WorkerSupervisor {
         }
         if let Some(path) = &launch.control_secret_file {
             command.env("PROTRUS_WORKER_CONTROL_SECRET_FILE", path);
+        }
+        if let Some(path) = &launch.bridge_socket {
+            command.env(WORKER_BRIDGE_SOCKET_ENV, path);
         }
         if !launch.libraries.is_empty() {
             command.env(
@@ -3440,6 +3452,7 @@ mod tests {
             shared_lib_directory: None,
             control_secret_file: None,
             libraries: Vec::new(),
+            bridge_socket: None,
         }
     }
 
@@ -3955,6 +3968,7 @@ mod tests {
                     shared_lib_directory: None,
                     control_secret_file: None,
                     libraries: Vec::new(),
+                    bridge_socket: None,
                 },
                 "runtime-exited",
             )

@@ -66,6 +66,13 @@ Java `ConfigRegistry` 목록을 따르고(설계 30), Spring property 층은 Pro
 회수 끔)으로 바꾼다. migration note: Java에서 `protean.mcp.session.timeout`을 바꿔 쓰던 배포는 host에서는
 기본값을 받는다. 검증: `mcp_sessions_are_reclaimed_after_the_idle_timeout`.
 
+**replay buffer (issue #119, 2026-11-29).** Java는 session마다 최근 event를 `protean.mcp.session.replay-buffer`(기본
+256, `McpConfiguration` 113행)개까지 두고 넘치면 가장 오래된 것부터 버린다(`McpSession` 99–100행). Protrus도 기본
+256개를 같은 순서로 버린다(전에는 100개 고정이었다). 이 키도 Java `ConfigRegistry`에 없으므로 유휴 시한과 같은
+non-parity다 — 단독 host는 256개 고정이고, embedder는 `McpSessionStore::set_session_replay_buffer`(0이면 두지
+않음)로 바꾼다. migration note: Java에서 이 값을 바꿔 쓰던 배포는 host에서 기본값을 받는다. 검증:
+`mcp_sessions_replay_the_newest_events_up_to_the_buffer_cap`.
+
 session stream attach, replay, live delivery는 한 session lock에서 순서 보장한다. send failure는 stream만
 detach하고 buffer/session은 남겨 reconnect replay를 허용한다. terminate/shutdown은 stream과 pending
 server-request future를 모두 complete한다.

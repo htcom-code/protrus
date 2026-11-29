@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 use tokio::sync::{Mutex, broadcast};
@@ -631,6 +631,9 @@ struct McpSession {
 
 /// Java's `protean.mcp.session.timeout` default (`30m`).
 pub const MCP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Java's `protean.mcp.session.replay-buffer` default: events kept per session for
+/// `Last-Event-ID` replay.
+pub const MCP_SESSION_REPLAY_BUFFER: usize = 256;
 /// Java's `McpSessionRegistry.HEARTBEAT_MS`: the sweep cadence while a stream is open.
 const MCP_SESSION_SWEEP_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -649,6 +652,8 @@ pub struct McpSessionStore {
     sessions_enabled: bool,
     /// Java's idle timeout in milliseconds; 0 disables idle reclaim.
     idle_timeout_ms: AtomicU64,
+    /// Java's replay buffer capacity: the newest events each session keeps for replay.
+    replay_buffer: AtomicUsize,
 }
 
 impl Default for McpSessionStore {
@@ -663,6 +668,7 @@ impl Default for McpSessionStore {
             strict_schema: std::sync::atomic::AtomicBool::new(false),
             sessions_enabled: true,
             idle_timeout_ms: AtomicU64::new(MCP_SESSION_IDLE_TIMEOUT.as_millis() as u64),
+            replay_buffer: AtomicUsize::new(MCP_SESSION_REPLAY_BUFFER),
         }
     }
 }
@@ -691,6 +697,16 @@ impl McpSessionStore {
 
     pub fn session_idle_timeout(&self) -> Duration {
         Duration::from_millis(self.idle_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    /// Java's `protean.mcp.session.replay-buffer`: how many of the newest events each session
+    /// keeps for `Last-Event-ID` replay. Older events are dropped first; 0 keeps none.
+    pub fn set_session_replay_buffer(&self, events: usize) {
+        self.replay_buffer.store(events, Ordering::Relaxed);
+    }
+
+    pub fn session_replay_buffer(&self) -> usize {
+        self.replay_buffer.load(Ordering::Relaxed)
     }
 
     /// Java answers 404 to a session id it does not know or that another principal owns, and
@@ -796,6 +812,7 @@ impl McpSessionStore {
     }
 
     pub async fn publish(&self, id: &str, payload: Value) -> bool {
+        let cap = self.session_replay_buffer();
         let mut sessions = self.sessions.lock().await;
         let Some(session) = sessions.get_mut(id) else {
             return false;
@@ -803,7 +820,7 @@ impl McpSessionStore {
         session.next_event_id += 1;
         let event = (session.next_event_id, payload);
         session.events.push_back(event.clone());
-        while session.events.len() > 100 {
+        while session.events.len() > cap {
             session.events.pop_front();
         }
         let _ = session.sender.send(event);
@@ -4878,6 +4895,38 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(250)).await;
         store.sweep().await;
         assert!(store.lookup(&kept, None).await);
+    }
+
+    #[tokio::test]
+    async fn mcp_sessions_replay_the_newest_events_up_to_the_buffer_cap() {
+        let store = Arc::new(McpSessionStore::default());
+        assert_eq!(store.session_replay_buffer(), 256, "Protean's default");
+        let app = router_with_mcp(Arc::new(Source), store.clone());
+        let session = mcp_initialize_as(&app, None).await;
+        let replayed = |store: Arc<McpSessionStore>, session: String| async move {
+            let (replay, _) = store.open(&session, None, 0).await.unwrap();
+            replay.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+        };
+
+        let before = replayed(store.clone(), session.clone()).await.len();
+        for n in 0..300 {
+            assert!(store.publish(&session, json!({ "n": n })).await);
+        }
+        let ids = replayed(store.clone(), session.clone()).await;
+        assert_eq!(ids.len(), 256, "the buffer keeps 256 events");
+        let last = before as u64 + 300;
+        assert_eq!(ids.first(), Some(&(last - 255)), "the oldest are dropped first");
+        assert_eq!(ids.last(), Some(&last));
+
+        store.set_session_replay_buffer(3);
+        assert!(store.publish(&session, json!({ "n": "next" })).await);
+        assert_eq!(
+            replayed(store.clone(), session.clone()).await,
+            vec![last - 1, last, last + 1]
+        );
+        store.set_session_replay_buffer(0);
+        assert!(store.publish(&session, json!({ "n": "none" })).await);
+        assert!(replayed(store, session).await.is_empty(), "0 keeps none");
     }
 
     #[tokio::test]

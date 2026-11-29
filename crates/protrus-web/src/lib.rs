@@ -68,6 +68,26 @@ pub struct DeployInput {
     pub signed_artifact: Option<protrus_artifact::SignedArtifact>,
 }
 
+/// The JSON deploy envelope of `POST /platform/modules` and `PUT /platform/modules/{id}`. A body
+/// serde refuses, such as one whose `record.module_id` is not a valid module id, is a bad deploy
+/// envelope: 400 `INVALID_ARGUMENT`, as Java's `IllegalArgumentException` (design 24). A missing
+/// or wrong content type keeps axum's own rejection.
+pub struct DeployBody(pub DeployInput);
+
+impl<S: Send + Sync> axum::extract::FromRequest<S> for DeployBody {
+    type Rejection = Response;
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        use axum::extract::rejection::JsonRejection;
+        match Json::<DeployInput>::from_request(request, state).await {
+            Ok(Json(input)) => Ok(Self(input)),
+            Err(rejection @ (JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_))) => {
+                Err(RestProblem::invalid_argument(rejection.body_text()).into_response())
+            }
+            Err(rejection) => Err(rejection.into_response()),
+        }
+    }
+}
+
 impl TryFrom<DeployInput> for protrus_gate::DeployRequest {
     type Error = String;
     fn try_from(input: DeployInput) -> Result<Self, Self::Error> {
@@ -3860,7 +3880,7 @@ async fn deploy(
         source, authorizer, ..
     }): State<WebState>,
     principal: Option<axum::Extension<AuthenticatedPrincipal>>,
-    Json(input): Json<DeployInput>,
+    DeployBody(input): DeployBody,
 ) -> Result<(StatusCode, HeaderMap, Json<ModuleStatus>), RestProblem> {
     let request = input.try_into().map_err(RestProblem::invalid_argument)?;
     dispatch_rest_command(
@@ -3899,7 +3919,7 @@ async fn deploy_from_manifest(
     let input = serde_norway::from_str::<DeployInput>(&body).map_err(|error| {
         RestProblem::invalid_argument(error.to_string())
     })?;
-    deploy(State(state), principal, Json(input)).await
+    deploy(State(state), principal, DeployBody(input)).await
 }
 /// Replaces a deployed module with a complete, newly signed artifact. Unlike the Java descriptor
 /// endpoint, this boundary never constructs executable content or a signature from a partial body.
@@ -3907,7 +3927,7 @@ async fn replace_module(
     State(state): State<WebState>,
     principal: Option<axum::Extension<AuthenticatedPrincipal>>,
     Path(raw): Path<String>,
-    Json(input): Json<DeployInput>,
+    DeployBody(input): DeployBody,
 ) -> Result<Json<ModuleStatus>, RestProblem> {
     let id = ModuleId::parse(raw).map_err(invalid_module_id)?;
     if input.record.module_id != id {
@@ -5140,7 +5160,7 @@ mod tests {
             signed_artifact: None,
         };
         let (status, headers, Json(module)) =
-            match deploy(State(WebState::new(source)), None, Json(input)).await {
+            match deploy(State(WebState::new(source)), None, DeployBody(input)).await {
                 Ok(response) => response,
                 Err(_) => panic!("fixture deploy must succeed"),
             };
@@ -5159,6 +5179,48 @@ mod tests {
         .await
         .expect_err("invalid YAML must fail");
         assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(error.code, "INVALID_ARGUMENT");
+    }
+    #[tokio::test]
+    async fn deploy_rejects_a_body_module_id_that_is_not_a_path_segment() {
+        let source = Arc::new(Source);
+        let input = DeployInput {
+            idempotency_key: "escape".into(),
+            expected_revision: None,
+            record: source
+                .module(&ModuleId::parse("hello").unwrap())
+                .unwrap()
+                .unwrap(),
+            routes: vec![],
+            signed_artifact: None,
+        };
+        let mut body = serde_json::to_value(&input).unwrap();
+        body["record"]["module_id"] = "../../escaped".into();
+        for (method, uri) in [("POST", "/platform/modules"), ("PUT", "/platform/modules/hello")] {
+            let response = router(source.clone())
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{method} {uri}");
+            assert_eq!(response.headers()["content-type"], "application/problem+json");
+            let json: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(json["code"], "INVALID_ARGUMENT");
+            assert!(json["detail"].as_str().unwrap().contains("invalid module id"), "{json}");
+        }
+        let yaml = serde_norway::to_string(&body).unwrap();
+        let error = deploy_from_manifest(State(WebState::new(source)), None, yaml)
+            .await
+            .expect_err("a traversal id in the manifest envelope must fail");
         assert_eq!(error.code, "INVALID_ARGUMENT");
     }
     #[tokio::test]
@@ -5222,7 +5284,7 @@ mod tests {
             State(WebState::new(source)),
             None,
             Path("hello".into()),
-            Json(DeployInput {
+            DeployBody(DeployInput {
                 idempotency_key: "replace-hello".into(),
                 expected_revision: Some(Revision(1)),
                 record,
@@ -5249,7 +5311,7 @@ mod tests {
             State(WebState::new(source)),
             None,
             Path("different".into()),
-            Json(DeployInput {
+            DeployBody(DeployInput {
                 idempotency_key: "replace-wrong-id".into(),
                 expected_revision: Some(Revision(1)),
                 record,

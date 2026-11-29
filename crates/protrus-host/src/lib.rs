@@ -977,11 +977,7 @@ impl OciLaunchResolver for VerifiedOciLaunchPolicy {
                 module_id: record.module_id.clone(),
                 revision: record.revision.clone(),
                 image_digest: spawn.image_digest,
-                control_socket: self.control_socket_root.join(format!(
-                    "{}-{}.sock",
-                    record.module_id.as_str(),
-                    record.revision.0
-                )),
+                control_socket: worker_control_socket(&self.control_socket_root, record)?,
                 artifact_directory,
                 component_digest: format!("sha256:{}", hex_encode(&Sha256::digest(component))),
                 control_secret_file: Some(self.control_secret_file.clone()),
@@ -1841,9 +1837,7 @@ impl WorkerProcessResolver for VerifiedWorkerLaunchPolicy {
         let component_digest = format!("sha256:{}", hex_encode(&Sha256::digest(component)));
         secure_private_directory(&self.control_socket_root)?;
         let artifact_directory = self.materializer.materialize(&digest, &signed)?;
-        let control_socket = self
-            .control_socket_root
-            .join(format!("{}-{}.sock", record.module_id, record.revision.0));
+        let control_socket = worker_control_socket(&self.control_socket_root, record)?;
         clear_stale_worker_socket(&control_socket)?;
         if component_abi_version == 2 {
             worker_stream::start_worker_stream_server(
@@ -2459,6 +2453,21 @@ impl WorkerProcessDeployment {
                 response
             }
         }))
+    }
+}
+
+/// `<root>/<module>-<revision>.sock`. The OCI runtime bind-mounts the socket's directory, so the
+/// name must be one path segment directly under `root`; `ModuleId::parse` guarantees it, and this
+/// checks it again where the path is built.
+fn worker_control_socket(
+    root: &std::path::Path,
+    record: &ModuleRecord,
+) -> Result<std::path::PathBuf, String> {
+    let name = format!("{}-{}.sock", record.module_id, record.revision.0);
+    let mut components = std::path::Path::new(&name).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(root.join(name)),
+        _ => Err(format!("worker control socket name is not a single path segment: {name}")),
     }
 }
 

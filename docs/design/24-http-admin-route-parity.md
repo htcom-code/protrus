@@ -95,6 +95,7 @@ Non-parity:
 | --- | --- | --- | --- |
 | REST module changes are not authorized by the controller | Denial is a 403 `FORBIDDEN` problem, as for config, scopes, and shared libs (design 17 §4.4, 29) | Same shape as the other authorized REST routes | `rest_module_errors_are_java_problems` |
 | An id is looked up as given | A malformed id is a 400 `INVALID_ARGUMENT` before any lookup | A malformed id is a 400, not a 404 | same |
+| The descriptor `id` in a deploy body is stored as given | 배포 envelope 의 `record.module_id` 와 서명 manifest 의 `id` 는 `ModuleId::parse` 를 거쳐서만 역직렬화된다. 거부된 JSON 본문(`POST`/`PUT`)과 manifest YAML 은 400 `INVALID_ARGUMENT` 이고, content type 오류는 axum 의 거부 그대로다 | id 는 저장소 디렉터리와 worker/OCI 제어 소켓 경로의 한 세그먼트라 `../` 같은 값이 경로를 벗어나지 못한다. 예전에는 JSON 본문 거부가 axum 의 422 평문이었다 | `deploy_rejects_a_body_module_id_that_is_not_a_path_segment`, `module_id_deserializes_only_through_parse` |
 | A missing manifest field adds `missingFields` | Not added: the Rust manifest is a signed envelope that serde rejects as a whole | `detail` names the field | — |
 
 ## Module status non-parity

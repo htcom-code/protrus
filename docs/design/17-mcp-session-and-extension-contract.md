@@ -41,6 +41,31 @@ error는 Java `ErrorCode` 표의 JSON-RPC code·title을 쓰고 `error.data`에 
 6. 15초 heartbeat comment와 idle timeout sweep은 proxy liveness/session reclaim을 위한 것이며 tool progress
    event를 대체하지 않는다.
 
+### 2.1 session id·소유자·유휴 회수 (issue #113, 2026-11-29)
+
+Java 근거: `McpSessionRegistry.create(owner)`(`UUID.randomUUID()`, 89행), `get(id, principalName)`(98–105행,
+소유자가 다르면 없는 session과 같이 null, 성공한 조회만 activity), `sweep()`(296–304행, 유휴 회수는
+`terminate`로 stream까지 닫는다), `McpHttpController`(POST 107–113행 404 problem, GET 165–168행 본문 없는 404,
+DELETE 174–182행 다른 principal이면 아무것도 하지 않고 204), `McpConfiguration`의 `protean.mcp.session.timeout:30m`.
+테스트는 `McpSessionOwnershipHttpTest`.
+
+- session id는 UUID v4(CSPRNG)다. 순번 id(`mcp-<n>`)는 쓰지 않는다.
+- `initialize`한 요청의 principal(`AuthenticatedPrincipal`, 없으면 미인증)이 소유자다. 그 뒤 POST·GET·DELETE는
+  같은 principal이어야 한다. 미인증 session은 미인증 요청만 쓴다. 다른 principal의 POST는 `UNKNOWN_SESSION`
+  404 problem, GET은 본문 없는 404, DELETE는 204지만 session은 남는다 — 모르는 session과 구별되지 않는다.
+- 소유자가 맞는 조회만 activity로 센다. 30분 넘게 조회가 없으면 session을 지우고 열린 GET stream을 닫는다.
+  회수는 요청이 올 때와 열린 stream마다 15초(Java heartbeat 주기)에 한 번 돈다.
+- stdio transport의 session은 `stdio-local` principal 소유이므로 같은 store를 쓰는 HTTP listener에서는 보이지
+  않는다. EOF 때 같은 principal로 DELETE해 닫는다. Java stdio는 session을 만들지 않는다.
+- session 수 상한은 두지 않는다 — Java에도 없다(parity). 유휴 회수가 수명을 제한한다.
+
+**non-parity — 유휴 시한 설정 키.** Java는 Spring property `protean.mcp.session.timeout`(기본 30m, 0 이하면 회수
+끔)으로 바꾼다. 이 키는 Java `ConfigRegistry`에 없으므로 Protrus 설정 레지스트리에도 넣지 않는다. 사유: 레지스트리는
+Java `ConfigRegistry` 목록을 따르고(설계 30), Spring property 층은 Protrus host 부트스트랩에 대응이 없다.
+사용자 영향: 단독 host는 30분 고정이다. embedder는 `McpSessionStore::set_session_idle_timeout`(`Duration::ZERO`면
+회수 끔)으로 바꾼다. migration note: Java에서 `protean.mcp.session.timeout`을 바꿔 쓰던 배포는 host에서는
+기본값을 받는다. 검증: `mcp_sessions_are_reclaimed_after_the_idle_timeout`.
+
 session stream attach, replay, live delivery는 한 session lock에서 순서 보장한다. send failure는 stream만
 detach하고 buffer/session은 남겨 reconnect replay를 허용한다. terminate/shutdown은 stream과 pending
 server-request future를 모두 complete한다.

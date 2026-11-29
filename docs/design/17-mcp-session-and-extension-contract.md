@@ -496,7 +496,7 @@ host 바이너리는 세 topology 모두 붙인다(worker·OCI는 §5.4).
 | variable은 이름→값 | `local<N>`→값 | 값만 보고 이름은 소스로 맞춘다 | 같은 테스트 |
 | 한 session에 여러 VM thread가 멈출 수 있고 `threadId`로 구분 | 멈춘 요청은 순서대로 쌓이고 가장 먼저 멈춘 것이 현재 stop | 동시에 멈춘 요청은 하나씩 다룬다 | `a_session_reports_each_stop_once_and_resumes_the_oldest_first` |
 
-### 5.4 worker·OCI의 대화형 session (사용자 지시 2026-11-05)
+### 5.4 worker·OCI의 대화형 session (2026-11-05 결정)
 
 Java `debug.launch`는 JDWP를 켠 **전용 worker JVM**을 띄워 module을 재배포하고 그 경로를 넘겨받는다
 (`WorkerProcessIsolation.launchDebugWorker`: pool 밖, `ReverseProxy.repoint`, `priorPorts` 보관, 종료 때 복원).

@@ -5,3 +5,9 @@ target/
 
 # Agent working notes are kept locally, not in the public repository.
 AGENTS.md
+
+# macOS Finder metadata.
+.DS_Store
+
+# Local agent tooling (worktrees, settings).
+.claude/

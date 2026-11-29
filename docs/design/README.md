@@ -34,9 +34,9 @@ Protrus는 Protean의 동적 모듈 플랫폼을 Rust로 이식한다. 이 디�
 
 ## 기준과 상태
 
-- 기준 구현: 형제 저장소 `../protean`의 Java 구현과 `docs/guide/` 영문 가이드.
+- 기준 구현: [Protean](https://github.com/htcom-code/protean)의 Java 구현과 `docs/guide/` 영문 가이드.
 - 설계 기준일: 2026-09-18.
-- 이 문서는 로컬 전용 초안이다. 외부 브레인에 읽기·쓰기를 하지 않고 관리한다.
+- 이 문서들은 Protrus의 설계 기록이며 저장소와 함께 관리한다.
 - `확정`은 Protrus가 따라야 할 설계 결정, `검증 필요`는 코드 작성 전에 독립 PoC로
   닫아야 하는 위험이다. Java의 내부 구현을 기계적으로 재현한다는 뜻은 아니다.
 

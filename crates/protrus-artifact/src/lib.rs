@@ -485,6 +485,13 @@ mod tests {
         assert!(matches!(b.digest(), Err(ArtifactError::InvalidPath(_))));
     }
     #[test]
+    fn a_manifest_id_that_is_not_a_module_id_does_not_deserialize() {
+        let mut manifest = serde_json::to_value(bundle().manifest).unwrap();
+        manifest["id"] = "../../escaped".into();
+        let error = serde_json::from_value::<ManifestV1>(manifest).unwrap_err();
+        assert!(error.to_string().contains("invalid module id"), "{error}");
+    }
+    #[test]
     fn patch_preserves_unmodified_files_and_requires_a_new_signature() {
         let mut base = bundle();
         base.files

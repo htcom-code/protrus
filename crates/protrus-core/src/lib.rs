@@ -3,9 +3,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+/// A module id is a path segment of the stores and worker sockets, so it deserializes through
+/// [`ModuleId::parse`]: a body or manifest can never carry an id `parse` would refuse.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(into = "String", try_from = "String")]
 pub struct ModuleId(String);
+
+impl TryFrom<String> for ModuleId {
+    type Error = DomainError;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl From<ModuleId> for String {
+    fn from(id: ModuleId) -> Self {
+        id.0
+    }
+}
 
 impl ModuleId {
     pub fn parse(value: impl Into<String>) -> Result<Self, DomainError> {
@@ -548,6 +563,17 @@ impl AuditQuery for MemoryAuditSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn module_id_deserializes_only_through_parse() {
+        let id: ModuleId = serde_json::from_str("\"hello-2\"").unwrap();
+        assert_eq!(id, ModuleId::parse("hello-2").unwrap());
+        assert_eq!(serde_json::to_string(&id).unwrap(), "\"hello-2\"");
+        for invalid in ["\"../../escaped\"", "\"a/b\"", "\"..\"", "\"\"", "\"Hello\""] {
+            let error = serde_json::from_str::<ModuleId>(invalid).unwrap_err();
+            assert!(error.to_string().contains("invalid module id"), "{invalid}: {error}");
+        }
+    }
+
     #[test]
     fn isolation_modes_validate_the_default_and_resolve_like_protean() {
         assert_eq!(

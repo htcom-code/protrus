@@ -93,6 +93,8 @@ pub enum FsStoreError {
     Json(#[from] serde_json::Error),
     #[error("injected write interruption: {0}")]
     Injected(String),
+    #[error("module id is not a single path segment: {0}")]
+    UnsafeModuleId(String),
 }
 
 impl FsModuleStore {
@@ -112,11 +114,19 @@ impl FsModuleStore {
     fn modules_dir(&self) -> PathBuf {
         self.root.join("modules")
     }
-    fn module_dir(&self, id: &ModuleId) -> PathBuf {
-        self.modules_dir().join(id.as_str())
+    /// The directory of `id`, which must stay a direct child of `modules/`. `ModuleId::parse`
+    /// already guarantees that; checking it again here keeps the store safe on its own.
+    fn module_dir(&self, id: &ModuleId) -> Result<PathBuf, FsStoreError> {
+        let mut components = Path::new(id.as_str()).components();
+        match (components.next(), components.next()) {
+            (Some(std::path::Component::Normal(_)), None) => {
+                Ok(self.modules_dir().join(id.as_str()))
+            }
+            _ => Err(FsStoreError::UnsafeModuleId(id.as_str().to_owned())),
+        }
     }
-    fn current_path(&self, id: &ModuleId) -> PathBuf {
-        self.module_dir(id).join("current.json")
+    fn current_path(&self, id: &ModuleId) -> Result<PathBuf, FsStoreError> {
+        Ok(self.module_dir(id)?.join("current.json"))
     }
     fn hook(&self, phase: WritePhase, record: &ModuleRecord) -> Result<(), FsStoreError> {
         match &self.hook {
@@ -126,7 +136,7 @@ impl FsModuleStore {
     }
 
     fn lock_module(&self, module_id: &ModuleId) -> Result<fs::File, FsStoreError> {
-        let directory = self.module_dir(module_id);
+        let directory = self.module_dir(module_id)?;
         fs::create_dir_all(&directory)?;
         let lock = fs::OpenOptions::new()
             .create(true)
@@ -198,17 +208,17 @@ impl ModuleStore for FsModuleStore {
         let _lock = self.lock_module(&record.module_id)?;
         let bytes = serde_json::to_vec_pretty(record)?;
         let history = self
-            .module_dir(&record.module_id)
+            .module_dir(&record.module_id)?
             .join("history")
             .join(format!("{:020}.json", record.revision.0));
         Self::atomic_write(&history, &bytes)?;
         self.hook(WritePhase::HistoryDurable, record)?;
         self.hook(WritePhase::BeforeCurrentPublish, record)?;
-        Self::atomic_write(&self.current_path(&record.module_id), &bytes)
+        Self::atomic_write(&self.current_path(&record.module_id)?, &bytes)
     }
 
     fn load(&self, module_id: &ModuleId) -> Result<Option<ModuleRecord>, Self::Error> {
-        let path = self.current_path(module_id);
+        let path = self.current_path(module_id)?;
         match fs::read(path) {
             Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -225,7 +235,7 @@ impl ModuleStore for FsModuleStore {
         })
     }
     fn history(&self, module_id: &ModuleId) -> Result<Vec<ModuleRecord>, Self::Error> {
-        let directory = self.module_dir(module_id).join("history");
+        let directory = self.module_dir(module_id)?.join("history");
         let entries = match fs::read_dir(directory) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
@@ -371,6 +381,21 @@ mod tests {
             root.join("modules/hello/history/00000000000000000002.json")
                 .exists()
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn a_record_cannot_carry_a_module_id_that_escapes_the_store() {
+        let root = root();
+        let _ = fs::remove_dir_all(&root);
+        let store = FsModuleStore::new(root.join("store"));
+        let mut value = serde_json::to_value(record(1)).unwrap();
+        value["module_id"] = "../../escaped".into();
+        let error = serde_json::from_value::<ModuleRecord>(value).unwrap_err();
+        assert!(error.to_string().contains("invalid module id"), "{error}");
+        store.save(&record(1)).unwrap();
+        let module_dir = store.module_dir(&ModuleId::parse("hello").unwrap()).unwrap();
+        assert_eq!(module_dir, root.join("store/modules/hello"));
+        assert!(!root.join("escaped").exists());
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

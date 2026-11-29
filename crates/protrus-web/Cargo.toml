@@ -22,7 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde_norway = "0.9.42"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
-jsonschema = { version = "0.60.2", default-features = false }
+jsonschema = { version = "0.63.1", default-features = false }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]

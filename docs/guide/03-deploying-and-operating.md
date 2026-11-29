@@ -312,13 +312,16 @@ curl -s -i http://127.0.0.1:8088/platform/mcp -H 'content-type: application/json
 ```
 
 ```text
-mcp-session-id: mcp-1
+mcp-session-id: 3f6c2a9e-8d41-4b7a-9c35-0e2f7d1b6a84
 {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":true},"resources":{"subscribe":true},"prompts":{},"logging":{},"completions":{}},"serverInfo":{"name":"protean","version":"0.1.0"}}}
 ```
 
 Send `Mcp-Session-Id` on later requests if you want session features (notifications,
 cancellation); plain `tools/call` requests work without it. The bearer token works exactly as on
 REST.
+A session belongs to the identity that initialized it: requests from any other identity (or
+without a token, for a token-initialized session) get `404` as for an unknown session. Sessions
+idle for 30 minutes are reclaimed; initialize again after a `404`.
 
 `protean.deploy_module` and `protean.update_module` take the deploy envelope itself as
 `arguments`:

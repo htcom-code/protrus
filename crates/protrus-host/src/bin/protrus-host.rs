@@ -569,9 +569,13 @@ async fn serve_stdio(
         std::io::stdout().flush()?;
     }
     if let Some(session_id) = mcp_session_id {
-        let request = Request::delete("/platform/mcp")
+        // The session belongs to the stdio principal, so only that principal can end it.
+        let mut request = Request::delete("/platform/mcp")
             .header("Mcp-Session-Id", session_id)
             .body(Body::empty())?;
+        request
+            .extensions_mut()
+            .insert(AuthenticatedPrincipal("stdio-local".into()));
         let _ = application.clone().oneshot(request).await;
     }
     http_server.abort();

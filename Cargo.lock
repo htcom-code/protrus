@@ -175,6 +175,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "base64"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+
+[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1812,7 +1818,7 @@ version = "0.6.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "08808e3c483c46e999108051c78334f473d5adb59d78bb80a1268c7e6aa6c514"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "byteorder",
  "bytes",
  "fallible-iterator",
@@ -1869,7 +1875,7 @@ dependencies = [
 name = "protrus-config"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "base64 0.23.1",
  "ed25519-dalek",
  "serde",
  "serde_json",
@@ -1904,7 +1910,7 @@ name = "protrus-host"
 version = "0.1.0"
 dependencies = [
  "axum",
- "base64",
+ "base64 0.23.1",
  "ed25519-dalek",
  "getrandom 0.4.3",
  "hmac",
@@ -1954,7 +1960,7 @@ dependencies = [
 name = "protrus-runtime-oci"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "base64 0.23.1",
  "getrandom 0.4.3",
  "hmac",
  "protrus-core",
@@ -1985,7 +1991,7 @@ name = "protrus-runtime-worker"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
- "base64",
+ "base64 0.23.1",
  "getrandom 0.4.3",
  "hmac",
  "libc",
@@ -2021,7 +2027,7 @@ dependencies = [
 name = "protrus-store-sqlx"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "base64 0.23.1",
  "protrus-core",
  "protrus-observe",
  "protrus-runtime-wasm",
@@ -2047,7 +2053,7 @@ version = "0.1.0"
 dependencies = [
  "async-stream",
  "axum",
- "base64",
+ "base64 0.23.1",
  "futures-core",
  "http-body-util",
  "jsonschema",
@@ -2520,7 +2526,7 @@ version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08f9787cc5aff062567dea2205f8ae37a617b04342633ab4f74944858ea6072"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "bytes",
  "cfg-if",
  "crc",
@@ -2619,7 +2625,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b0e9e02f764a1fe640eeefc8eb33eeddd274204654ec9f2db8ff851a1dee2364"
 dependencies = [
  "atoi",
- "base64",
+ "base64 0.22.1",
  "bitflags",
  "byteorder",
  "crc",
@@ -3318,7 +3324,7 @@ version = "51.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9054eda7bf9f4db325851eacc2bf2b73afd14e5cb0fdf95910492ea0df384996"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "directories",
  "log",
  "postcard",

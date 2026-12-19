@@ -14,7 +14,7 @@ gimli = { version = "0.34", default-features = false, features = ["read", "std"]
 protrus-observe = { path = "../protrus-observe" }
 serde.workspace = true
 tokio = { version = "1", features = ["sync", "time"] }
-wasmparser = "0.263"
+wasmparser = "0.264"
 wasmtime.workspace = true
 
 [dev-dependencies]
